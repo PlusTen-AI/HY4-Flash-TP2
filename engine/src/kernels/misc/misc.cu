@@ -123,3 +123,5 @@ void dfly_lists(const int* sel, int nsel, int layer, const int* slot, const int*
 }
 
 }  // namespace hy4
+
+#include "kernels/misc/p350_l2pf.cuh"

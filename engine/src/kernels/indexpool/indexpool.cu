@@ -7,6 +7,7 @@
 #include <climits>
 
 #include "core/log.h"
+#include "model/patches.h"
 
 namespace hy4 {
 namespace {
@@ -659,6 +660,9 @@ __global__ void __launch_bounds__(512) k_merge(const IdxCand* __restrict__ in, l
 
 int round_up(int a, int b) { return (a + b - 1) / b * b; }
 
+#include "kernels/indexpool/p330_idx_sel.cuh"
+#include "kernels/indexpool/p331_idx_proj.cuh"
+
 }  // namespace
 
 // ---- host --------------------------------------------------------------------------------------------------------
@@ -672,6 +676,7 @@ void idx_pack(const half* tk, const half* hwp, const float* wv, const float* wg,
 void idx_proj(const bf16* x, int M, const IdxW& w, float* y, bf16* kt, bf16* hw, cudaStream_t s) {
   if (M <= 0) return;
   if (M <= 16) k_proj_dec<<<kN / 16, 512, 0, s>>>(x, M, w.proj_nk, y);
+  else if (patch::on(patch::idx_proj_pf)) p331::k_proj_pf2<<<cdiv(M, p331::kR), p331::kT, 0, s>>>(x, M, w.proj, y);
   else k_proj_pf<<<cdiv(M, kPR), 128, 0, s>>>(x, M, w.proj, y);
   k_proj_epi<<<cdiv(M, 4), 128, 0, s>>>(y, M, w.tk_norm, kt, hw);
 }
@@ -723,6 +728,7 @@ size_t idx_ws_bytes(int rows, int max_pos, int nrank) {
 void idx_select(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, int M, int max_pos, IdxCache c,
                 IdxCand* cand, void* ws, size_t ws_bytes, cudaStream_t s) {
   if (M <= 0) return;
+  if (patch::on(patch::idx_pf_sel) && p330::select(q8, wq, seqs, B, M, max_pos, c, cand, ws, ws_bytes, s)) return;
   const Plan p = plan(max_pos, c.rank, c.nrank);
   const int P = int(std::min<size_t>(M, ws_bytes / p.per_row));
   if (P < 1) qlog::fail("indexpool", "workspace %zu B < one row (%zu B)", ws_bytes, p.per_row);
@@ -731,7 +737,8 @@ void idx_select(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, i
   IdxCand* lb = la + size_t(P) * p.nch * kIdxList;
   for (int r0 = 0; r0 < M; r0 += P) {
     const int rows = std::min(P, M - r0);
-    idx_score(q8, wq, seqs, B, r0, rows, max_pos, c, L, p.ldl, s);
+    if (M > 64 && patch::on(patch::idx_score_pf)) idx_score_p330(q8, wq, seqs, B, r0, rows, max_pos, c, L, p.ldl, s);
+    else idx_score(q8, wq, seqs, B, r0, rows, max_pos, c, L, p.ldl, s);
     k_sel0<<<dim3(p.nch, rows), 512, 0, s>>>(L, p.ldl, seqs, B, r0, c, p.nch == 1 ? cand + (size_t)r0 * kIdxList : la,
                                              p.nch);
     IdxCand *in = la, *nx = lb;
@@ -745,6 +752,19 @@ void idx_select(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, i
   }
 }
 
+void idx_score_p330(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, int r0, int rows, int max_pos,
+                    IdxCache c, float* L, int ldl, cudaStream_t s) {
+  const int ul = idx_local_groups(max_pos / 4, c.rank, c.nrank);
+  if (rows <= 0 || ul <= 0) return;
+  p330::k_score2<0><<<dim3(cdiv(ul, p330::kCG), cdiv(rows, p330::kCR) + B), 256, 0, s>>>(
+      q8, wq, seqs, B, r0, rows, c, 1, L, nullptr, ldl, nullptr, nullptr, nullptr, nullptr, 0);
+}
+
+void idx_p330_st(int st, int rows, int min_n) { p330::g_st = st, p330::g_rows = rows, p330::g_minn = min_n; }
+void idx_p330_prof(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, int M, int max_pos, IdxCache c,
+                   IdxCand* cand, void* ws, size_t ws_bytes, cudaStream_t s, float* ms) {
+  p330::profile(q8, wq, seqs, B, M, max_pos, c, cand, ws, ws_bytes, s, ms);
+}
 void idx_merge(const IdxCand* cand, int nrank, const IdxSeq* seqs, int B, int M, int* idx, cudaStream_t s) {
   if (M > 0)
     k_merge<true><<<dim3(1, M), 512, 0, s>>>(cand, kIdxList, long(M) * kIdxList, nrank, nullptr, 1, seqs, B, idx);

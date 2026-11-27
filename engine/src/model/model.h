@@ -47,11 +47,15 @@ std::vector<ProfLine> prof_take();
 // the target); drafts = the drafter's 5 proposals for positions pos + 1 … (greedy, from the target row that produced
 // `last`: its final hidden and the IndexPool selections of layers 25 / 29 / 33 / 37 / 41). src_ok: the slot's kept
 // draft source is that row (false after spec_last replaced `last`: the next round verifies none). cap (> 0): emit at most
-// cap tokens this round (verify at most cap − 1 drafts). Sampling as kernels/sample: temp 0 = greedy, top_k, top_p,
-// min_p, penalties (target rows only; pen owned by the caller, cnt == null = off), seed (Philox key).
+// cap tokens this round (verify at most cap − 1 drafts; P250 prob_draft drafts — drawn from q — are all verified and
+// the cap cuts the emitted tokens only, since a verify length chosen from random drafts would bias them). P250: a
+// sampling sequence's drafts are drawn from the draft rows q with its own sampling. Sampling as kernels/sample: temp 0
+// = greedy, top_k, top_p, min_p, penalties (target rows only; pen owned by the caller, cnt == null = off), seed
+// (Philox key).
 // conf: per draft the checkpoint's confidence head on its corrected hidden h' (model.dfly_layers.confidence_head:
 // fp32 bias + Σ w·h', host, fixed order) — a logit trained towards P(the target accepts it | the drafts before it
-// were); empty without the head. Read by the server's verify-length choice only (it never changes a token).
+// were); empty without the head. Read by the server's verify-length choice only (it never changes a token; with P250's
+// drawn drafts a length chosen from it is not lossless — keep P230 off then).
 struct SpecSeq {
   int slot = 0, pos = 0, last = 0, cap = 0;
   float temp = 0.f, top_p = 1.f, min_p = 0.f;
@@ -176,10 +180,12 @@ class Engine {
   // the first token of a sequence whose prompt ran in the last step (its logits row lrow), sampled as run() samples
   // (ctr = q.pos = the token's position); sets q.last, q.pos, q.src_ok. No drafts yet (spec_draft).
   int spec_first(SpecSeq& q, int lrow);
-  // greedy drafts at the sequences' anchors (q.last at q.pos) from each slot's kept source row (position q.pos − 1)
+  // drafts (greedy; P250: drawn from q for temp > 0) at the sequences' anchors (q.last at q.pos) from each slot's kept
+  // source row (position q.pos − 1)
   void spec_draft(const std::vector<SpecSeq*>& seqs);
   // verify [last, drafts…] of every sequence in one target step, accept (greedy: the target's argmax; temp > 0:
-  // spec_accept with the greedy drafts' one-hot q), keep the accepted rows, the source row, then draft the next round.
+  // spec_accept with the greedy drafts' one-hot q, or — P250 — the q rows the drafts were drawn from), keep the
+  // accepted rows, the source row, then draft the next round.
   // Returns per sequence the emitted tokens (1 … k + 1, ≤ cap). The caches and the history end as plain decoding of
   // the emitted tokens would have left them.
   std::vector<std::vector<int>> spec_round(const std::vector<SpecSeq*>& seqs, bool draft_next = true);
@@ -310,6 +316,12 @@ class Engine {
   // the step's device work after the inputs are on the device (embed … the logits all-gather): eager or captured
   void forward(int M, int B, int R, int max_pos);
   void run_graph(int M, int B, int R, int max_pos);  // P201 (below)
+  // P260 pf_lanes (model.cc): a one-sequence prefill step in lanes, its collectives asynchronous (P075 tickets)
+  static constexpr int kPfMaxLanes = 8;
+  std::vector<int> lane_;     // this step's lane bounds [0 … nl] (empty: no lanes)
+  IdxSeq* d_lseq_ = nullptr;  // [kPfMaxLanes] the lanes' sequences (device)
+  void forward_lanes(int M, int R, int max_pos);
+  int ag_async(const void* send, void* recv, size_t bytes);  // all-gather of a flat block as P076's rows, async
   // side streams: work of a decode / verify step (M ≤ 64: no EXL3 workspace) independent of the main chain on s_ —
   // s2_ the attention / shared-expert pieces, s3_ the early Engram work. side_fork(t): t waits for what s_ queued so
   // far; side_mark(t, k): event k at t's end; side_wait(k): s_ waits for event k (0 q576, 1 gate, 2 shared expert,
@@ -324,6 +336,16 @@ class Engine {
   void side_wait(int k);
   bool side_attn_ = false, side_ffn_ = false, eng_early_ = false;  // this step's P203 / P204 / P205
   bool side_route_ = false, side_kva_ = false;                      // P206 / P207
+  // P350 l2pf: paced L2 prefetches of the coming weights on s5_ in the collective windows (l2pf(): fork from s_ before
+  // the collective; s_ joins s5_ once at the forward's end); l2pf_mb_ the window budgets (HY4_L2PF), pf_L_ the layer
+  cudaStream_t s5_ = nullptr;
+  cudaEvent_t ev_pfj_ = nullptr;
+  bool l2pf_ = false, pf_out_ = false;
+  int pf_L_ = -1;  // (−1 outside forward(): dfly.cc's attn_dsa calls prefetch nothing)
+  double l2pf_cfg_[6] = {16, 16, 8, 12, 3, 230};  // MiB: FFN, attention o, DSA candidates, DSA partials; delay µs; GB/s
+  std::string l2pf_env_;
+  enum { kPfFfn, kPfAttn, kPfCand, kPfPart };
+  void l2pf(int window);
   // The step's host inputs (ids, rows, sequences, look-back, logit / stash rows) live in one device block (in_d_, fixed
   // offsets). P201 steps send them as one copy from pinned memory (two buffers, alternating; each reused after its
   // previous copy ended, so a graph never reads host memory); other steps copy each array from its std::vector.
@@ -350,6 +372,7 @@ class Engine {
   static void dfly_delete(Dfly* d);
   std::unique_ptr<Dfly, void (*)(Dfly*)> dfl_{nullptr, &dfly_delete};
   void dfly_forward(const std::vector<SpecSeq*>& seqs);
+  void dfly_load_head();  // P254 draft_head (dfly.cc)
   void spec_commit(const std::vector<SpecSeq*>& seqs, const std::vector<int>& p0, const std::vector<int>& n,
                    const std::vector<int>& keep);
 };

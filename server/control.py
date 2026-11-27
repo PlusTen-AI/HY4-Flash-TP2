@@ -165,6 +165,10 @@ class Ctl:
             mk.append(f"{work}/src")  # the mount point, made by us (not by docker as root)
         mounts += ["-v", f"{os.path.dirname(w)}:/models:ro"] if models_parent else \
                   ["-v", f"{w}:/models/{os.path.basename(w)}:ro"]
+        dh, dh_env = self.draft_head(rank), {}
+        if dh:  # P254's file, mounted alone (read-only) where the engine is told to read it
+            mounts += ["-v", f"{dh}:/draft/{os.path.basename(dh)}:ro"]
+            dh_env["HY4_DFLY_HEAD"] = f"/draft/{os.path.basename(dh)}"
         rails = self.rails[rank]
         env = {"HOME": "/tmp", "HF_HOME": "/tmp/hf", "NCCL_IB_DISABLE": "0",
                "NCCL_IB_HCA": ",".join(r["hca"] for r in rails)}
@@ -175,7 +179,9 @@ class Ctl:
                    NCCL_NVLS_ENABLE="0", NCCL_IGNORE_CPU_AFFINITY="1",
                    HY4_HEAD_IP=self.rails[0][0]["ip"], HY4_PEER_IP=self.rails[1][0]["ip"],
                    HY4_IMAGE=self.tag, HY4_COMMIT=self.commit(), HY4_LOG_HOST=f"{work}/results/serve")
-        pt = ",".join(x for x in (settings.patches_env(self.S), os.environ.get("HY4_PATCHES", "")) if x)
+        env.update(dh_env, HY4_DFLY_GATE=str(self.S["decode"]["gate"]))
+        pt = ",".join(x for x in (settings.patches_env(self.S), "" if dh else "-draft_head",
+                                  os.environ.get("HY4_PATCHES", "")) if x)
         if pt:
             env["HY4_PATCHES"] = pt
         for k in PASS_ENV:
@@ -193,6 +199,17 @@ class Ctl:
                           + " ".join(q(x) for x in a))
         if r.returncode:
             qlog.fail("start", f"{self.node(rank)}: docker run failed: {r.stderr.strip()[-300:]}")
+
+    def draft_head(self, rank):
+        """P254's draft head file on this node, or '' (missing → the patch off, said once)."""
+        p = self.S["paths"]
+        f = p.get("draft_head") or os.path.join(os.path.dirname(p["weights"]), "Hy4-flash-draft-head-EXL3",
+                                                "draft-head-lm_head-k4.safetensors")
+        if self.sh(rank, f"test -f {q(f)}").returncode == 0:
+            return f
+        if rank == 0:
+            qlog.warn("start", f"draft head {f} not found — patches.draft_head off (drafts read the checkpoint's head)")
+        return ""
 
     def state(self, rank, name):
         """'' (none) | running | exited (+ code)"""
@@ -377,7 +394,7 @@ class Ctl:
             apps = [x for x in g.stdout.splitlines() if x.strip() and not x.startswith("mem ")]
             mem = int(([x for x in g.stdout.splitlines() if x.startswith("mem ")] or ["mem 0"])[0].split()[1])
             line(not apps and mem >= 100, f"GPU {n}", f"{'no other GPU processes' if not apps else 'in use: ' + '; '.join(apps)}"
-                 f" · MemAvailable {mem} GiB (needs ~100)")
+                 f" · MemAvailable {mem} GiB (needs ~100: weights ~70 a rank incl. its Engram half ~30, the rest the KV pool)")
         if any(running.values()):
             line(None, "server", "running on " + ", ".join(self.node(r) for r in (0, 1) if running[r]) +
                  f" · /health {self.health() or 'no answer'}")

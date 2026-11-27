@@ -44,8 +44,9 @@ torch::Tensor rotate(torch::Tensor tr, torch::Tensor suh, torch::Tensor svh, tor
 }
 
 // mode 0: fp32 out · 1: bf16 out · 2: y += (y given). ws: use a workspace (tiled path at M > 64)
-void call(const hy4::Exl3Mat& m, const torch::Tensor& x, int mode, torch::Tensor& y, void* ws) {
+void call(const hy4::Exl3Mat& m, const torch::Tensor& x, int mode, torch::Tensor& y, void* ws, cudaStream_t st = nullptr) {
   const int M = int(x.size(0)), ld = int(x.stride(0));
+  auto cur = [st] { return st ? st : c10::cuda::getCurrentCUDAStream().stream(); };
   const bool f = x.scalar_type() == torch::kFloat32;
   const auto* xb = reinterpret_cast<const bf16*>(x.data_ptr());
   const float* xf = f ? x.data_ptr<float>() : nullptr;
@@ -137,6 +138,60 @@ std::vector<double> bench_chain(std::vector<torch::Tensor> trs, torch::Tensor su
   return out;
 }
 
+// bench_chain's calls captured as one CUDA graph (as the engine's step graph runs them: no CPU launch cost, PDL edges
+// kept); median over runs of (graph time / calls). Patches are read at capture.
+// pred: 1 = an ordinary (non-PDL) kernel before each call (exl3_rotate of x into a scratch: the model's predecessors —
+// norms, attention pieces — do not trigger their dependents early); 2 = that kernel alone (to subtract)
+std::vector<double> bench_graph(std::vector<torch::Tensor> trs, torch::Tensor suh, torch::Tensor svh, torch::Tensor x,
+                                int mode, int calls, int runs, int pred) {
+  std::vector<hy4::Exl3Mat> ms;
+  for (auto& t : trs) ms.push_back(mat(t, suh, svh));
+  const int M = int(x.size(0));
+  auto y = torch::zeros({M, ms[0].out}, x.options().dtype(mode == 1 ? torch::kBFloat16 : torch::kFloat32));
+  auto ws = torch::empty({int64_t(hy4::exl3_ws_bytes(ms[0], M)) + 16}, x.options().dtype(torch::kUInt8));
+  C10_CUDA_CHECK(cudaDeviceSynchronize());
+  cudaStream_t s;
+  C10_CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+  auto xh = torch::empty({M, ms[0].in}, x.options().dtype(torch::kHalf));
+  auto one = [&](int i) {
+    const auto& m = ms[i % ms.size()];
+    if (pred) {
+      auto* o = reinterpret_cast<half*>(xh.data_ptr());
+      if (x.scalar_type() == torch::kFloat32) hy4::exl3_rotate(m, x.data_ptr<float>(), M, int(x.stride(0)), o, s);
+      else hy4::exl3_rotate(m, reinterpret_cast<const bf16*>(x.data_ptr()), M, int(x.stride(0)), o, s);
+    }
+    if (pred != 2) call(m, x, mode, y, ws.data_ptr(), s);
+  };
+  for (int i = 0; i < int(ms.size()); i++) one(i);  // warm-up (lazy setups outside the capture)
+  C10_CUDA_CHECK(cudaStreamSynchronize(s));
+  cudaGraph_t g;
+  cudaGraphExec_t ge;
+  C10_CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+  for (int i = 0; i < calls; i++) one(i);
+  C10_CUDA_CHECK(cudaStreamEndCapture(s, &g));
+  C10_CUDA_CHECK(cudaGraphInstantiate(&ge, g, 0));
+  C10_CUDA_CHECK(cudaGraphLaunch(ge, s));
+  std::vector<double> out;
+  cudaEvent_t e0, e1;
+  C10_CUDA_CHECK(cudaEventCreate(&e0));
+  C10_CUDA_CHECK(cudaEventCreate(&e1));
+  for (int r = 0; r < runs; r++) {
+    C10_CUDA_CHECK(cudaEventRecord(e0, s));
+    C10_CUDA_CHECK(cudaGraphLaunch(ge, s));
+    C10_CUDA_CHECK(cudaEventRecord(e1, s));
+    C10_CUDA_CHECK(cudaEventSynchronize(e1));
+    float t = 0.f;
+    C10_CUDA_CHECK(cudaEventElapsedTime(&t, e0, e1));
+    out.push_back(t / calls);
+  }
+  C10_CUDA_CHECK(cudaEventDestroy(e0));
+  C10_CUDA_CHECK(cudaEventDestroy(e1));
+  C10_CUDA_CHECK(cudaGraphExecDestroy(ge));
+  C10_CUDA_CHECK(cudaGraphDestroy(g));
+  C10_CUDA_CHECK(cudaStreamDestroy(s));
+  return out;
+}
+
 void set_patch(const std::string& name, bool on) { hy4::patch::set(name, on); }
 
 }  // namespace
@@ -149,6 +204,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
           pybind11::arg("mode") = 0, pybind11::arg("use_ws") = false, pybind11::arg("y0") = pybind11::none());
   mod.def("bench", &bench);
   mod.def("bench_chain", &bench_chain);
+  mod.def("bench_graph", &bench_graph);
   mod.def("set_patch", &set_patch);
   mod.def("init", &hy4::exl3_init);
 }

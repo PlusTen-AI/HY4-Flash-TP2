@@ -54,12 +54,28 @@ struct AttnCache {
 
 // kv_b_proj prepared for the absorbed form (attn_wkvb_prep), H heads: W_UK_h[n][k] = kv_b[448h + k][n] (n < 512 latent,
 // k < 192), W_UV_h[v][n] = kv_b[448h + 192 + v][n]; each as bf16 hi and lo = fp16 − hi (exact). lo null: all zero.
+// P291 attn_kvb12: a lossless 12-bit copy of uk_hi or uv_hi (layout: p291_kvb12.cuh); lo null: not built.
+struct AttnW12 {
+  const uint8_t* lo = nullptr;    // [H·N/64][K/64][6144] blocks
+  const uint8_t* base = nullptr;  // [H][N]
+  const uint32_t* xo = nullptr;   // [H·N/64 + 1] (absolute offsets into xe)
+  const uint32_t* xe = nullptr;
+  // the copy of heads h0 … (as uv_hi + h0·N·K)
+  AttnW12 from(int h0, int N, int K) const {
+    if (!lo) return *this;
+    AttnW12 w = *this;
+    w.lo += (size_t)h0 * N * K * 3 / 2, w.base += (size_t)h0 * N, w.xo += (size_t)h0 * N / 64;
+    return w;
+  }
+};
+
 struct AttnWkvb {
   const bf16* uk_hi = nullptr;  // [H][512][192]
   const bf16* uk_lo = nullptr;
   const bf16* uv_hi = nullptr;  // [H][256][512]
   const bf16* uv_lo = nullptr;
   int heads = 0;
+  AttnW12 uk12, uv12;  // P291 (optional; uv12 not built: attn_out keeps the bf16 copy)
 };
 
 constexpr int kAttnChunk = 128;    // list entries per chunk (fixed: part of the arithmetic)
@@ -69,6 +85,10 @@ constexpr int kAttnSlab = 16 * kKvLora + 32;  // floats of one 16-head partial: 
 // fp16 kv_b [H·448, 512] (device) → the four arrays (device, [H][512][192] / [H][256][512] bf16 each). Returns true when
 // some lo is non-zero (the caller keeps the lo arrays; else passes null).
 bool attn_wkvb_prep(const half* kvb, int H, bf16* uk_hi, bf16* uk_lo, bf16* uv_hi, bf16* uv_lo, cudaStream_t s);
+// P291 attn_kvb12: the host fp16 kv_b [H·448, 512] → w.uk12 (device memory from alloc(ctx, bytes), uploaded
+// synchronously). False (w unchanged) when some value is not exactly a bf16 (lo non-zero) or a 64-row tile has more
+// exceptions than the kernel holds.
+bool attn_wkvb_pack12(const uint16_t* kvb, int H, AttnWkvb& w, void* (*alloc)(void* ctx, size_t bytes), void* ctx);
 
 // cq [M, ldcq] raw c_q (1024) → cq_out [M, ldo] (null: skipped); kv [M, ldkv] raw (cols 0…575) → krow [M, 576] (null:
 // not written) and, for a DSA cache (c.kv non-null, c.ring == 0), the rows this rank owns. theta: 1e7 DSA, 1e4 SWA.

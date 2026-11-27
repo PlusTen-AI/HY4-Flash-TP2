@@ -287,5 +287,49 @@ for pn in PATCHES:
             line.append(f"{n} {t_[0]:.1f} → {t_[1]:.1f}")
         print(f"  {pn} T={T}: " + " · ".join(line) + " µs")
     M.set_patch(pn, False)
+print("[ihc] 5. P360 ihc_pdl (+ P361 ihc_norm) vs the base at T = 1 … 64: bitwise (R', post, inp / h, y), µs per call")
+SETS = (("ihc_pdl",), ("ihc_pdl", "ihc_norm"))
+
+
+def use(names):
+    for n in ("ihc_pdl", "ihc_norm"):
+        M.set_patch(n, n in names)
+
+
+for ps in SETS:
+    same = True
+    for T in range(1, 65):
+        R, y, post = inputs(T, 100 + T)
+        z = (torch.randn(T, H, device=dev, generator=torch.Generator(device=dev).manual_seed(T)) * 3).bfloat16()
+        res = {}
+        for on in (False, True):
+            use(ps if on else ())
+            Ra, Rb2, Rc, Rd, Re = R.clone(), R.clone(), R.clone(), R.clone(), R.clone()
+            pa, ia = M.pre(hm, Ra, y, post)
+            pb_, ib_ = M.pre(ha, Rb2, None, None)
+            hc = M.head(hh, Rc, y, post)
+            M.post(Rd, y, post)
+            pn, in_, yn = M.pre_norm(hm, Re, z, nw_a.to(dev), post)
+            res[on] = [bits(Ra), pa.view(torch.int32), bits(ia), pb_.view(torch.int32), bits(ib_), bits(Rb2),
+                       bits(Rc), bits(hc), bits(Rd), bits(Re), pn.view(torch.int32), bits(in_), bits(yn)]
+        s_ = all(torch.equal(u, v) for u, v in zip(res[False], res[True]))
+        same &= s_
+        if not s_:
+            print(f"  {'+'.join(ps)} T={T}: DIFFERENT in " +
+                  ", ".join(str(i) for i, (u, v) in enumerate(zip(res[False], res[True])) if not torch.equal(u, v)))
+    ok &= same
+    print(f"  {'+'.join(ps)}: pre(+post) / pre / head(+post) / post / rmsnorm + pre, T = 1 … 64 "
+          f"{'bitwise identical to the base' if same else 'DIFFERENT'}")
+for T in (1, 6):
+    R, y, post = inputs(T, 3)
+    line = []
+    for w_, n in ((0, "post + pre"), (2, "post + head"), (5, "norm + post + pre")):
+        t_ = []
+        for ps in ((),) + SETS:
+            use(ps)
+            t_.append(statistics.median(M.bench(w_, hh if w_ == 2 else ha, R, y, post, 20)) * 1e3)
+        line.append(f"{n} " + " → ".join(f"{x:.1f}" for x in t_))
+    print(f"  T={T} (base → P360 → P360+361): " + " · ".join(line) + " µs (back-to-back)")
+use(())
 print("[ihc] " + ("PASS" if ok else "FAIL"))
 sys.exit(0 if ok else 1)

@@ -9,6 +9,7 @@
 
 #include "core/kv_pool.h"
 #include "kernels/indexpool/indexpool.h"
+#include "model/patches.h"
 
 namespace {
 using hy4::bf16;
@@ -82,6 +83,20 @@ void score_into(torch::Tensor q8, torch::Tensor wq, torch::Tensor seqs, int r0, 
   hy4::idx_score(P<const uint8_t>(q8), P<const float>(wq), S(seqs), int(seqs.size(0)), r0, rows, max_pos,
                  C(pl, tail, rank, nrank), P<float>(L), int(L.size(1)), st());
 }
+void score2_into(torch::Tensor q8, torch::Tensor wq, torch::Tensor seqs, int r0, int rows, int max_pos, torch::Tensor pl,
+                 torch::Tensor tail, int rank, int nrank, torch::Tensor L) {
+  hy4::idx_score_p330(P<const uint8_t>(q8), P<const float>(wq), S(seqs), int(seqs.size(0)), r0, rows, max_pos,
+                      C(pl, tail, rank, nrank), P<float>(L), int(L.size(1)), st());
+}
+void set_patch(const std::string& name, bool on) { hy4::patch::set(name, on); }
+void p330_st(int st, int rows, int min_n) { hy4::idx_p330_st(st, rows, min_n); }
+std::vector<double> p330_prof(torch::Tensor q8, torch::Tensor wq, torch::Tensor seqs, int max_pos, torch::Tensor pl,
+                              torch::Tensor tail, int rank, int nrank, torch::Tensor cand, torch::Tensor ws) {
+  float ms[5];
+  hy4::idx_p330_prof(P<const uint8_t>(q8), P<const float>(wq), S(seqs), int(seqs.size(0)), int(q8.size(0)), max_pos,
+                     C(pl, tail, rank, nrank), P<hy4::IdxCand>(cand), ws.data_ptr(), size_t(ws.numel()), st(), ms);
+  return std::vector<double>(ms, ms + 5);
+}
 int64_t ws_bytes(int rows, int max_pos, int nrank) { return int64_t(hy4::idx_ws_bytes(rows, max_pos, nrank)); }
 // cand [M, 512, 2] int32 (key bits, g)
 void select_local(torch::Tensor q8, torch::Tensor wq, torch::Tensor seqs, int max_pos, torch::Tensor pl, torch::Tensor tail,
@@ -121,6 +136,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("score", &score);
   m.def("score_into", &score_into);
   m.def("ws_bytes", &ws_bytes);
+  m.def("score2_into", &score2_into);
+  m.def("set_patch", &set_patch);
+  m.def("p330_prof", &p330_prof);
+  m.def("p330_st", &p330_st);
   m.def("select", &select_local);
   m.def("merge", &merge);
   m.def("vmm_pool", &vmm_pool);

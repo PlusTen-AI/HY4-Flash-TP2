@@ -74,5 +74,7 @@ void moe_experts(const MoeW& W, MoeScratch* sc, const bf16* xl, const int* ids, 
                  cudaStream_t s);
 // Distinct experts of the last moe_experts call (device int, for byte accounting in tests).
 const int* moe_used(const MoeScratch* sc);
+// Tests: fill the intermediate buffers (xh, xd, o) with a NaN pattern, so a kernel that skips a store shows.
+void moe_scratch_poison(MoeScratch* sc, cudaStream_t s);
 
 }  // namespace hy4

@@ -66,6 +66,8 @@ int dfly_k(int L) {
 // kernel failed; 2 = that, and add each stage's wall time (since the previous stage) to a per-line table (prof_take)
 int g_sync = [] { const char* e = std::getenv("HY4_SYNC"); return e ? std::atoi(e) : 0; }();
 int g_layer = -1;
+// P361 ihc_norm (forward, decode / verify): the sublayer's post-all-reduce RMSNorm left to the next ihc_pre_norm
+bool g_defer_a = false, g_defer_f = false;
 struct ProfEnt {
   const char* what = "";
   double ms = 0;
@@ -103,6 +105,7 @@ void chk_layer(int L) { g_layer = L; }
 #define CHK(what) chk_stage(s_, what, __LINE__)
 
 void set_sync_mode(int m) { g_sync = m; }
+int sync_mode() { return g_sync; }  // (dfly.cc P251: no graph while stages synchronize)
 std::vector<ProfLine> prof_take() {
   std::vector<ProfLine> out;
   for (int i = 0; i < int(g_prof.size()); i++)
@@ -200,6 +203,9 @@ void Engine::load_attn(AttnW& a, const std::string& p, bool dsa, bool indexer) {
   if (kvb.size() != size_t(32) * 448 * kKvLora * 2) qlog::fail("load", "%skv_b_proj: %zu B", q.c_str(), kvb.size());
   AttnWkvb all;
   prep_wkvb(this, kvb, 32, all, [](Engine* e, size_t n) { return e->dev_alloc(n); }, s_);
+  if (patch::on(patch::attn_kvb12) && !all.uk_lo)  // P291: a 12-bit copy of W_UK (absorb)
+    attn_wkvb_pack12(reinterpret_cast<const uint16_t*>(kvb.data()), 32, all,
+                     [](void* e, size_t n) { return static_cast<Engine*>(e)->dev_alloc(n); }, this);
   a.uk = all;
   a.uv = all;
   if (dsa) {
@@ -354,6 +360,8 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   CUDA_CHECK(cudaStreamCreateWithFlags(&s2_, cudaStreamNonBlocking));
   CUDA_CHECK(cudaStreamCreateWithFlags(&s3_, cudaStreamNonBlocking));
   CUDA_CHECK(cudaStreamCreateWithFlags(&s4_, cudaStreamNonBlocking));
+  CUDA_CHECK(cudaStreamCreateWithFlags(&s5_, cudaStreamNonBlocking));
+  CUDA_CHECK(cudaEventCreateWithFlags(&ev_pfj_, cudaEventDisableTiming));
   CUDA_CHECK(cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming));
   for (auto& e : ev_side_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
   for (auto& e : in_ev_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
@@ -447,6 +455,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   cand_ = dmalloc<IdxCand>(size_t(MR) * kIdxList), cand2_ = dmalloc<IdxCand>(size_t(2) * MR * kIdxList);
   d_idx_ = dmalloc<int>(size_t(MR) * kIdxTop), d_hash_ = dmalloc<int>(size_t(4) * MR * 16);
   d_mids_ = dmalloc<int>(size_t(MR) * kTopK);
+  d_lseq_ = dmalloc<IdxSeq>(kPfMaxLanes);
   {  // the step's host inputs in one block (P201: one copy up to the end of the rows used)
     size_t o = 0;
     auto at = [&](size_t n) { const size_t a = o; o += (n + 15) & ~size_t(15); return a; };
@@ -506,7 +515,7 @@ Engine::~Engine() {
   for (void* p : std::initializer_list<void*>{R_, inp_, aout_, fout_, zb_, cqr_, cq_, kvr_, krow_, q_, q576_, o_, g_,
                                               y_, kt_, hw_, qi_, q8_, ex_, ep_, g1_, u1_, a1_, xl_, yl_, post_a_,
                                               post_f_, ihc_ws_, part_, recv_, idx_y_, wq_, z32_, mw_, cand_, cand2_,
-                                              in_d_, ep4_, xws2_, xws4_, d_idx_, d_hash_, d_mids_, xws_, aws_, iws_, Rg_, fg_,
+                                              in_d_, ep4_, xws2_, xws4_, d_lseq_, d_idx_, d_hash_, d_mids_, xws_, aws_, iws_, Rg_, fg_,
                                               hbuf_, pg_, lgh_, lg_, src_h_, src_sel_, sel_st_, kt_st_, mem_d_,
                                               d_taps_, tap_r_, tap_a_, tap_f_, tap_e_, tap_h_, tap_route_, tap_sel_})
     if (p) cudaFree(p);
@@ -516,10 +525,10 @@ Engine::~Engine() {
     if (g.exec) cudaGraphExecDestroy(g.exec);
   for (cudaEvent_t e : ev_side_)
     if (e) cudaEventDestroy(e);
-  for (cudaEvent_t e : {ev_fork_, in_ev_[0], in_ev_[1]})
+  for (cudaEvent_t e : {ev_fork_, ev_pfj_, in_ev_[0], in_ev_[1]})
     if (e) cudaEventDestroy(e);
   comm_.reset();
-  for (cudaStream_t x : {s2_, s3_, s4_, s_})
+  for (cudaStream_t x : {s2_, s3_, s4_, s5_, s_})
     if (x) cudaStreamDestroy(x);
 }
 
@@ -836,6 +845,41 @@ void Engine::side_fork(cudaStream_t t) {
 void Engine::side_mark(cudaStream_t t, int k) { CUDA_CHECK(cudaEventRecord(ev_side_[k], t)); }
 void Engine::side_wait(int k) { CUDA_CHECK(cudaStreamWaitEvent(s_, ev_side_[k], 0)); }
 
+// P350 l2pf: called on s_ right before a collective — s5_ forks there and prefetches, paced, the weights read next
+// (window kPfFfn: layer pf_L_ + 1's first ones, after the last layer the head; kPfAttn: layer pf_L_'s FFN; kPfCand /
+// kPfPart: its DSA attention output), up to the window's budget. Loads into L2 only. s_ joins s5_ at the forward's end.
+void Engine::l2pf(int w) {
+  if (!l2pf_ || pf_L_ < 0 || l2pf_cfg_[w] <= 0) return;
+  Layer& l = *L_[pf_L_];
+  L2Range r[kL2pfMax];
+  int n = 0;
+  auto add = [&](const void* p, size_t b) {
+    if (p && n < kL2pfMax) r[n++] = L2Range{p, b};
+  };
+  auto mat = [&](const Exl3Mat& m) { add(m.trellis, size_t(m.in) * m.out * m.K / 8); };
+  if (w == kPfFfn && pf_L_ + 1 < kLayers) {
+    Layer& x = *L_[pf_L_ + 1];
+    add(x.ha.fn, size_t(x.ha.nm) * kHcDim * 4);
+    mat(x.a.qa), mat(x.a.kva);
+    if (x.a.dsa) add(x.a.idx.proj_nk, size_t(kHidden) * kIdxProjN * 2), mat(x.a.iq);
+    mat(x.a.qb);
+  } else if (w == kPfFfn) {
+    add(head_.fn, size_t(head_.nm) * kHcDim * 4), mat(lm_);
+  } else if (w == kPfAttn) {
+    add(l.hf.fn, size_t(l.hf.nm) * kHcDim * 4);
+    if (!l.f.dense) mat(l.f.ldown), add(l.f.moe.router, size_t(kExperts) * kHidden * 2);
+    mat(l.f.gate), mat(l.f.up), mat(l.f.down), mat(l.f.lup);
+  } else {
+    const size_t uv = size_t(l.a.uv.heads) * kVDim * kKvLora * 2;
+    if (w == kPfCand) add(l.a.uv.uv_hi, uv), add(l.a.uv.uv_lo, uv);
+    mat(l.a.o);
+  }
+  side_fork(s5_);
+  l2_prefetch(r, n, size_t(l2pf_cfg_[w] * double(1 << 20)), (long long)(l2pf_cfg_[4] * 1e3), l2pf_cfg_[5], s5_);
+  CUDA_CHECK(cudaEventRecord(ev_pfj_, s5_));
+  pf_out_ = true;
+}
+
 // ---- one layer --------------------------------------------------------------------------------------------------------
 // IndexPool of DSA layer d over the step's rows (x = inp_, c_q = cq_) → d_idx_ [M][2048], the same on both ranks
 void Engine::indexpool(AttnW& a, int d, int M, int B, int max_pos) {
@@ -846,8 +890,11 @@ void Engine::indexpool(AttnW& a, int d, int M, int B, int max_pos) {
   exl3_linear(a.iq, cq_, M, kQLora, qi_, s_, xws_);
   idx_query(qi_, hw_, d_iseq_, B, M, a.idx, q8_, wq_, s_);
   idx_select(q8_, wq_, d_iseq_, B, M, max_pos, ic_[d], cand_, iws_, iws_bytes_, s_);
+  CHK("idx score select");
+  l2pf(kPfCand);
   comm_->all_gather_f32(reinterpret_cast<float*>(cand_), reinterpret_cast<float*>(cand2_), size_t(M) * kIdxList * 2,
                         s_);
+  CHK("idx cand gather");
   idx_merge(cand2_, 2, d_iseq_, B, M, d_idx_, s_);
   CHK("indexpool");
 }
@@ -863,26 +910,32 @@ void Engine::attn_dsa(AttnW& a, int d, int M, const bf16* x, const int* list, in
   } else {
     exl3_linear(a.qb, cq_, M, kQLora, q_, s_, xws_);
     attn_q_absorb(q_, a.uk, rows, M, kDsaTheta, q576_, s_);
+    CHK("dsa qb absorb");
   }
   dbg_keep("q", q_, 32 * kQkDim * 2);
   dbg_keep("q576", q576_, 32 * kKvRow * 2);
   attn_core(q576_, 32, 0, 32, a.sink, list, ld, nullptr, rows, M, c, nullptr, nullptr, part_, aws_, s_, exact_p());
   CHK("attn core");
   const int r = c_.rank;
+  l2pf(kPfPart);
   comm_->all_gather_f32(part_ + size_t(1 - r) * M * kSlab, recv_, size_t(M) * kSlab, s_);
+  CHK("dsa part gather");
   attn_merge2(part_ + size_t(r) * M * kSlab, recv_ + size_t(1 - r) * M * kSlab, a.sink + 16 * r, M, o_, nullptr, s_);
   CHK("attn merge");
   if (side) side_wait(1);
   else exl3_linear(a.gate, x, M, kHidden, g_, s_, xws_);
   attn_out(o_, a.uv, g_, 16 * kVDim, M, y_, 16 * kVDim, s_);
   exl3_linear(a.o, y_, M, 16 * kVDim, zb_, s_, xws_);
+  CHK("dsa gate out o");
   dbg_keep("o", o_, 16 * kKvLora * 2);
   dbg_keep("g", g_, 16 * kVDim * 2);
   dbg_keep("y", y_, 16 * kVDim * 2);
   dbg_keep("zpart", zb_, kHidden * 2);
+  l2pf(kPfAttn);
   comm_->all_reduce_bf16(zb_, size_t(M) * kHidden, s_);
+  CHK("dsa o ar");
   dbg_keep("z", zb_, kHidden * 2);
-  rmsnorm(zb_, nullptr, a.ppn, M, kHidden, kEps, out, nullptr, s_);
+  if (!g_defer_a) rmsnorm(zb_, nullptr, a.ppn, M, kHidden, kEps, out, nullptr, s_);
   CHK("attn out");
 }
 
@@ -908,11 +961,13 @@ void Engine::attention(Layer& l, int L, int M, int B, int max_pos) {
     exl3_linear(a.qa, inp_, M, kHidden, cqr_, s_, xws_);
     exl3_linear(a.kva, inp_, M, kHidden, kvr_, s_, xws_);
   }
-  CHK("attn qa kva");
+  if (a.dsa) CHK("dsa qa kva");
+  else CHK("swa qa kva");
   if (a.dsa) {
     const int d = dsa_of_[L];
     const AttnCache c{dkv_[d], drows_, 0, 2, c_.rank};
     attn_prep(cqr_, kQLora, a.qan, cq_, kQLora, kvr_, 640, a.kvan, d_arow_, M, kDsaTheta, c, krow_, s_);
+    CHK("dsa prep");
     if (side) {
       side_fork(s2_);
       exl3_linear(a.qb, cq_, M, kQLora, q_, s2_, xws2_);
@@ -938,6 +993,7 @@ void Engine::attention(Layer& l, int L, int M, int B, int max_pos) {
     attn_prep(cqr_, kQLora, a.qan, cq_, kQLora, kvr_, 640, a.kvan, d_arow_, M, kSwaTheta, c, krow_, s_);
     exl3_linear(a.qb, cq_, M, kQLora, q_, s_, xws_);
     attn_q_absorb(q_, a.uk, d_arow_, M, kSwaTheta, q576_, s_);
+    CHK("swa prep qb absorb");
     attn_core(q576_, 32, 0, 32, a.sink, nullptr, 0, krow_, d_arow_, M, c, o_, nullptr, nullptr, aws_, s_, exact_p());
     attn_ring_store(krow_, d_arow_, M, c, s_);
     CHK("swa core");
@@ -945,8 +1001,11 @@ void Engine::attention(Layer& l, int L, int M, int B, int max_pos) {
     else exl3_linear(a.gate, inp_, M, kHidden, g_, s_, xws_);
     attn_out(o_, a.uv, g_, 32 * kVDim, M, y_, 32 * kVDim, s_);
     exl3_linear(a.o, y_, M, 32 * kVDim, zb_, s_, xws_);
+    CHK("swa gate out o");
+    l2pf(kPfAttn);
     comm_->all_reduce_bf16(zb_, size_t(M) * kHidden, s_);
-    rmsnorm(zb_, nullptr, a.ppn, M, kHidden, kEps, aout_, nullptr, s_);
+    CHK("swa o ar");
+    if (!g_defer_a) rmsnorm(zb_, nullptr, a.ppn, M, kHidden, kEps, aout_, nullptr, s_);
     CHK("swa out");
   }
 }
@@ -958,14 +1017,17 @@ void Engine::ffn(Layer& l, int M) {
     exl3_linear(f.up, inp_, M, kHidden, u1_, s_, xws_);
     silu_mul(g1_, u1_, size_t(M) * f.gate.out, a1_, s_);
     exl3_linear(f.down, a1_, M, f.down.in, zb_, s_, xws_);
+    CHK("dense mlp");
     dbg_keep("finp", inp_, kHidden * 2);
     dbg_keep("g1", g1_, f.gate.out * 2);
     dbg_keep("u1", u1_, f.gate.out * 2);
     dbg_keep("a1", a1_, f.gate.out * 2);
     dbg_keep("fzpart", zb_, kHidden * 2);
+    l2pf(kPfFfn);
     comm_->all_reduce_bf16(zb_, size_t(M) * kHidden, s_);
+    CHK("dense ar");
     dbg_keep("fz", zb_, kHidden * 2);
-    rmsnorm(zb_, nullptr, f.norm, M, kHidden, kEps, fout_, nullptr, s_);
+    if (!g_defer_f) rmsnorm(zb_, nullptr, f.norm, M, kHidden, kEps, fout_, nullptr, s_);
     dbg_keep("fout", fout_, kHidden * 2);
     CHK("dense ffn");
     return;
@@ -999,11 +1061,15 @@ void Engine::ffn(Layer& l, int M) {
   CHK("moe experts");
   if (side_ffn_) side_wait(2);
   else shared(s_, xws_);
+  CHK("moe shared");
   exl3_linear_acc(f.lup, yl_, M, kLatent, z32_, s_, xws_);
   f32_to_bf16(z32_, size_t(M) * kHidden, zb_, s_);
+  CHK("moe latent up");
+  l2pf(kPfFfn);
   comm_->all_reduce_bf16(zb_, size_t(M) * kHidden, s_);
-  rmsnorm(zb_, nullptr, f.norm, M, kHidden, kEps, fout_, nullptr, s_);
-  CHK("moe shared + combine");
+  CHK("moe ar");
+  if (!g_defer_f) rmsnorm(zb_, nullptr, f.norm, M, kHidden, kEps, fout_, nullptr, s_);
+  CHK("moe combine norm");
 }
 
 void Engine::engram_layer(int e, int M) {
@@ -1018,10 +1084,13 @@ void Engine::engram_layer(int e, int M) {
     return;
   }
   engram_lookup(E.tab, E.head_norm, h, c_.rank, M, ex_, nullptr, s_);
+  CHK("engram lookup");
   engram_proj(E.proj, ex_, M, ep_, s_);
+  CHK("engram proj");
   comm_->all_reduce_bf16(ep_, size_t(M) * kEngramProjN, s_);
+  CHK("engram ar");
   engram_update(E.gate, R_, ep_, h, M, s_);
-  CHK("engram");
+  CHK("engram update");
 }
 
 // The step's device work (inputs on the device): embed … the logits all-gather into lg_. Every launch is sized by
@@ -1041,8 +1110,12 @@ void Engine::forward(int M, int B, int R, int max_pos) {
     }
   }
   const bf16* fprev = nullptr;
+  // P361: decode / verify without taps — each sublayer's output norm done by the next iHC pre (not before an Engram
+  // layer's post or the head)
+  const bool dn = M <= 64 && !nt && patch::on(patch::ihc_pdl) && patch::on(patch::ihc_norm);
   for (int L = 0; L < kLayers; L++) {
     chk_layer(L);
+    pf_L_ = L;
     Layer& l = *L_[L];
     dbg_on_ = nt && L == dbg_layer;
     if (l.engram >= 0) {
@@ -1051,15 +1124,21 @@ void Engine::forward(int M, int B, int R, int max_pos) {
       engram_layer(l.engram, M);
       if (nt) tap(tap_e_ + size_t(l.engram) * nt * kHcDim, R_, kHcDim * 2, kHcDim * 2);
       ihc_pre(l.ha, R_, nullptr, nullptr, M, ihc_ws_, post_a_, inp_, s_);
+    } else if (g_defer_f) {
+      ihc_pre_norm(l.ha, R_, zb_, L_[L - 1]->f.norm, fout_, post_f_, M, ihc_ws_, post_a_, inp_, s_);
     } else {
       ihc_pre(l.ha, R_, fprev, post_f_, M, ihc_ws_, post_a_, inp_, s_);
       if (nt && L > 0) tap(tap_r_ + size_t(L - 1) * nt * kHcDim, R_, kHcDim * 2, kHcDim * 2);
     }
     CHK("ihc pre attn");
+    g_defer_a = dn;
     attention(l, L, M, B, max_pos);
+    g_defer_a = false;
     if (nt) tap(tap_a_ + size_t(L) * nt * kHidden, aout_, kHidden * 2, kHidden * 2);
-    ihc_pre(l.hf, R_, aout_, post_a_, M, ihc_ws_, post_f_, inp_, s_);
+    if (dn) ihc_pre_norm(l.hf, R_, zb_, l.a.ppn, aout_, post_a_, M, ihc_ws_, post_f_, inp_, s_);
+    else ihc_pre(l.hf, R_, aout_, post_a_, M, ihc_ws_, post_f_, inp_, s_);
     CHK("ihc pre ffn");
+    g_defer_f = dn && L + 1 < kLayers && L_[L + 1]->engram < 0;
     ffn(l, M);
     if (nt) {
       tap(tap_f_ + size_t(L) * nt * kHidden, fout_, kHidden * 2, kHidden * 2);
@@ -1069,6 +1148,7 @@ void Engine::forward(int M, int B, int R, int max_pos) {
     dbg_on_ = false;
     fprev = fout_;
   }
+  g_defer_f = false;
   chk_layer(kLayers);
   // head: the logit rows only (hc_head → model.norm → lm_head, fp32)
   if (nt) {
@@ -1086,6 +1166,11 @@ void Engine::forward(int M, int B, int R, int max_pos) {
   const AgPiece pc{lgh_, lg_, (long long)kVh * 4, (long long)kVocab * 4, 0, (long long)kVh * 4, kVh * 4};
   comm_->all_gather_rows(&pc, 1, R, s_);
   CHK("head + lm_head");
+  if (pf_out_) {  // P350: s5_ joined
+    CUDA_CHECK(cudaStreamWaitEvent(s_, ev_pfj_, 0));
+    pf_out_ = false;
+  }
+  pf_L_ = -1;
 }
 
 // P201 step_graph: the step's forward as a CUDA graph per shape. idx_select's grids are sized by max_pos (any value ≥
@@ -1096,8 +1181,10 @@ constexpr int kGraphs = 32, kGraphBucket = 2048;
 }
 void Engine::run_graph(int M, int B, int R, int max_pos) {
   const int mp = int(std::min<long>(long(max_pos) | (kGraphBucket - 1), cap_pos_ - 1));
-  const long pid = long(std::hash<std::string>{}(patch::active()));  // (patches switched in-process: tests)
-  const long fl = side_attn_ | side_ffn_ << 1 | eng_early_ << 2 | side_route_ << 3 | side_kva_ << 4 | kt_keep_ << 5;
+  // (patches switched in-process: tests; P350 budgets too)
+  const long pid = long(std::hash<std::string>{}(patch::active() + (l2pf_ ? l2pf_env_ : std::string())));
+  const long fl = side_attn_ | side_ffn_ << 1 | eng_early_ << 2 | side_route_ << 3 | side_kva_ << 4 | kt_keep_ << 5 |
+                 long(l2pf_) << 6;
   const std::vector<long> key{M, B, R, n_st_, fl, mp, pid};
   auto it = std::find_if(graphs_.begin(), graphs_.end(), [&](const GraphEnt& g) { return g.key == key; });
   if (it == graphs_.end()) {  // first time: eagerly (one-time setups of the kernels happen outside a capture)
@@ -1130,6 +1217,258 @@ void Engine::run_graph(int M, int B, int R, int max_pos) {
                  c_.rank, graph_n_, M, B, R, mp, nodes, ms, graph_ms_);
   }
   CUDA_CHECK(cudaGraphLaunch(it->exec, s_));
+}
+
+// ---- P260 pf_lanes ----------------------------------------------------------------------------------------------------
+// A one-sequence prefill step (M ≥ kPfLaneMin rows) in lanes lane_[k] … lane_[k + 1] − 1, each a sub-step of the chunk
+// as a later prefill chunk would run it (d_arow_ holds lane-relative AttnRows, d_lseq_ the lanes' IdxSeqs): it writes
+// its keys / IndexPool pages / tail and ring rows before the next lane attends. Every collective is asynchronous (P075
+// tickets on the comm stream, in issue order) and joined only where its rows are read. Per layer:
+//   A (lane by lane): join the previous FFN's all-reduce, its norm; Engram layers: iHC post, lookup, projection →
+//     all-reduce (all lanes first, then each lane joins it: update); iHC pre; q_a, kv_a, prep; SWA: the whole attention
+//     → o_proj all-reduce; DSA: the indexer → the candidates' all-gather
+//   DSA B (lane by lane): join the candidates, merge, q_b, absorb, core → the partials' all-gather
+//   DSA C (lane by lane): join the partials, merge2, gate, W_UV, o_proj → all-reduce
+//   D (lane by lane): join the attention all-reduce, post_proj_norm, iHC pre of the FFN
+//   E: the FFN front on all rows (dense gate / up; MoE router, latent down, experts, shared expert — the experts read
+//     their weights once a chunk), then lane by lane the dense down / latent up → all-reduce (joined in the next A).
+// The same kernels on the same operands as forward() (row-wise, batch-invariant): the same bits.
+namespace {
+constexpr int kPfLaneMin = 1024, kPfLaneRows = 1024;
+}
+int Engine::ag_async(const void* send, void* recv, size_t bytes) {  // (Comm::ag_flat's rows of ≤ 1 MiB)
+  size_t w = bytes;
+  int m = 1;
+  while (w > (size_t(1) << 20) && w % 32 == 0) w /= 2, m *= 2;
+  const AgPiece q{send, recv, (long long)w, (long long)w, 0, (long long)bytes, int(w)};
+  return comm_->all_gather_rows_async(&q, 1, m, s_);
+}
+
+void Engine::forward_lanes(int M, int R, int max_pos) {
+  const int nl = int(lane_.size()) - 1, r = c_.rank;
+  int tf[kPfMaxLanes], te[kPfMaxLanes], tc[kPfMaxLanes], tp[kPfMaxLanes], ta[kPfMaxLanes];
+  int tq[kPfMaxLanes], tg[kPfMaxLanes];
+  std::fill(tf, tf + kPfMaxLanes, -1);
+  // P261 pf_sp: the replicated per-row projections (q_a, kv_a; router, latent down) for this rank's half of each lane
+  // (rows o + r·h … o + r·h + h − 1, h = n / 2), the halves all-gathered in place (the owner's bytes)
+  bool sp = patch::on(patch::pf_sp);
+  for (int k = 0; k < nl; k++) sp = sp && (lane_[k + 1] - lane_[k]) % 2 == 0;
+  auto half = [&](int k) { return (lane_[k + 1] - lane_[k]) / 2; };
+  auto own = [&](int k) { return size_t(lane_[k]) + size_t(r) * half(k); };  // this rank's first row of lane k
+  auto sp_gather = [&](int k, std::initializer_list<std::pair<void*, int>> parts) {  // (buffer, bytes a row)
+    AgPiece pc[kAgMaxPieces];
+    int np = 0;
+    const int h = half(k);
+    for (const auto& [buf, w] : parts) {
+      uint8_t* b = static_cast<uint8_t*>(buf) + size_t(lane_[k]) * w;
+      pc[np++] = AgPiece{b + size_t(r) * h * w, b, w, w, 0, (long long)h * w, w};
+    }
+    return comm_->all_gather_rows_async(pc, np, h, s_);
+  };
+  embed(emb_, emb_signs_, d_ids_, M, R_, nullptr, s_);
+  engram_hash(ehash_, d_ids_, M, d_starts_, 1, d_look_, d_hash_, s_);
+  CHK("embed + hash");
+  const bf16* fnorm = nullptr;  // the previous layer's FFN norm weight (its output all-reduces: tf)
+  auto tail = [&](int k) {      // the previous FFN's output of lane k → fout_
+    if (!fnorm) return;
+    const size_t o = lane_[k];
+    comm_->join(tf[k], s_), tf[k] = -1;
+    rmsnorm(zb_ + o * kHidden, nullptr, fnorm, lane_[k + 1] - lane_[k], kHidden, kEps, fout_ + o * kHidden, nullptr, s_);
+  };
+  for (int L = 0; L < kLayers; L++) {
+    chk_layer(L);
+    Layer& l = *L_[L];
+    AttnW& a = l.a;
+    FfnW& f = l.f;
+    const bool first = L == 0;
+    const int d = a.dsa ? dsa_of_[L] : -1;
+    const AttnCache c = a.dsa ? AttnCache{dkv_[d], drows_, 0, 2, c_.rank} : AttnCache{skv_[swa_of_[L]], ring_, ring_, 1, 0};
+    const float theta = a.dsa ? kDsaTheta : kSwaTheta;
+    const int qn = a.qb.out, gn = a.gate.out, ho = a.dsa ? 16 : 32;
+    EngramL* E = l.engram >= 0 ? eng_[l.engram].get() : nullptr;
+    const int* hs = E ? d_hash_ + size_t(l.engram) * M * 16 : nullptr;
+    if (E) {  // (the lookups + projections and their all-reduces were issued in the previous layer's FFN: engram_at)
+      for (int k = 0; k < nl; k++) {
+        const size_t o = lane_[k];
+        const int n = lane_[k + 1] - lane_[k];
+        tail(k);
+        if (!first) ihc_post(R_ + o * kHcDim, fout_ + o * kHidden, post_f_ + o * 4, n, s_);
+      }
+      CHK("pl engram");
+    }
+    // A (a1: up to q_a / kv_a, a2: the rest; P261: a1 of lane k + 1 before a2 of lane k, under the halves' gather)
+    auto a1 = [&](int k) {
+      const size_t o = lane_[k];
+      const int n = lane_[k + 1] - lane_[k];
+      bf16* x = inp_ + o * kHidden;
+      if (E) {
+        comm_->join(te[k], s_);
+        engram_update(E->gate, R_ + o * kHcDim, ep_ + o * kEngramProjN, hs + o * 16, n, s_);
+        ihc_pre(l.ha, R_ + o * kHcDim, nullptr, nullptr, n, ihc_ws_, post_a_ + o * 4, x, s_);
+      } else {
+        tail(k);
+        ihc_pre(l.ha, R_ + o * kHcDim, first ? nullptr : fout_ + o * kHidden, post_f_ + o * 4, n, ihc_ws_,
+                post_a_ + o * 4, x, s_);
+      }
+      if (sp) {
+        const size_t q0 = own(k);
+        exl3_linear(a.qa, inp_ + q0 * kHidden, half(k), kHidden, cqr_ + q0 * kQLora, s_, xws_);
+        exl3_linear(a.kva, inp_ + q0 * kHidden, half(k), kHidden, kvr_ + q0 * 640, s_, xws_);
+        tq[k] = sp_gather(k, {{cqr_, kQLora * 2}, {kvr_, 640 * 2}});
+      } else {
+        exl3_linear(a.qa, x, n, kHidden, cqr_ + o * kQLora, s_, xws_);
+        exl3_linear(a.kva, x, n, kHidden, kvr_ + o * 640, s_, xws_);
+      }
+    };
+    auto a2 = [&](int k) {
+      const size_t o = lane_[k];
+      const int n = lane_[k + 1] - lane_[k];
+      const AttnRow* ar = d_arow_ + o;
+      bf16* x = inp_ + o * kHidden;
+      if (sp) comm_->join(tq[k], s_);
+      attn_prep(cqr_ + o * kQLora, kQLora, a.qan, cq_ + o * kQLora, kQLora, kvr_ + o * 640, 640, a.kvan, ar, n, theta, c,
+                krow_ + o * kKvRow, s_);
+      if (a.dsa) {
+        const IdxSeq* sq = d_lseq_ + k;
+        idx_proj(x, n, a.idx, idx_y_ + o * kIdxProjN, kt_ + o * kIdxDim, hw_ + o * kIdxHeads, s_);
+        idx_pool(kt_ + o * kIdxDim, sq, 1, n, a.idx, ic_[d], s_);
+        bf16* qi = qi_ + o * kIdxHeads * kIdxDim;
+        exl3_linear(a.iq, cq_ + o * kQLora, n, kQLora, qi, s_, xws_);
+        idx_query(qi, hw_ + o * kIdxHeads, sq, 1, n, a.idx, q8_ + o * kIdxHeads * kIdxDim, wq_ + o * kIdxHeads, s_);
+        idx_select(q8_ + o * kIdxHeads * kIdxDim, wq_ + o * kIdxHeads, sq, 1, n, max_pos, ic_[d], cand_ + o * kIdxList,
+                   iws_, iws_bytes_, s_);
+        tc[k] = ag_async(cand_ + o * kIdxList, cand2_ + 2 * o * kIdxList, size_t(n) * kIdxList * sizeof(IdxCand));
+      } else {
+        bf16 *q = q_ + o * qn, *q576 = q576_ + o * 32 * kKvRow, *ob = o_ + o * 32 * kKvLora, *g = g_ + o * gn;
+        bf16 *y = y_ + o * 32 * kVDim, *z = zb_ + o * kHidden;
+        exl3_linear(a.qb, cq_ + o * kQLora, n, kQLora, q, s_, xws_);
+        attn_q_absorb(q, a.uk, ar, n, kSwaTheta, q576, s_);
+        attn_core(q576, 32, 0, 32, a.sink, nullptr, 0, krow_ + o * kKvRow, ar, n, c, ob, nullptr, nullptr, aws_, s_,
+                  exact_p());
+        attn_ring_store(krow_ + o * kKvRow, ar, n, c, s_);
+        exl3_linear(a.gate, x, n, kHidden, g, s_, xws_);
+        attn_out(ob, a.uv, g, 32 * kVDim, n, y, 32 * kVDim, s_);
+        exl3_linear(a.o, y, n, 32 * kVDim, z, s_, xws_);
+        ta[k] = comm_->all_reduce_bf16_async(z, size_t(n) * kHidden, s_);
+      }
+    };
+    if (sp)  // every lane's front first: the halves' gathers (queued behind the previous FFN's) run under it
+      for (int k = 0; k < nl; k++) a1(k);
+    for (int k = 0; k < nl; k++) {
+      if (!sp) a1(k);
+      a2(k);
+    }
+    CHK("pl attn A");
+    if (a.dsa) {
+      for (int k = 0; k < nl; k++) {  // B
+        const size_t o = lane_[k];
+        const int n = lane_[k + 1] - lane_[k];
+        const AttnRow* ar = d_arow_ + o;
+        bf16 *q = q_ + o * qn, *q576 = q576_ + o * 32 * kKvRow;
+        float* pb = part_ + 2 * o * kSlab;
+        comm_->join(tc[k], s_);
+        idx_merge(cand2_ + 2 * o * kIdxList, 2, d_lseq_ + k, 1, n, d_idx_ + o * kIdxTop, s_);
+        exl3_linear(a.qb, cq_ + o * kQLora, n, kQLora, q, s_, xws_);
+        attn_q_absorb(q, a.uk, ar, n, kDsaTheta, q576, s_);
+        attn_core(q576, 32, 0, 32, a.sink, d_idx_ + o * kIdxTop, kIdxTop, nullptr, ar, n, c, nullptr, nullptr, pb, aws_,
+                  s_, exact_p());
+        tp[k] = ag_async(pb + size_t(1 - r) * n * kSlab, recv_ + 2 * o * kSlab, size_t(n) * kSlab * 4);
+      }
+      const int kd = dfly_k(L);
+      if (kd >= 0 && n_st_)
+        gather_rows(d_idx_, kIdxTop * 4, d_st_, n_st_, sel_st_ + size_t(kd) * c_.logit_rows * kIdxTop, kIdxTop * 4,
+                    kIdxTop * 4, s_);
+      CHK("pl dsa B");
+      for (int k = 0; k < nl; k++) {  // C
+        const size_t o = lane_[k];
+        const int n = lane_[k + 1] - lane_[k];
+        const float* pb = part_ + 2 * o * kSlab;
+        const float* rb = recv_ + 2 * o * kSlab;
+        bf16 *ob = o_ + o * ho * kKvLora, *g = g_ + o * gn, *y = y_ + o * ho * kVDim, *z = zb_ + o * kHidden;
+        comm_->join(tp[k], s_);
+        attn_merge2(pb + size_t(r) * n * kSlab, rb + size_t(1 - r) * n * kSlab, a.sink + 16 * r, n, ob, nullptr, s_);
+        exl3_linear(a.gate, inp_ + o * kHidden, n, kHidden, g, s_, xws_);
+        attn_out(ob, a.uv, g, 16 * kVDim, n, y, 16 * kVDim, s_);
+        exl3_linear(a.o, y, n, 16 * kVDim, z, s_, xws_);
+        ta[k] = comm_->all_reduce_bf16_async(z, size_t(n) * kHidden, s_);
+      }
+      CHK("pl dsa C");
+    }
+    for (int k = 0; k < nl; k++) {  // D
+      const size_t o = lane_[k];
+      const int n = lane_[k + 1] - lane_[k];
+      comm_->join(ta[k], s_);
+      rmsnorm(zb_ + o * kHidden, nullptr, a.ppn, n, kHidden, kEps, aout_ + o * kHidden, nullptr, s_);
+      ihc_pre(l.hf, R_ + o * kHcDim, aout_ + o * kHidden, post_a_ + o * 4, n, ihc_ws_, post_f_ + o * 4,
+              inp_ + o * kHidden, s_);
+      if (sp && !f.dense) {  // P261: router + latent down of this rank's half, gathered under the next lanes
+        const size_t q0 = own(k);
+        moe_route(f.moe, moe_, inp_ + q0 * kHidden, half(k), d_mids_ + q0 * kTopK, mw_ + q0 * kTopK, s_);
+        exl3_linear(f.ldown, inp_ + q0 * kHidden, half(k), kHidden, xl_ + q0 * kLatent, s_, xws_);
+        tg[k] = sp_gather(k, {{d_mids_, kTopK * 4}, {mw_, kTopK * 4}, {xl_, kLatent * 2}});
+      }
+    }
+    CHK("pl attn D");
+    // E (next layer Engram: its lookups + projections — hashes only — and their all-reduces under this FFN)
+    if (L + 1 < kLayers && L_[L + 1]->engram >= 0) {
+      EngramL& X = *eng_[L_[L + 1]->engram];
+      const int* hx = d_hash_ + size_t(L_[L + 1]->engram) * M * 16;
+      for (int k = 0; k < nl; k++) {
+        const size_t o = lane_[k];
+        const int n = lane_[k + 1] - lane_[k];
+        engram_lookup(X.tab, X.head_norm, hx + o * 16, r, n, ex_ + o * kEngramRankK, nullptr, s_);
+        engram_proj(X.proj, ex_ + o * kEngramRankK, n, ep_ + o * kEngramProjN, s_);
+        te[k] = comm_->all_reduce_bf16_async(ep_ + o * kEngramProjN, size_t(n) * kEngramProjN, s_);
+      }
+    }
+    if (f.dense) {
+      exl3_linear(f.gate, inp_, M, kHidden, g1_, s_, xws_);
+      exl3_linear(f.up, inp_, M, kHidden, u1_, s_, xws_);
+      silu_mul(g1_, u1_, size_t(M) * f.gate.out, a1_, s_);
+    } else if (sp) {  // P261: the shared expert first (under the last halves' gather), then the experts
+      exl3_linear(f.gate, inp_, M, kHidden, g1_, s_, xws_);
+      exl3_linear(f.up, inp_, M, kHidden, u1_, s_, xws_);
+      silu_mul(g1_, u1_, size_t(M) * f.gate.out, a1_, s_);
+      exl3_linear(f.down, a1_, M, f.down.in, z32_, s_, xws_);
+      f32_round_bf16(z32_, size_t(M) * kHidden, s_);
+      for (int k = 0; k < nl; k++) comm_->join(tg[k], s_);
+      moe_experts(f.moe, moe_, xl_, d_mids_, mw_, M, yl_, s_);
+    } else {  // (ffn()'s order: router, latent down, experts, shared expert)
+      moe_route(f.moe, moe_, inp_, M, d_mids_, mw_, s_);
+      exl3_linear(f.ldown, inp_, M, kHidden, xl_, s_, xws_);
+      moe_experts(f.moe, moe_, xl_, d_mids_, mw_, M, yl_, s_);
+      exl3_linear(f.gate, inp_, M, kHidden, g1_, s_, xws_);
+      exl3_linear(f.up, inp_, M, kHidden, u1_, s_, xws_);
+      silu_mul(g1_, u1_, size_t(M) * f.gate.out, a1_, s_);
+      exl3_linear(f.down, a1_, M, f.down.in, z32_, s_, xws_);
+      f32_round_bf16(z32_, size_t(M) * kHidden, s_);
+    }
+    CHK("pl ffn front");
+    for (int k = 0; k < nl; k++) {
+      const size_t o = lane_[k];
+      const int n = lane_[k + 1] - lane_[k];
+      bf16* z = zb_ + o * kHidden;
+      if (f.dense) {
+        exl3_linear(f.down, a1_ + o * f.down.in, n, f.down.in, z, s_, xws_);
+      } else {
+        exl3_linear_acc(f.lup, yl_ + o * kLatent, n, kLatent, z32_ + o * kHidden, s_, xws_);
+        f32_to_bf16(z32_ + o * kHidden, size_t(n) * kHidden, z, s_);
+      }
+      tf[k] = comm_->all_reduce_bf16_async(z, size_t(n) * kHidden, s_);
+    }
+    CHK("pl ffn out");
+    fnorm = f.norm;
+  }
+  chk_layer(kLayers);
+  for (int k = 0; k < nl; k++) tail(k);
+  gather_rows(R_, kHcDim * 2, d_lrows_, R, Rg_, kHcDim * 2, kHcDim * 2, s_);
+  gather_rows(fout_, kHidden * 2, d_lrows_, R, fg_, kHidden * 2, kHidden * 2, s_);
+  gather_rows(post_f_, 16, d_lrows_, R, pg_, 16, 16, s_);
+  ihc_head(head_, Rg_, fg_, pg_, R, ihc_ws_, hbuf_, s_);
+  exl3_linear(lm_, hbuf_, R, kHidden, lgh_, s_, xws_);
+  const AgPiece pc{lgh_, lg_, (long long)kVh * 4, (long long)kVocab * 4, 0, (long long)kVh * 4, kVh * 4};
+  comm_->all_gather_rows(&pc, 1, R, s_);
+  CHK("head + lm_head");
 }
 
 // ---- the step ---------------------------------------------------------------------------------------------------------
@@ -1183,7 +1522,38 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   eng_early_ = small && patch::on(patch::engram_early);
   side_route_ = small && patch::on(patch::route_side);
   side_kva_ = small && patch::on(patch::kva_side);
+  l2pf_ = small && patch::on(patch::l2pf);
+  if (l2pf_) {  // HY4_L2PF "ffn,attn,cand,part MiB[,delay µs[,GB/s]]" (read each step: tests switch it in-process)
+    const char* e = std::getenv("HY4_L2PF");
+    if (e && l2pf_env_ != e) {
+      l2pf_env_ = e;
+      std::string t(e);
+      size_t i = 0;
+      for (int k = 0; k < 6 && i <= t.size(); k++) {
+        const size_t j = std::min(t.find(',', i), t.size());
+        if (j > i) l2pf_cfg_[k] = std::atof(t.substr(i, j - i).c_str());
+        i = j + 1;
+      }
+    }
+  }
   const bool graph = small && !nt && patch::on(patch::step_graph);
+  // P260 pf_lanes: one prefill sequence of ≥ kPfLaneMin rows in lanes (multiples of 256 rows): lane-relative AttnRows
+  // (each lane a sub-step: r0 0, p0 / pend its first / last position) and one IdxSeq a lane
+  lane_.clear();
+  std::vector<IdxSeq> lsq;
+  if (B == 1 && M >= kPfLaneMin && !nt && !kt_keep_ && !verify_ && patch::on(patch::pf_lanes)) {
+    const char* e = std::getenv("HY4_PF_LANES");
+    const int want = std::clamp(e && *e ? std::atoi(e) : std::clamp(M / kPfLaneRows, 2, 4), 1, kPfMaxLanes);
+    const int w = (M / want + 255) / 256 * 256;
+    for (int o = 0; o < M; o += w) lane_.push_back(o);
+    lane_.push_back(M);
+    if (lane_.size() < 3) lane_.clear();
+    for (size_t k = 0; k + 1 < lane_.size(); k++) {
+      const int a0 = lane_[k], a1 = lane_[k + 1];
+      for (int i = a0; i < a1; i++) ar[i] = AttnRow{pos[i], slot[0], 0, pos[a0], pos[a1 - 1]};
+      lsq.push_back(IdxSeq{slot[0], pos[a0], 0, a1 - a0});
+    }
+  }
   struct Up {
     void* d;
     const void* h;
@@ -1208,7 +1578,10 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   }
   chk_begin(s_);
   chk_layer(-1);
+  if (!lsq.empty())
+    CUDA_CHECK(cudaMemcpyAsync(d_lseq_, lsq.data(), lsq.size() * sizeof(IdxSeq), cudaMemcpyHostToDevice, s_));
   if (graph) run_graph(M, B, R, max_pos);
+  else if (!lane_.empty()) forward_lanes(M, R, max_pos);
   else forward(M, B, R, max_pos);
   if (nt) {  // hidden of the tapped rows that got logits
     std::vector<int> hi;

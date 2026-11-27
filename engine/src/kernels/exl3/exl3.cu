@@ -159,18 +159,34 @@ __global__ void __launch_bounds__(kThreads, MB) fused_kernel(FArgs a) {
   if (S > 1) cl.sync();  // keep shared memory alive until every CTA has read it
 }
 
-// P185: row blockIdx.y·4 + warp of column block blockIdx.x: v = G0, v += G1, … (fixed order), then the output transform
-template <int OUT>
+// P185: row blockIdx.y·4 + warp of column block blockIdx.x: v = G0, v += G1, … (fixed order), then the output transform.
+// P301 exl3_fin (SN = S > 0): the S group loads unrolled (all in flight at once, the same adds in the same order), and
+// the next kernel allowed to launch at once (its weight prefetch under this one; it reads our output only after its
+// griddepcontrol.wait, i.e. after this grid completes) — same bits.
+template <int OUT, int SN = 0>
 __global__ void __launch_bounds__(128) finish_kernel(const float* z, const half* svh, void* y, int M, int out, int S) {
+  if constexpr (SN > 0) pdl_launch();
   pdl_wait();
   const int row = blockIdx.y * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31, col = blockIdx.x * 128 + 4 * lane;
   if (row >= M) return;
   const size_t at = size_t(row) * out + col, gs = size_t(M) * out;
-  float4 v4 = *reinterpret_cast<const float4*>(z + at);
-  float v[4] = {v4.x, v4.y, v4.z, v4.w};
-  for (int q = 1; q < S; ++q) {
-    const float4 p = *reinterpret_cast<const float4*>(z + q * gs + at);
-    v[0] = __fadd_rn(v[0], p.x), v[1] = __fadd_rn(v[1], p.y), v[2] = __fadd_rn(v[2], p.z), v[3] = __fadd_rn(v[3], p.w);
+  float v[4];
+  if constexpr (SN > 0) {
+    float4 p[SN];
+#pragma unroll
+    for (int q = 0; q < SN; ++q) p[q] = *reinterpret_cast<const float4*>(z + q * gs + at);
+    v[0] = p[0].x, v[1] = p[0].y, v[2] = p[0].z, v[3] = p[0].w;
+#pragma unroll
+    for (int q = 1; q < SN; ++q)
+      v[0] = __fadd_rn(v[0], p[q].x), v[1] = __fadd_rn(v[1], p[q].y), v[2] = __fadd_rn(v[2], p[q].z),
+      v[3] = __fadd_rn(v[3], p[q].w);
+  } else {
+    float4 v4 = *reinterpret_cast<const float4*>(z + at);
+    v[0] = v4.x, v[1] = v4.y, v[2] = v4.z, v[3] = v4.w;
+    for (int q = 1; q < S; ++q) {
+      const float4 p = *reinterpret_cast<const float4*>(z + q * gs + at);
+      v[0] = __fadd_rn(v[0], p.x), v[1] = __fadd_rn(v[1], p.y), v[2] = __fadd_rn(v[2], p.z), v[3] = __fadd_rn(v[3], p.w);
+    }
   }
   finish_store<OUT>(v, lane, svh, col, y, at);
 }
@@ -226,6 +242,7 @@ __global__ void __launch_bounds__(256) reconstruct_kernel(const uint32_t* t, hal
 }  // namespace hy4
 
 #include "kernels/exl3/exl3_tiled.cuh"  // tiled large-M kernel (tiled::launch), same chain
+#include "kernels/exl3/p320_pf.cuh"     // P320 exl3_pf (pf::run), same chain
 
 namespace hy4 {
 namespace {
@@ -240,6 +257,7 @@ void check(const Exl3Mat& w) {
 constexpr int kNoclRows = kExl3Fused;
 template <int K>
 constexpr int kNoclCtas = K == 8 ? 6 : 5;
+constexpr int kDeepPf = 24, kDeepCtas = 48;  // P300 (one CTA an SM)
 size_t nocl_bytes(const Exl3Mat& w, int M) {
   const int S = exl3_split(w.in, w.out);
   return S > 1 && M <= kNoclRows ? size_t(S) * M * w.out * sizeof(float) : 0;
@@ -276,7 +294,12 @@ void launch_fused(const Exl3Mat& w, const XT* x, int M, int ldx, void* y, cudaSt
   cfg.numAttrs = na;
   if (nocl) {
     constexpr int PF = K == 8 ? kPf : 8, PF8 = 8, MB = kNoclCtas<K>;  // K 4 / 6: 8 tiles ahead (16 spill K 6)
-    if (h8 && pdl) CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, true, true, PF8, true, MB>, a));
+    // P300 exl3_deep: a K 8 grid of ≤ kDeepCtas CTAs (few columns: ≤ 1 an SM) keeps a whole group (≤ 24 tiles) in
+    // registers, all requested before griddepcontrol.wait — loads only, same bits
+    const bool deep = h8 && K == 8 && T <= kDeepPf && int(cfg.gridDim.x) <= kDeepCtas && patch::on(patch::exl3_deep);
+    if (deep && pdl) CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, true, true, kDeepPf, true, 2>, a));
+    else if (deep) CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, false, true, kDeepPf, true, 2>, a));
+    else if (h8 && pdl) CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, true, true, PF8, true, MB>, a));
     else if (h8) CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, false, true, PF8, true, MB>, a));
     else if (pdl) CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, true, true, PF>, a));
     else CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, false, true, PF>, a));
@@ -289,7 +312,13 @@ void launch_fused(const Exl3Mat& w, const XT* x, int M, int ldx, void* y, cudaSt
     fa[0].val.programmaticStreamSerializationAllowed = 1;
     f.attrs = fa;
     f.numAttrs = 1;
-    CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT>, static_cast<const float*>(ws), w.svh, y, M, w.out, S));
+    const float* z = static_cast<const float*>(ws);
+    if (!patch::on(patch::exl3_fin)) CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT>, z, w.svh, y, M, w.out, S));
+    else if (S == 2) CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT, 2>, z, w.svh, y, M, w.out, S));
+    else if (S == 3) CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT, 3>, z, w.svh, y, M, w.out, S));
+    else if (S == 4) CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT, 4>, z, w.svh, y, M, w.out, S));
+    else if (S == 6) CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT, 6>, z, w.svh, y, M, w.out, S));
+    else CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT, 8>, z, w.svh, y, M, w.out, S));
   } else if (pdl) {
     CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, true>, a));
   } else {
@@ -307,6 +336,10 @@ void rotate(const Exl3Mat& w, const XT* x, int M, int ldx, half* xh, cudaStream_
 template <int K, class XT, int OUT>
 void run_k(const Exl3Mat& w, const XT* x, int M, int ldx, void* y, cudaStream_t st, void* ws) {
   if (ws && M > 4 * kExl3Fused) {
+    if (patch::on(patch::exl3_pf)) {  // P320: 64-row tiles, rotation slabs under the GEMM (p320_pf.cuh), same chain
+      pf::run<K, XT, OUT>(w, x, M, ldx, y, st, ws);
+      return;
+    }
     rotate(w, x, M, ldx, static_cast<half*>(ws), st);
     tiled::launch<K, OUT>(w, static_cast<const half*>(ws), M, y, st);
   } else {
@@ -378,6 +411,6 @@ void exl3_reconstruct(const Exl3Mat& w, half* wp, cudaStream_t s, int how) {
   CUDA_CHECK(cudaGetLastError());
 }
 
-void exl3_init() { tiled::init(); }
+void exl3_init() { tiled::init(), pf::init(); }
 
 }  // namespace hy4

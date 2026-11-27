@@ -417,6 +417,9 @@ def patch_section():
         return lambda: core(qs, 0, 64, LS["sink"], E, krow, rws, ring, RING, 1, 0, 1)
     ab("attn_core_pf", fp, ("DSA part 4096@32K", "DSA final 4096@32K", "DSA final exact_p", "SWA 4096@32K",
                             "SWA 46 rows 64 heads"))
+    # P280 attn_pf2: after P184, two 16-head groups taking turns on the tensor cores — the same shapes
+    ab("attn_pf2", fp, ("DSA part 4096@32K", "DSA final 4096@32K", "DSA final exact_p", "SWA 4096@32K",
+                        "SWA 46 rows 64 heads"))
 
     # kv_b 12-bit fit (P013's format: per row a 16-exponent window at the row's top; values below it are exceptions)
     for nm in ("DSA", "SWA"):

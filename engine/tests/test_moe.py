@@ -31,9 +31,20 @@ ap.add_argument("--log", default="/tmp/build-moe.log")
 ap.add_argument("--skip-ref", action="store_true", help="skip section 2")
 ap.add_argument("--prof", action="store_true", help="also µs per kernel (torch profiler, L2 flushed per call)")
 ap.add_argument("--patches-only", action="store_true", help="only section 5 (patches vs the base)")
+ap.add_argument("--bench", action="store_true", help="only section 6: prefill patches on the real routing (T 4096 / 8192)")
+ap.add_argument("--part", default="all", choices=["all", "bits", "time"], help="section 6: bitwise checks, timing or both")
+ap.add_argument("--router-only", action="store_true", help="section 6: only the router patches")
+ap.add_argument("--ncu", default="", help="only one prefill experts call on the real routing, these patches on (ncu)")
+ap.add_argument("--real", default="/work/results/ref/doc_long.safetensors,/work/results/ref/en_tools.safetensors,"
+                "/work/results/ref/ko_short.safetensors", help="reference dumps whose 'route' [42, T, 16] give real ids")
 a = ap.parse_args()
 m = ext.load("moe", ["src/kernels/moe/moe.cu", "src/model/patches.cc"], log=a.log)
 PATCHES = ["moe_route_topk"]
+PF_PATCHES = ["moe_pf_gu", "moe_pf_dncomb"]  # prefill expert patches (section 6)
+for p_ in PF_PATCHES:
+    m.set_patch(p_, False)
+if a.bench or a.ncu:
+    a.patches_only = a.skip_ref = True
 for p_ in PATCHES:
     m.set_patch(p_, False)  # sections 1–4: the base
 dev = torch.device("cuda")
@@ -75,15 +86,132 @@ def rank_weights(r):
             X["down", "suh"][:, sl].to(dev).contiguous(), X["down", "svh"].to(dev).contiguous()]
 
 
-RW = [rank_weights(0), rank_weights(1)]
+RW = [rank_weights(0), rank_weights(1)] if not (a.bench or a.ncu) else [rank_weights(0)]
 m.set_layer(*RW[0])
 TMAX = 4096
-m.scratch(TMAX)
+m.scratch(8192 if (a.bench or a.ncu) else TMAX)
 
 # ---- inputs: post-norm-like x, latent xl = bf16(EXL3 latent down(x)) -----------------------------------------------
 g = torch.Generator(device=dev).manual_seed(0)
-x = (torch.randn(TMAX, H, device=dev, generator=g) * norm_w.float()).to(torch.bfloat16).contiguous()
+NX = 8192 if (a.bench or a.ncu) else TMAX
+x = (torch.randn(NX, H, device=dev, generator=g) * norm_w.float()).to(torch.bfloat16).contiguous()
 xl = exl3_ref.linear(x, lat_down).to(torch.bfloat16).contiguous()
+
+# ---- 6. prefill expert patches on the real routing ------------------------------------------------------------------
+if a.bench or a.ncu:
+    rr = [safe_open(f, "pt").get_tensor("route")[a.layer].int() for f in a.real.split(",")]
+    rid = torch.cat(rr + rr)[:8192].to(dev).contiguous()  # dumps back to back (doc_long 4176 + …), repeated to 8192
+    _, rw_ = m.route(x)
+    flush = torch.ones(64 << 20, dtype=torch.float32, device=dev)
+    flop1 = 2 * TOPK * (2 * LAT * IR + IR * LAT)
+
+    def timed6(fn, reps=9):
+        ts = []
+        for _ in range(reps):
+            flush.sum()
+            s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            s.record()
+            fn()
+            e.record()
+            torch.cuda.synchronize()
+            ts.append(s.elapsed_time(e))
+        return statistics.median(ts)
+
+    if a.ncu:
+        for pn in a.ncu.split(","):
+            if pn != "base":
+                m.set_patch(pn, True)
+        T = 4096
+        m.experts(xl[:T], rid[:T], rw_[:T])
+        torch.cuda.synchronize()
+        sys.exit(0)
+    c = torch.bincount(rid[:4096].flatten().long(), minlength=E)
+    print(f"[moe] 6. real routing layer {a.layer} T=4096: {(c > 0).sum().item()} experts, max {c.max().item()} rows, "
+          f"mean {c.float().mean().item():.1f}")
+    ok6 = True
+    cases = [(0, 1), (7, 2), (100, 6), (300, 32), (400, 33), (500, 64), (600, 65), (700, 100), (0, 1000), (0, 4096),
+             (0, 8192)]
+    for pn in ((PF_PATCHES + (["+".join(PF_PATCHES)] if len(PF_PATCHES) > 1 else [])) if a.part != "time" and not a.router_only else []):
+        bad = []
+        for (t0, T) in cases:
+            for src, ids_ in (("real", rid), ("rand", None)):
+                if ids_ is None:
+                    if T > TMAX:
+                        continue
+                    i2, w2 = m.route(x[t0:t0 + T].contiguous())
+                else:
+                    i2, w2 = ids_[t0:t0 + T].contiguous(), rw_[t0:t0 + T].contiguous()
+                ls = xl[t0:t0 + T].contiguous()
+                ys = []
+                for on in (False, True):
+                    for q in pn.split("+"):
+                        m.set_patch(q, on)
+                    m.poison()  # NaN intermediates: a skipped store shows
+                    ys.append(m.experts(ls, i2, w2).view(torch.int16).clone())
+                if not torch.equal(ys[0], ys[1]):
+                    bad.append(f"{src} T={T}: {(ys[0] != ys[1]).any(1).sum().item()} rows")
+        ok6 &= not bad
+        print(f"  {pn}: real + random routing T = " + ", ".join(str(T) for _, T in cases) +
+              (" bitwise identical to the base" if not bad else " DIFFERENT: " + "; ".join(bad)))
+        for q in pn.split("+"):
+            m.set_patch(q, False)
+    on_ = []
+    for pn in ([None] + PF_PATCHES if a.part != "bits" and not a.router_only else []):
+        if pn:
+            m.set_patch(pn, True)
+            on_.append(pn)
+        line = []
+        for T in (4096, 8192):
+            t = timed6(lambda: m.experts(xl[:T], rid[:T], rw_[:T]))
+            line.append(f"T={T} {t:.3f} ms ({flop1 * T / t / 1e9:.1f} TFLOPS)")
+        print(f"  {'+'.join(on_) or 'base'}: " + " · ".join(line))
+    RT_PATCHES = ["moe_route_pf"]  # prefill router patches: logits, ids, w bitwise; route ms
+    bits = lambda t: t.contiguous().view(torch.int32)  # noqa: E731
+    for pn in RT_PATCHES:
+        if a.part != "time":
+            bad = []
+            for (t0, T) in ((0, 33), (5, 100), (0, 1000), (3, 2049), (1, 4095), (0, 4096), (0, 8192)):
+                xs = x[t0:t0 + T].contiguous()
+                res = []
+                for on in (False, True):
+                    m.set_patch(pn, on)
+                    i2, w2 = m.route(xs)
+                    res.append([i2.clone(), bits(w2).clone(), bits(m.logits(T)).clone()])
+                if any(not torch.equal(u, v) for u, v in zip(*res)):
+                    bad.append(f"T={T}")
+            ok6 &= not bad
+            print(f"  {pn}: T = 33, 100, 1000, 2049, 4095, 4096, 8192 " +
+                  ("bitwise identical to the base (logits, ids, w)" if not bad else "DIFFERENT: " + ", ".join(bad)))
+        if a.part != "bits":
+            line = []
+            for T in (4096, 8192):
+                tt = []
+                for on in (False, True):
+                    m.set_patch(pn, on)
+                    tt.append(timed6(lambda: m.route(x[:T])))
+                line.append(f"T={T} {tt[0]:.3f} → {tt[1]:.3f} ms")
+            print(f"  {pn}: route " + " · ".join(line))
+        m.set_patch(pn, False)
+    if a.prof and a.part != "bits":
+        from torch.profiler import ProfilerActivity, profile
+        for state in (False, True):
+            for pn in PF_PATCHES:
+                m.set_patch(pn, state)
+            for T in (4096, 8192):
+                with profile(activities=[ProfilerActivity.CUDA]) as pr:
+                    for _ in range(3):
+                        flush.sum()
+                        m.experts(xl[:T], rid[:T], rw_[:T])
+                    torch.cuda.synchronize()
+                tot = {}
+                for ev in pr.events():
+                    km = re.search(r"\b(k_\w+)", ev.name)
+                    if ev.device_type == torch.autograd.DeviceType.CUDA and km:
+                        tot[km.group(1)] = tot.get(km.group(1), 0) + ev.device_time / 3
+                print(f"  prof {'patches' if state else 'base'} T={T}: " +
+                      ", ".join(f"{k} {v:.0f}" for k, v in tot.items()) + " µs")
+    print(f"[moe] gates: prefill patches {'ok' if ok6 else 'FAIL'}")
+    sys.exit(0)
 
 
 # ---- 1. routing ----------------------------------------------------------------------------------------------------

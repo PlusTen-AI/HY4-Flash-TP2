@@ -12,6 +12,12 @@ tokens); then, on the same scheduler:
       prompt-end checkpoint restored — its time to first token through the scheduler is the measured number
   (b) the first prompt with one token changed at 20,000: the periodic checkpoint at 16,384 restored
   (c) the first prompt changed at 12,000 while slot 0 is busy: an empty slot copies slot 0's checkpoint at 8,192
+  then a short first turn (server_check's "next turn": ~34 tokens, 64 greedy tokens) and two next turns built from
+  its reply as a client sends it back (the parser's reasoning / content):
+  (e) with the thinking preserved (chat_template_kwargs preserved_thinking, as with tools): the slot's history
+      continued — reused = the first prompt + the reply but its last token
+  (d) the reasoning sent back without tools: the template renders an empty think block, the history is left at the
+      first prompt's end — its prompt-end checkpoint restored (no minimum length)
 Each is served again from 0 on a fresh scheduler (no checkpoints, the same slot): the last prompt row's logits, the 64
 greedy DFly tokens and every round's drafts, emitted tokens and verify logits (all rows) must be bitwise equal."""
 import argparse
@@ -58,6 +64,10 @@ if a.fake:
     P2 = P1 + [fake.THINK_END] + fake.rand_toks(300, 8)  # the next turn: the last reply's reasoning dropped
     EDIT, n = 999, 0
     eos, think_end = [fake.EOS], fake.THINK_END
+    P5 = fake.rand_toks(34, 9)
+
+    def next_turns(out):  # (d) the reply dropped after the prompt's open think; (e) the reply kept, then its end
+        return P5 + [fake.THINK_END] + fake.rand_toks(30, 10), P5 + out + [fake.EOS] + fake.rand_toks(30, 11)
 else:
     from chat import Chat, normalize_messages  # noqa: E402
     chat = Chat(a.model)
@@ -98,6 +108,19 @@ else:
                                            "its day and value, as a table."}]
     P2 = encode(m2)
     EDIT = chat.encode(" banana")[0]
+    M5 = [{"role": "user", "content": "Is 91 a prime number? Think briefly, then answer."}]
+    P5 = encode(M5)
+
+    def next_turns(out):
+        """(d, e) prompts after the short turn's reply `out` (its tokens as the client got them, the end token not)"""
+        from chat import Parser
+        ev = Parser(chat, True).feed(out, final=True)
+        am = {"role": "assistant", "content": "".join(v for k, v in ev if k == "content"),
+              "reasoning_content": "".join(v for k, v in ev if k == "reasoning")}
+        m = M5 + [am, {"role": "user", "content": "And 97?"}]
+        e = chat.encode_chat(chat.render(normalize_messages(m), None, thinking=True, level="high",
+                                         kwargs={"preserved_thinking": True}))
+        return encode(m), e
 
 
 def edited(at):
@@ -158,7 +181,7 @@ class Tap:
         self.clear()
 
     def clear(self):
-        self.pf, self.rounds, self.ck_ms = None, [], 0.0
+        self.pf, self.rounds, self.ck_ms, self.save_ms = None, [], 0.0, []
 
     def __getattr__(self, n):
         return getattr(E, n)
@@ -173,6 +196,14 @@ class Tap:
         out = E.spec_round(slots, draft_next, caps)
         self.rounds.append((d, [list(t) for t in out], h(E.spec_logits())))
         return out
+
+    def ckpt_save(self, s, k):
+        t = time.perf_counter()
+        ok = E.ckpt_save(s, k)
+        if torch is not None:
+            torch.cuda.synchronize()
+        self.save_ms.append(1e3 * (time.perf_counter() - t))
+        return ok
 
     def ckpt_restore(self, s, k):
         t = time.perf_counter()
@@ -208,7 +239,7 @@ def serve(s, prompt, busy=()):
     s.run()
     for i in busy:
         s.slots[i].req = None
-    return r, got, (tap.pf, list(tap.rounds), tap.ck_ms)
+    return r, got, (tap.pf, list(tap.rounds), tap.ck_ms, list(tap.save_ms))
 
 
 def sched(ck):
@@ -245,8 +276,24 @@ for key, what, P, busy in CASES:
         d, by, ch = cks(S, r.slot.i)
         say(f"[a] slot {r.slot.i} checkpoints now: {d} · {by / 2**20:.2f} MiB in {ch} chunks")
 allok = True
+r5, out5, rec5 = serve(S, P5)
+sv = " · ".join(f"{x:.2f}" for x in rec5[3])
+say(f"[short] P5 {len(P5)} tokens · slot {r5.slot.i} · {len(out5)} tokens · checkpoints {cks(S, r5.slot.i)[0]} · "
+    f"save ms {sv}")
+P6, P7 = next_turns(out5)
+H5 = len(P5) + len(out5) - (0 if r5.n_out > len(out5) else 1)  # the end token is not sent; the last one never runs
+for key, what, P, want in (("e", "next turn, thinking preserved", P7, H5),
+                           ("d", "next turn, reasoning sent back", P6, len(P5))):
+    r, out, rec = serve(S, P)
+    res[key] = (r, out, rec)
+    CASES.append((key, what, P, ()))
+    ok = r.cached >= want
+    allok &= ok
+    say(f"[{key}] {what}: prompt {len(P):,} · slot {r.slot.i} · reused {r.cached:,} ({100 * r.cached / len(P):.0f}%, "
+        f"{r.reuse}; wants ≥ {want:,}) {'ok' if ok else 'FAIL'} · first token {r.t_first - r.t0:.3f} s")
 for key, what, P, busy in CASES:
     Sr = sched(False)
+    busy = [i for i in range(a.slots) if i != res[key][0].slot.i]  # from 0 on the same slot
     r, out, rec = serve(Sr, P, busy)
     r0, out0, rec0 = res[key]
     pf = rec0[0] is not None and same(rec0[0], rec[0])

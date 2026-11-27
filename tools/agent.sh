@@ -25,6 +25,8 @@ on A "ssh -n -o BatchMode=yes $WORKER 'mkdir -p $D/src $D/ext' && rsync -a --del
   || bad agent "copy A→B failed"
 cmd="$(printf '%q ' "$@")"
 node=${HY4_NODE:-any}; [ -z "$lock" ] && [ "$node" = any ] && node=B
+# unlocked runs hold the node's gpu.share lock shared: a server window (integrator) takes it exclusive, and they wait
+[ -z "$lock" ] && lock="flock -s $WORK/cache/gpu.share"
 on A "mkdir -p $D/ext"
 run() {  # run <node> <lock prefix>
   on "$1" "$2 docker run --rm --name hy4-agent-$n-$$ --label project=hy4-flash --user 1000:1000 -e HOME=/tmp \

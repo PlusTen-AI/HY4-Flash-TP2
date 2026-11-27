@@ -24,7 +24,12 @@
 // P185 exl3_nocl (M ≤ 16, S > 1, ws given): no cluster — each CTA stores its group's fp32 partial rows in ws, a finish
 // kernel (programmatic dependent) sums them v = G0, v += G1, … and runs the output transform: the same chain, same bits.
 // The fused path then writes ws too, so calls that may run concurrently need their own ws (or nullptr: the cluster).
+// P300 exl3_deep (with P185, M ≤ 8, K 8, ≤ 48 CTAs, ≤ 24 k tiles a group): the whole group in registers before the
+// wait. P301 exl3_fin: the finish kernel's S loads unrolled and its dependents let launch at once. Loads / launch
+// order only: same bits.
 //
+// P320 exl3_pf (M > 64, ws given): the tiled path as p320_pf.cuh — 64-row CTAs (2 an SM), the rotation in row slabs
+// each under the previous slab's GEMM (programmatic dependents, completion chained) — same chain, same bits.
 // Requirements: in, out multiples of 128; x 16-byte aligned, ldx % 4 == 0; y contiguous [M, out]; trellis 16-byte
 // aligned; M ≤ 65535 · 16.
 #pragma once

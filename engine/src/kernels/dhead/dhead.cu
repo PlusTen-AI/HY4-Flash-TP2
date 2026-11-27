@@ -23,9 +23,11 @@ __device__ __forceinline__ uint64_t key_of(float l, int t) {
   return (uint64_t(u) << 32) | uint64_t(0xffffffffu - uint32_t(t));
 }
 
+// LG (P252): each token's logit to lg[b · ldl + j] (j: its index in list) instead of the CTA's max key
+template <bool LG>
 __global__ void __launch_bounds__(kT) k_part(const int8_t* __restrict__ q, const float* __restrict__ sc,
                                              const int* __restrict__ list, int n, const bf16* __restrict__ x, int B,
-                                             int ldx, uint64_t* __restrict__ part) {
+                                             int ldx, uint64_t* __restrict__ part, float* __restrict__ lg, int ldl) {
   extern __shared__ __align__(16) uint8_t sm[];
   uint32_t* xs = reinterpret_cast<uint32_t*>(sm);  // [B][kHidden / 2] bf16 pairs
   constexpr int kV = kHidden / 8;                  // int4 a row
@@ -81,10 +83,15 @@ __global__ void __launch_bounds__(kT) k_part(const int8_t* __restrict__ q, const
         float v = acc[b];
 #pragma unroll
         for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);  // (pairs commute: every lane the same)
-        best[b] = max(best[b], key_of(v, t));
+        if (LG) {
+          if (lane == 0) lg[size_t(b) * ldl + j] = v;
+        } else {
+          best[b] = max(best[b], key_of(v, t));
+        }
       }
     }
   }
+  if (LG) return;
   __syncthreads();  // xs done: its bytes take the warps' keys
   uint64_t* ks = reinterpret_cast<uint64_t*>(sm);
   if (lane == 0)
@@ -96,6 +103,16 @@ __global__ void __launch_bounds__(kT) k_part(const int8_t* __restrict__ q, const
     uint64_t m = 0;
     for (int v = 0; v < kWarps; v++) m = max(m, ks[v * kDhRows + threadIdx.x]);
     part[size_t(threadIdx.x) * gridDim.x + blockIdx.x] = m;
+  }
+}
+
+// P252: out[b][v] = pos[v] ≥ 0 ? both[b][pos[v]] : −inf
+__global__ void k_qfill(const float* __restrict__ both, int ldb, const int* __restrict__ pos, int V,
+                        float* __restrict__ out) {
+  const int b = blockIdx.y;
+  for (int v = blockIdx.x * blockDim.x + threadIdx.x; v < V; v += gridDim.x * blockDim.x) {
+    const int j = pos[v];
+    out[size_t(b) * V + v] = j >= 0 ? both[size_t(b) * ldb + j] : -INFINITY;
   }
 }
 
@@ -152,14 +169,53 @@ void dhead_part(const int8_t* q, const float* sc, const int* list, int n, const 
   for (int b0 = 0; b0 < B; b0 += kDhRows) {
     const int nb = std::min(kDhRows, B - b0);
     const size_t smem = std::max<size_t>(size_t(nb) * kHidden * 2, size_t(kWarps) * kDhRows * 8);
-    k_part<<<G, kT, smem, s>>>(q, sc, list, n, x + size_t(b0) * ldx, nb, ldx, part + size_t(b0) * G);
+    k_part<false><<<G, kT, smem, s>>>(q, sc, list, n, x + size_t(b0) * ldx, nb, ldx, part + size_t(b0) * G, nullptr,
+                                      0);
     CUDA_CHECK(cudaGetLastError());
   }
+}
+
+void dhead_logits(const int8_t* q, const float* sc, const int* list, int n, const bf16* x, int B, int ldx, float* lg,
+                  int ldl, cudaStream_t s) {
+  if (ldx % 8 || reinterpret_cast<uintptr_t>(x) % 16) qlog::fail("dhead", "x: ld %d, address not 16-byte aligned", ldx);
+  const int G = dhead_ctas();
+  for (int b0 = 0; b0 < B; b0 += kDhRows) {
+    const int nb = std::min(kDhRows, B - b0);
+    const size_t smem = std::max<size_t>(size_t(nb) * kHidden * 2, size_t(kWarps) * kDhRows * 8);
+    k_part<true><<<G, kT, smem, s>>>(q, sc, list, n, x + size_t(b0) * ldx, nb, ldx, nullptr, lg + size_t(b0) * ldl,
+                                     ldl);
+    CUDA_CHECK(cudaGetLastError());
+  }
+}
+
+void dhead_qfill(const float* both, int ldb, const int* pos, int B, float* out, cudaStream_t s) {
+  if (B <= 0) return;
+  k_qfill<<<dim3(64, B), 256, 0, s>>>(both, ldb, pos, kVocab, out);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void dhead_pick(const uint64_t* both, int B, int w, int* out, cudaStream_t s) {
   if (B <= 0) return;
   k_pick<<<B, 32, 0, s>>>(both, w, out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+// ---- P250 prob_draft: a drafting step's q rows into the slots' rows ---------------------------------------------------
+namespace {
+__global__ void k_qrows(const float4* __restrict__ lg, int V4, const int* __restrict__ slot, int step,
+                        float4* __restrict__ qs) {
+  const int b = blockIdx.y;
+  const float4* src = lg + size_t(b) * V4;
+  float4* dst = qs + (size_t(slot[b]) * kDflyLayers + step) * V4;
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < V4; i += gridDim.x * blockDim.x) dst[i] = src[i];
+}
+}  // namespace
+
+void dhead_qrows(const float* lg, int B, int V, const int* slot, int step, float* qs, cudaStream_t s) {
+  if (B <= 0) return;
+  if (V % 4) qlog::fail("dhead", "qrows: V %d (multiple of 4)", V);
+  k_qrows<<<dim3(32, B), 256, 0, s>>>(reinterpret_cast<const float4*>(lg), V / 4, slot, step,
+                                      reinterpret_cast<float4*>(qs));
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -182,7 +238,8 @@ double sub_miss_max() {
 
 DraftHead::~DraftHead() {
   for (void* p : {static_cast<void*>(q_), static_cast<void*>(sc_), static_cast<void*>(list_),
-                  static_cast<void*>(part_), static_cast<void*>(both_)})
+                  static_cast<void*>(part_), static_cast<void*>(both_), static_cast<void*>(lc_),
+                  static_cast<void*>(lb_), static_cast<void*>(pos_)})
     if (p) cudaFree(p);
 }
 
@@ -196,6 +253,10 @@ void DraftHead::build(const Exl3Mat& lm, Comm& comm, int rank, int rows, cudaStr
   CUDA_CHECK(cudaMalloc(&list_, size_t(kVocab) * 4));
   CUDA_CHECK(cudaMalloc(&part_, size_t(rows_) * G * 8));
   CUDA_CHECK(cudaMalloc(&both_, size_t(rows_) * 2 * G * 8));
+  constexpr int kH = (kVocab + 1) / 2;  // (P252) a rank's list half at most
+  CUDA_CHECK(cudaMalloc(&lc_, size_t(rows_) * kH * 4));
+  CUDA_CHECK(cudaMalloc(&lb_, size_t(rows_) * 2 * kH * 4));
+  CUDA_CHECK(cudaMalloc(&pos_, size_t(kVocab) * 4));
   // this rank's half: lm_head on the identity rows of each k group, quantized
   constexpr int kStage = 1024;  // rows a gather call
   float* w = nullptr;
@@ -290,6 +351,9 @@ void DraftHead::rebuild(cudaStream_t s) {
   std::fill(mem_.begin(), mem_.end(), 0);
   for (int t : lst_) mem_[t] = 1;
   CUDA_CHECK(cudaMemcpyAsync(list_, lst_.data(), size_t(n_) * 4, cudaMemcpyHostToDevice, s));
+  pos_h_.assign(kVocab, -1);  // (P252) token → list index
+  for (int j = 0; j < n_; j++) pos_h_[lst_[j]] = j;
+  CUDA_CHECK(cudaMemcpyAsync(pos_, pos_h_.data(), size_t(kVocab) * 4, cudaMemcpyHostToDevice, s));
   dirty_ = false, since_ = 0, rebuilds_++;
 }
 
@@ -310,6 +374,15 @@ void DraftHead::argmax(const bf16* x, int B, int ldx, int* out, cudaStream_t s) 
   const AgPiece p{part_, both_, (long long)G * 8, (long long)G * 16, 0, (long long)G * 8, G * 8};
   comm_->all_gather_rows(&p, 1, B, s);
   dhead_pick(both_, B, 2 * G, out, s);
+}
+
+void DraftHead::logits(const bf16* x, int B, int ldx, float* out, cudaStream_t s) {
+  if (B > rows_) qlog::fail("dhead", "%d rows > %d", B, rows_);
+  const int h = (n_ + 1) / 2;
+  dhead_logits(q_, sc_, list_ + (rank_ ? h : 0), rank_ ? n_ - h : h, x, B, ldx, lc_, h, s);
+  const AgPiece p{lc_, lb_, (long long)h * 4, (long long)h * 8, 0, (long long)h * 4, h * 4};
+  comm_->all_gather_rows(&p, 1, B, s);
+  dhead_qfill(lb_, 2 * h, pos_, B, out, s);
 }
 
 std::string DraftHead::stats(bool reset) {

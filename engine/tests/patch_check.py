@@ -226,6 +226,9 @@ if R0:
                 same = v.shape == w.shape and torch.equal(v.view(torch.int32), w.view(torch.int32))
                 if same:
                     say(f"[chk] {k}: bitwise identical ({v.shape[0]} rows)")
+                elif v.shape != w.shape:  # e.g. P253's gate verifies fewer rows: the logits kept differ in count
+                    bad += 1
+                    say(f"[chk] {k}: DIFFERENT shape {tuple(v.shape)} vs {tuple(w.shape)}")
                 else:
                     bad += 1
                     rows = (v.view(torch.int32) != w.view(torch.int32)).any(1).nonzero().flatten().tolist()

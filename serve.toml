@@ -27,6 +27,11 @@ weights = ""
 # Where ./start.sh download gets the checkpoint: Hugging Face repo and commit (a prefix of the commit hash is enough).
 weights_repo = "turboderp/Hy4-flash-exl3"
 weights_revision = "f4b66a88b4d8937fec21ad695f6baa405105ee12"  # branch sc_4.00bpw
+# DFly draft head (patches.draft_head): a standalone EXL3 4-bit copy of the target lm_head used only for the 5 draft
+# steps' logits (verification keeps the checkpoint's head — the same output). File draft-head-lm_head-k4.safetensors of
+# 0xBakeer/TandemLLM-Hy4-flash-DFly2-B6-EXL3-3.0 @ 67e4c39; the same path on both nodes. Empty = <weights>/../
+# Hy4-flash-draft-head-EXL3/draft-head-lm_head-k4.safetensors; a missing file turns the patch off (a [start] line says so).
+draft_head = ""
 # Build cache, logs and the tensor table; the same path on both nodes. Relative paths are inside the repo.
 work = ".work"
 # The repo on the worker; empty = the same path as on the head. ./start.sh copies the head's repo there.
@@ -47,7 +52,7 @@ context = 1048576
 # Reply tokens (thinking + answer) of a request that sends no max_tokens / max_completion_tokens; 0 = all the room
 # left in the context. A request's own value wins (cut to the room as vLLM does).
 max_tokens = 131072
-chunk = 8192            # prompt rows per prefill step (8192: the experts read once per 8192 rows — measured 1,304 vs 1,398 ms per 4096 rows)
+chunk = 8192            # prompt rows per prefill step (8192: the experts read once per 8192 rows — Hy4 measured 1,980 vs 2,018 ms per 4096 rows)
 # KV pool: after a warm-up of the serving paths at start, the pool takes all the memory left on the node with less of
 # it, less memory_free_gib (kept free for the system; GB10's CUDA allocates from free pages, so MemFree counts, not the
 # page cache), at most kv_pool_gib (0 = no cap); both nodes take the same. A request is placed when the pool holds its
@@ -65,7 +70,7 @@ memory_floor_gib = 4
 # client did not send the last reply's reasoning back, an agent rewrote an earlier message) restores the slot's longest
 # checkpoint at or below the common prefix and reads only the rest, instead of reading from 0 — the same output. A
 # slot takes one at every prompt's end and after a prefill chunk checkpoint_every tokens past its last one, at most
-# `checkpoints` (then the one adding the fewest tokens over the one below it goes); each 2.9–21 MiB of the KV pool,
+# `checkpoints` (then the one adding the fewest tokens over the one below it goes); each ~17.7 MiB of the KV pool,
 # taken only when the pool has it beyond the running requests' reservations. 0 = none (every such prompt reads from 0).
 checkpoints = 8
 checkpoint_every = 8192
@@ -110,6 +115,10 @@ copy_match = 8          # tokens the reply's tail must repeat before a copy is o
 # Lossless: greedy requests keep their tokens, sampled ones their distribution; only the work a round does changes.
 verify_ms = [35.5, 39.3, 42.9, 45.5, 48.0, 51.0]
 draft_ms = 8.0
+# Draft gate (patches.draft_gate): a round verifies draft s only while the product of the drafter's confidences up to s
+# is ≥ gate (the choice never looks at the draft it decides on, so the output is the same). 0.25 ≈ a verify row's ms over
+# a token's (measured best of 0.1 / 0.15 / 0.25 on thinking + code at T 0.9: 18.0 → 14.8 ms a token).
+gate = 0.25
 
 [thinking]
 # The chat template knows two efforts: high (thinking, the default) and no_think. Requests map onto them:

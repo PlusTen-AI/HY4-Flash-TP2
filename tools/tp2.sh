@@ -6,23 +6,40 @@
 set -uo pipefail
 # one TP2 run at a time from this Mac (parallel agents, private copies included): two engines on A would not fit in
 # its memory, and A is the site's hub — every run waits here for the previous one (lockf removes the file afterwards)
-if [ -z "${HY4_TP2_LOCKED:-}" ]; then
-  HY4_TP2_LOCKED=1 exec lockf -t 14400 "${TMPDIR:-/tmp}/hy4-tp2.lock" "$0" "$@"
-fi
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(dirname "$0")/.." && . tools/qlog.sh && . tools/dev.sh
-n=${1:?name}; shift
 # HY4_TREE=<name>: a private tree instead — the Mac repo → <work>/dev/<name>/src on A and B (as tools/agent.sh), run
-# there (cwd /work/dev/<name>/src, extensions cached in /work/dev/<name>/ext); <work>/src is not touched
+# there (cwd /work/dev/<name>/src, extensions cached in /work/dev/<name>/ext); <work>/src is not touched. The copy and
+# the engine module's build (both nodes at once, no GPU lock) happen BEFORE waiting for the TP2 lock, so the queue holds
+# only load + run and a tree that does not build never takes a turn.
 SRC=/work/src
 if [ -n "${HY4_TREE:-}" ]; then
   [[ $HY4_TREE =~ ^[a-z0-9-]+$ ]] || bad tp2 "HY4_TREE: lowercase letters, digits, -"
   D=$WORK/dev/$HY4_TREE; SRC=/work/dev/$HY4_TREE/src
+fi
+copy_tree() {
   X=(--exclude .git --exclude .claude --exclude .venv --exclude '__pycache__' --exclude .DS_Store --exclude /ref
      --exclude /results --exclude /.work --exclude build --exclude CLAUDE.md --exclude tools/site.local.sh)
   on A "mkdir -p $D/src $D/ext" && rsync -a --delete "${X[@]}" ./ "$HEAD:$D/src/" || bad tp2 "copy to A failed"
   on A "ssh -n -o BatchMode=yes $WORKER 'mkdir -p $D/src $D/ext' && rsync -a --delete -e 'ssh -o BatchMode=yes' $D/src/ $WORKER:$D/src/" \
     || bad tp2 "copy A→B failed"
+}
+if [ -z "${HY4_TP2_LOCKED:-}" ]; then
+  if [ -n "${HY4_TREE:-}" ]; then
+    copy_tree
+    pre() { on "$1" "docker run --rm --name hy4-pre-$HY4_TREE-$1-$$ --label project=hy4-flash --user 1000:1000 -e HOME=/tmp \
+      -e HF_HOME=/tmp/hf --gpus all -v $WORK:/work -w $SRC -e HY4_EXT_CACHE=/work/dev/$HY4_TREE/ext hy4-plus:dev \
+      python3 engine/tests/build.py /work/dev/$HY4_TREE/build-$1.log"; }
+    pre A > /tmp/.hy4_pre_A.$$ 2>&1 & pa=$!; pre B > /tmp/.hy4_pre_B.$$ 2>&1 & pb=$!
+    wait $pa; ra=$?; wait $pb; rb=$?
+    tail -1 /tmp/.hy4_pre_A.$$; rm -f /tmp/.hy4_pre_A.$$ /tmp/.hy4_pre_B.$$
+    [ $ra = 0 ] && [ $rb = 0 ] || bad tp2 "build failed (A $ra · B $rb) · logs <work>/dev/$HY4_TREE/build-{A,B}.log"
+  fi
+  HY4_TP2_LOCKED=1 HY4_TP2_COPIED=1 exec lockf -t 14400 "${TMPDIR:-/tmp}/hy4-tp2.lock" "$SELF" "$@"
 fi
+# a run queued by the previous version of this script (copied nothing before the lock): copy now, build in the run
+[ -n "${HY4_TREE:-}" ] && [ -z "${HY4_TP2_COPIED:-}" ] && copy_tree
+n=${1:?name}; shift
 # HY4_SYNC_FILES="a b …": copy only these repo paths (scripts) to <work>/src on A and B, leaving the engine sources (and
 # the module built from them) as they are — for runs that must not pick up other work in progress on the Mac
 if [ -n "${HY4_TREE:-}" ]; then

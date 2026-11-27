@@ -9,6 +9,9 @@
 6. patches (P182 exl3_pdl, P185 exl3_nocl) bitwise == base: y at M = 1, 6, 16 (fused path), the three output modes;
    then µs per call base vs patch at M = 1, 6: one L2-cold call, and a back-to-back chain over weight copies (> L2;
    where PDL acts)
+7. --dec: every decode / verify linear shape of a step (rank 0), M = 1 / 6: µs one L2-cold call / a CUDA graph of
+   back-to-back calls over weight copies (--pred 1: behind an ordinary kernel), per patch of MINE; floor = bytes /
+   237 GB/s; --dec-check: current + MINE == base bitwise at M 1…64 (bf16 / acc modes at 1, 6, 16)
   tools/agent.sh exl3 --gpu python3 engine/tests/test_exl3.py --model /models/Hy4-flash-EXL3-4bpw"""
 import argparse
 import json
@@ -30,8 +33,16 @@ ap.add_argument("--model", required=True)
 ap.add_argument("--build-only", action="store_true")
 ap.add_argument("--bench-only", action="store_true", help="step 5 only")
 ap.add_argument("--patches-only", action="store_true", help="step 6 only")
+ap.add_argument("--dec", action="store_true", help="step 7 only: every decode / verify linear shape, µs and GB/s")
+ap.add_argument("--pred", type=int, default=0, help="with --dec: graph calls behind an ordinary kernel (1)")
+ap.add_argument("--only", default="", help="with --dec: these tags only (comma list)")
+ap.add_argument("--dec-check", action="store_true", help="with --dec: also bitwise == the base (patches off) at M 1…16, 64")
 a = ap.parse_args()
-m = ext.load("exl3", ["src/kernels/exl3/exl3.cu", "src/model/patches.cc"], log="/tmp/build-exl3.log")
+try:
+    m = ext.load("exl3", ["src/kernels/exl3/exl3.cu", "src/model/patches.cc"], log="/tmp/build-exl3.log")
+except Exception:
+    print(open("/tmp/build-exl3.log").read()[-6000:])
+    raise
 if a.build_only:
     print("[exl3] built")
     sys.exit(0)
@@ -175,6 +186,105 @@ def patches():
         del cp
 
 
+MINE = ("exl3_deep", "exl3_fin")  # exl3dec patches (P300…) switched on with --dec-check
+DEC = (  # tag, key, slice, calls a step (rank 0's slice, the decode / verify shapes of model.cc)
+    ("q_a", "model.layers.2.self_attn.q_a_proj", {}, 42),
+    ("kv_a", "model.layers.2.self_attn.kv_a_proj_with_mqa", {}, 42),
+    ("q_b", "model.layers.2.self_attn.q_b_proj", {"out": 8192}, 42),
+    ("gate_swa", "model.layers.2.self_attn.linear_gate", {"out": 8192}, 30),
+    ("gate_dsa", "model.layers.1.self_attn.linear_gate", {"out": 4096}, 12),
+    ("o_swa", "model.layers.2.self_attn.o_proj", {"inp": 8192}, 30),
+    ("o_dsa", "model.layers.1.self_attn.o_proj", {"inp": 4096}, 12),
+    ("idx_q", "model.layers.1.self_attn.compressed_indexer.query_projection", {}, 12),
+    ("sh_gate", "model.layers.2.mlp.shared_experts.gate_proj", {"out": 768}, 41),
+    ("sh_up", "model.layers.2.mlp.shared_experts.up_proj", {"out": 768}, 41),
+    ("sh_down", "model.layers.2.mlp.shared_experts.down_proj", {"inp": 768}, 41),
+    ("lat_down", "model.layers.2.mlp.routed_expert_down_proj", {}, 41),
+    ("lat_up", "model.layers.2.mlp.routed_expert_up_proj", {}, 41),
+    ("dense_gate", "model.layers.0.mlp.gate_proj", {"out": 6912}, 1),
+    ("dense_up", "model.layers.0.mlp.up_proj", {"out": 6912}, 1),
+    ("dense_down", "model.layers.0.mlp.down_proj", {"inp": 6912}, 1),
+    ("lm_head", "lm_head", {"out": 60416}, 1),
+)
+
+
+def dec():
+    """step 7: µs per call at M 1 / 6 — one L2-cold call, and a CUDA graph of back-to-back calls over weight copies
+    (> L2: DRAM, behind a predecessor as in the step graph); floor = bytes / 237 GB/s (GB10 streaming read)"""
+    global ok
+    fl = torch.ones((1 << 30) // 4, device="cuda")
+    fl.sum()
+    e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    ts = []
+    for _ in range(5):
+        e0.record(); fl.sum(); e1.record(); torch.cuda.synchronize(); ts.append(e0.elapsed_time(e1))
+    print(f"[exl3] 7. decode shapes (torch read 1 GiB: {(1 << 30) / statistics.median(ts) / 1e6:.0f} GB/s)")
+    del fl
+    VARS = [("cur", ())] + [(p, (p,)) for p in MINE] + ([("all", MINE)] if len(MINE) > 1 else [])
+    tot = {M: [[0.0, 0.0] for _ in VARS] for M in (1, 6)}
+    for tag, key, sl, n in DEC:
+        if a.only and tag not in a.only.split(","):
+            continue
+        tr, su, sv = get(key, **sl)
+        nbytes = tr.numel() * 2 + su.numel() * 2 + sv.numel() * 2
+        S = m.split(su.numel(), sv.numel())
+        if a.dec_check:  # the current path (default patches + MINE, ws) == the base (no patches, cluster kernel)
+            res = True
+            for M in (1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17, 33, 64):
+                x = torch.randn(M, su.numel(), device="cuda").bfloat16()
+                for p in ("exl3_pdl", "exl3_nocl") + MINE:
+                    m.set_patch(p, True)
+                cur = m.linear(tr, su, sv, x, 0, True)
+                for p in ("exl3_pdl", "exl3_nocl") + MINE:
+                    m.set_patch(p, False)
+                res &= same(cur, m.linear(tr, su, sv, x, 0, False))
+                if M in (1, 6, 16):  # bf16 out, acc
+                    y0 = torch.randn(M, sv.numel(), device="cuda")
+                    for p in ("exl3_pdl", "exl3_nocl") + MINE:
+                        m.set_patch(p, True)
+                    cb, ca = m.linear(tr, su, sv, x, 1, True), m.linear(tr, su, sv, x, 2, True, y0.clone())
+                    for p in ("exl3_pdl", "exl3_nocl") + MINE:
+                        m.set_patch(p, False)
+                    res &= same(cb, m.linear(tr, su, sv, x, 1, False)) and same(ca, m.linear(tr, su, sv, x, 2, False, y0.clone()))
+            m.set_patch("exl3_pdl", True), m.set_patch("exl3_nocl", True)
+            ok &= res
+        nc = max(2, -(-(96 << 20) // nbytes))
+        cp = [tr.clone() for _ in range(nc)]
+        calls = max(16, 2 * nc)
+        line = []
+        for M in (1, 6):
+            x = torch.randn(M, su.numel(), device="cuda").bfloat16()
+            cell = []
+            pr = statistics.median(m.bench_graph(cp, su, sv, x, 0, calls, 9, 2)) * 1e3 if a.pred else 0.0
+            if a.pred:
+                cell.append(f"(pred {pr:.1f})")
+            for vi, (vn, on) in enumerate(VARS):
+                for p in MINE:
+                    m.set_patch(p, p in on)
+                one = statistics.median(m.bench(tr, su, sv, x, 0, True, 20, 256 << 20)) * 1e3
+                gr = statistics.median(m.bench_graph(cp, su, sv, x, 0, calls, 9, a.pred)) * 1e3
+                if a.pred:
+                    gr -= pr
+                tot[M][vi][0] += n * gr
+                tot[M][vi][1] += n * (nbytes / 237e3)
+                cell.append(f"{vn} {gr:.1f}" + (f" ({nbytes / gr / 1e3:.0f} GB/s)" if vi in (0, len(VARS) - 1) else "")
+                            if a.pred else f"{vn} {one:.1f}/{gr:.1f}" + (f" ({nbytes / gr / 1e3:.0f} GB/s)" if vi in (0, len(VARS) - 1) else ""))
+            for p in MINE:
+                m.set_patch(p, False)
+            line.append(f"M={M} " + " ".join(cell))
+        fl_us = nbytes / 237e3
+        print(f"  {tag:10s} {su.numel():5d}->{sv.numel():5d} S={S} {nbytes / 1e6:6.2f} MB x{n:2d} floor {fl_us:6.1f} us · "
+              + " · ".join(line) + (f" · bitwise {'=' if res else 'DIFF'}" if a.dec_check else ""))
+        del cp
+    for M in (1, 6):
+        print(f"  step sum M={M} (graph, ms; floor {tot[M][0][1] / 1e3:.2f}): "
+              + " · ".join(f"{vn} {tot[M][vi][0] / 1e3:.2f}" for vi, (vn, _) in enumerate(VARS)))
+
+
+if a.dec:
+    dec()
+    print(f"[exl3] {'all passed' if ok else 'FAILED'}")
+    sys.exit(0 if ok else 1)
 if a.patches_only:
     W["lm_head(K6)"] = get("lm_head", out=60416)
     patches()

@@ -28,4 +28,19 @@ void onehot_rows(float* q, int V, const int* tok, int n, cudaStream_t s);
 void dfly_lists(const int* sel, int nsel, int layer, const int* slot, const int* anchor, int B, int* list, int ld,
                 cudaStream_t s);
 
+// P350 l2pf: the ranges' bytes (in order, up to budget bytes in all; each cut to whole 16-byte units from its first
+// 16-byte-aligned byte) touched into L2 by one block's paced 8 KiB bulk prefetches (p350_l2pf.cuh): after delay_ns,
+// at gbps GB/s (0: all at once). Writes nothing.
+constexpr int kL2pfMax = 16;
+struct L2Range {
+  const void* p;
+  size_t bytes;
+};
+struct L2pfList {
+  const char* ptr[kL2pfMax];
+  unsigned long long bytes[kL2pfMax];
+  int n;
+};
+void l2_prefetch(const L2Range* rs, int n, size_t budget, long long delay_ns, double gbps, cudaStream_t s);
+
 }  // namespace hy4

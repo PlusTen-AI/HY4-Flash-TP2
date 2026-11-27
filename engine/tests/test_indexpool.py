@@ -12,8 +12,11 @@ A token stream runs through prefill chunks, decode steps, a verify step and a ro
      scores with the tie rule (higher score, then lower group); split + merge == one-rank selection, bitwise (also an
      all-tie row).
   3. batch invariance: rows alone (M = 1) vs in verify / prefill batches and a mixed 3-sequence batch, bitwise.
-  4. ms per DSA layer (CUDA events, median, L2 flushed before each run): decode 1 row at 128K and 1M context and prefill
-     4096 rows at 32K, rank 0's half of the groups in a KvPool (VMM) cache, against the bytes floor (groups × 132 B)."""
+  4. P330 / P331 / P332 (idx_pf_sel, idx_proj_pf, idx_score_pf) vs the base, bitwise: projection M = 17 … 4096; scores
+     and candidate lists on real keys and on random keys at 20K / 128K / 512K (both ranks, tie rows, 2 sequences).
+  5. ms per DSA layer (CUDA events, median, L2 flushed before each run): decode 1 row at 128K and 1M context and prefill
+     4096 rows at --pf contexts (base, P331 + P332, P330 + P331 + P332 with its stages), rank 0's half of the groups in a
+     KvPool (VMM) cache, the engine's idx_select workspace, against the bytes floor (groups × 132 B)."""
 import argparse
 import functools
 import json
@@ -41,8 +44,13 @@ ap.add_argument("--ctx", type=int, default=12000, help="prefilled tokens before 
 ap.add_argument("--runs", type=int, default=21)
 ap.add_argument("--no-time", action="store_true")
 ap.add_argument("--only-time", action="store_true")
+ap.add_argument("--pf", default="32", help="prefill 4096-row timings at these contexts (K tokens, comma list)")
+ap.add_argument("--no-dec", action="store_true", help="skip the decode timings")
+ap.add_argument("--no-p330", action="store_true", help="skip the P330 checks")
+ap.add_argument("--st", default="", help="timing: P330 stages also at these sample strides (comma list)")
+ap.add_argument("--ws-mb", type=int, default=0, help="timing: idx_select workspace MiB (0: the engine's at 1M)")
 a = ap.parse_args()
-m = ext.load("indexpool", ["src/kernels/indexpool/indexpool.cu", "src/core/kv_pool.cc"],
+m = ext.load("indexpool", ["src/kernels/indexpool/indexpool.cu", "src/core/kv_pool.cc", "src/model/patches.cc"],
              log=os.environ.get("HY4_BUILD_LOG"), ldflags=["-lcuda"])
 dev = "cuda"
 torch.manual_seed(0)
@@ -644,6 +652,103 @@ if not a.only_time:
     if not all(alone) or not bool((one == two).all()):
         FAIL.append("batch invariance")
 
+# ---- P330 idx_pf_sel: scores (keys-as-A kernel) and the sampled-bound selection vs the base, bitwise ---------------
+def fill_random(pool, n_local):
+    pg = pool[0]
+    keys = torch.randint(0, 0x7F, (pg.shape[0], 8192), dtype=torch.uint8, device=dev)
+    keys |= (torch.randint(0, 2, keys.shape, device=dev, dtype=torch.uint8) << 7)
+    pg[:, :8192] = keys
+    sc = torch.exp2(torch.randint(-12, -6, (pg.shape[0], 64), device=dev).float())
+    pg[:, 8192:] = sc.view(torch.uint8).view(pg.shape[0], 256)
+
+
+def p330_check(c, q8, wq, seqs, max_pos, label, ws_rows=None):
+    """base vs P330 / P332 on one cache: scores of every row (idx_score vs the keys-as-A kernel), candidate lists (base,
+    P330, P332, P330 at sample stride 32); the P330 path forced from 2048 local groups."""
+    M = q8.shape[0]
+    ldl = ((max(1, idx_lg(max_pos // 4, c["rank"], c["nrank"])) + 127) // 128) * 128
+    L0 = torch.full((M, ldl), float("nan"), device=dev)
+    L1 = torch.full((M, ldl), float("nan"), device=dev)
+    m.score_into(q8, wq, seqs, 0, M, max_pos, c["pool"], c["tail"], c["rank"], c["nrank"], L0)
+    m.score2_into(q8, wq, seqs, 0, M, max_pos, c["pool"], c["tail"], c["rank"], c["nrank"], L1)
+    ok = True
+    ok &= same(f"P330 {label}: scores, keys-as-A kernel vs base ({M} rows)", torch.nan_to_num(L1, nan=7.0),
+               torch.nan_to_num(L0, nan=7.0))
+    wsb = m.ws_bytes(ws_rows or M, max_pos, c["nrank"])
+    ws = torch.empty(wsb, dtype=torch.uint8, device=dev)
+    out = []
+    for on in (False, True, 2, 3):
+        m.set_patch("idx_pf_sel", on is True or on == 3)
+        m.set_patch("idx_score_pf", on == 2)
+        m.p330_st(32 if on == 3 else 0, 0, 2048)  # the path from 2048 groups (the cases below); 3: stride 32
+        cand = torch.full((M, 512, 2), -7, dtype=torch.int32, device=dev)
+        m.select(q8, wq, seqs, max_pos, c["pool"], c["tail"], c["rank"], c["nrank"], cand, ws)
+        out.append(cand)
+    m.set_patch("idx_pf_sel", False)
+    m.set_patch("idx_score_pf", False)
+    ok &= same(f"P330 {label}: candidate lists vs base", out[1], out[0])
+    ok &= same(f"P332 {label}: candidate lists vs base", out[2], out[0])
+    ok &= same(f"P330 {label}: candidate lists at sample stride 32 vs base", out[3], out[0])
+    m.p330_st(0, 0, 0)
+    return ok
+
+
+if not a.no_p330:
+    # P331 idx_proj_pf: the prefill projection vs the base (k̃, hw and the fp32 y), M = 17 … 4096
+    for Mp in (17, 65, 300, 4096):
+        xp = rows_x(Mp)
+        m.set_patch("idx_proj_pf", False)
+        b = m.proj(xp, W)
+        m.set_patch("idx_proj_pf", True)
+        t = m.proj(xp, W)
+        m.set_patch("idx_proj_pf", False)
+        same(f"P331 proj M={Mp}: y, k̃, hw vs base", torch.cat([t[2].view(-1).view(torch.uint8), t[0].view(-1).view(torch.uint8),
+             t[1].view(-1).view(torch.uint8)]), torch.cat([b[2].view(-1).view(torch.uint8), b[0].view(-1).view(torch.uint8),
+             b[1].view(-1).view(torch.uint8)]))
+    # real keys: the one-rank cache of the stream above (3003 groups), a 300-row prefill tile + 6 rows with ties
+    if not a.only_time:
+        p0, n = N - 306, 306
+        sq = seqs_t([(0, p0, 0, n)])
+        _, hw, _ = m.proj(Xc[p0:p0 + n], W)
+        q8, wq = m.query(torch.cat([QX[:L_rb], QY[L_rb:N]])[p0:p0 + n], hw, sq, W)
+        wq = wq.clone()
+        wq[:3] = 0
+        wq[3:6, 4:] = 0
+        p330_check(caches[0], q8, wq, sq, N - 1, "real keys, one rank, 306 rows at 11.7K")
+    # random keys in VMM caches, both ranks: 4096-row chunks at 20K / 128K (ties in the first rows), 2 sequences
+    for ctx, M in ((20480, 4096), (131072, 4096), (524288, 512)):
+        p_last = ctx + M - 1
+        U = (p_last + 1) // 4
+        rows = []
+        x, qi = rows_x(M), (torch.randn(M, 16, 128, device=dev) * 0.5).bfloat16()
+        sq = seqs_t([(0, ctx, 0, M)])
+        _, hw, _ = m.proj(x, W)
+        q8, wq = m.query(qi, hw, sq, W)
+        wq = wq.clone()
+        wq[:8] = 0
+        wq[8:16, 2:] = 0
+        for rk in range(2):
+            ul = idx_lg(U + 1, rk, 2)
+            pl = m.vmm_pool(1, (ul + 63) // 64 + 1)
+            fill_random(pl, ul)
+            c = dict(pool=pl, tail=torch.zeros(1, 16, 128, dtype=torch.bfloat16, device=dev), rank=rk, nrank=2)
+            p330_check(c, q8, wq, sq, p_last, f"rank {rk}, {M} rows at {ctx // 1024}K", ws_rows=min(M, 1024))
+            del c, pl
+            m.vmm_free()
+    # two sequences in one batch (slots 0, 1 of one pool), both ranks
+    M1, M2, ctx = 1500, 700, 65536
+    pl = torch.empty(2, (idx_lg((ctx + M1) // 4 + 1, 0, 2) + 63) // 64 + 1, 64 * 132, dtype=torch.uint8, device=dev)
+    fill_random(pl[0:1], 0)
+    fill_random(pl[1:2], 0)
+    sq = seqs_t([(0, ctx, 0, M1), (1, ctx // 2, M1, M2)])
+    x, qi = rows_x(M1 + M2), (torch.randn(M1 + M2, 16, 128, device=dev) * 0.5).bfloat16()
+    _, hw, _ = m.proj(x, W)
+    q8, wq = m.query(qi, hw, sq, W)
+    for rk in range(2):
+        c = dict(pool=pl, tail=torch.zeros(2, 16, 128, dtype=torch.bfloat16, device=dev), rank=rk, nrank=2)
+        p330_check(c, q8, wq, sq, ctx + M1 - 1, f"rank {rk}, 2 sequences ({M1} + {M2} rows)")
+    del pl
+
 # ---- timing ----------------------------------------------------------------------------------------------------
 if not a.no_time:
     flush = torch.empty(256 << 20, dtype=torch.uint8, device=dev)
@@ -661,15 +766,7 @@ if not a.no_time:
     del big, big2
     print(f"[idx] stream copy {bw:.0f} GB/s (read + write) — the floor below uses it")
 
-    def fill_random(pool, n_local):
-        pg = pool[0]
-        keys = torch.randint(0, 0x7F, (pg.shape[0], 8192), dtype=torch.uint8, device=dev)
-        keys |= (torch.randint(0, 2, keys.shape, device=dev, dtype=torch.uint8) << 7)
-        pg[:, :8192] = keys
-        sc = torch.exp2(torch.randint(-12, -6, (pg.shape[0], 64), device=dev).float())
-        pg[:, 8192:] = sc.view(torch.uint8).view(pg.shape[0], 256)
-
-    def timed(name, M, p_last, ctx_groups):
+    def timed(name, M, p_last, ctx_groups, patch=False):
         """rank 0's chain for M rows ending at p_last (one sequence), keys of rank 0 / rank 1 in VMM caches."""
         U = (p_last + 1) // 4
         c = []
@@ -681,11 +778,18 @@ if not a.no_time:
         p0 = p_last - M + 1
         seqs = seqs_t([(0, p0, 0, M)])
         x, qi = rows_x(M), (torch.randn(M, 16, 128, device=dev) * 0.5).bfloat16()
-        ws = torch.empty(m.ws_bytes(M, p_last, 2), dtype=torch.uint8, device=dev)
+        # the engine's workspace: min(256 rows at 1M, 512 MiB), ≥ one row (model.cc iws_bytes_)
+        wsb = max(m.ws_bytes(1, max(p_last, 1048575), 2), min(m.ws_bytes(256, 1048575, 2), 512 << 20))
+        if a.ws_mb:
+            wsb = a.ws_mb << 20
+        ws = torch.empty(wsb, dtype=torch.uint8, device=dev)
         cand = torch.empty(2, M, 512, 2, dtype=torch.int32, device=dev)
         idx = torch.empty(M, 2048, dtype=torch.int32, device=dev)
         _, hw, _ = m.proj(x, W)
         q8, wq = m.query(qi, hw, seqs, W)
+        m.set_patch("idx_pf_sel", patch == 2)
+        m.set_patch("idx_score_pf", patch >= 1)
+        m.set_patch("idx_proj_pf", patch >= 1)
         m.select(q8, wq, seqs, p_last, c[1]["pool"], c[1]["tail"], 1, 2, cand[1], ws)  # the peer's list (untimed)
         e = [torch.cuda.Event(enable_timing=True) for _ in range(7)]
         res = {k: [] for k in ("proj", "pool", "query", "score", "select", "merge", "total")}
@@ -712,22 +816,41 @@ if not a.no_time:
         for it in range(a.runs):
             flush.zero_()
             e[0].record()
-            m.score_into(q8, wq, seqs, 0, M, p_last, c[0]["pool"], c[0]["tail"], 0, 2, Ls)
+            (m.score2_into if patch else m.score_into)(q8, wq, seqs, 0, M, p_last, c[0]["pool"], c[0]["tail"], 0, 2, Ls)
             e[1].record()
             torch.cuda.synchronize()
             res["score"].append(e[0].elapsed_time(e[1]))
         md = {k: statistics.median(v) for k, v in res.items()}
+        if patch == 2:
+            pr = [m.p330_prof(q8, wq, seqs, p_last, c[0]["pool"], c[0]["tail"], 0, 2, cand[0], ws) for _ in range(3)]
+            pr = [statistics.median(v[i] for v in pr) for i in range(5)]
+            print(f"[idx]   P330 stages: sample score {pr[0]:.3f} · T0 {pr[1]:.3f} · main score {pr[2]:.3f} · select "
+                  f"{pr[3]:.3f} · (main score keeping nothing {pr[4]:.3f}) ms")
+            for stv in (int(v) for v in a.st.split(",") if v):
+                for rows in (0,):
+                    m.p330_st(stv, rows, 0)
+                    pr = [m.p330_prof(q8, wq, seqs, p_last, c[0]["pool"], c[0]["tail"], 0, 2, cand[0], ws) for _ in range(3)]
+                    pr = [statistics.median(v[i] for v in pr) for i in range(5)]
+                    print(f"[idx]   P330 st {stv} rows/pass {rows or 'ws'}: sample score {pr[0]:.3f} · T0 {pr[1]:.3f} · "
+                          f"main score {pr[2]:.3f} · select {pr[3]:.3f} = {sum(pr[:4]):.3f} ms")
+            m.p330_st(0, 0, 0)
         ul = idx_lg(U, 0, 2)
         floor_us = ul * 132 / bw / 1e3
-        print(f"[idx] {name}: {M} row(s) at {p_last + 1} context, rank 0 holds {ul} of {U} groups "
+        m.set_patch("idx_pf_sel", False)
+        m.set_patch("idx_score_pf", False)
+        m.set_patch("idx_proj_pf", False)
+        print(f"[idx] {name}{['', ' P331+P332', ' P330+P331+P332'][patch]}: {M} row(s) at {p_last + 1} context, rank 0 holds {ul} of {U} groups "
               f"({ul * 132 / 1e6:.2f} MB): total {md['total']:.3f} ms = proj {md['proj']:.3f} · pool {md['pool']:.3f} · "
               f"query {md['query']:.3f} · select {md['select']:.3f} (score alone {md['score']:.3f}) · "
               f"merge {md['merge']:.3f}; bytes floor {floor_us:.1f} µs")
         m.vmm_free()
 
-    timed("decode 128K", 1, 131072 - 256 - 1, None)
-    timed("decode 1M", 1, 1048576 - 256 - 1, None)
-    timed("prefill 4096 at 32K", 4096, 32768 + 4096 - 1, None)
+    if not a.no_dec:
+        timed("decode 128K", 1, 131072 - 256 - 1, None)
+        timed("decode 1M", 1, 1048576 - 256 - 1, None)
+    for k in (int(v) for v in a.pf.split(",") if v):
+        for on in (0, 1, 2):
+            timed(f"prefill 4096 at {k}K", 4096, 1024 * k + 4096 - 1, None, on)
 
 print(f"[idx] {'ALL OK' if not FAIL else 'FAIL: ' + ', '.join(FAIL)}")
 sys.exit(1 if FAIL else 0)

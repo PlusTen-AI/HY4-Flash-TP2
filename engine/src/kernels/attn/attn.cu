@@ -2,6 +2,8 @@
 #include "kernels/attn/attn.h"
 
 #include <algorithm>
+#include <cstring>
+#include <vector>
 
 #include "core/log.h"
 #include "model/patches.h"
@@ -681,6 +683,9 @@ int smem_max() {
 }
 
 #include "kernels/attn/p184_core_pf.cuh"  // P184 attn_core_pf
+#include "kernels/attn/p280_core_pf.cuh"  // P280 attn_pf2
+#include "kernels/attn/p290_core_dec.cuh"  // P290 attn_dec
+#include "kernels/attn/p291_kvb12.cuh"  // P291 attn_kvb12
 
 }  // namespace
 
@@ -698,6 +703,42 @@ bool attn_wkvb_prep(const half* kvb, int H, bf16* uk_hi, bf16* uk_lo, bf16* uv_h
   return h != 0;
 }
 
+bool attn_wkvb_pack12(const uint16_t* kvb, int H, AttnWkvb& w, void* (*alloc)(void* ctx, size_t bytes), void* ctx) {
+  std::vector<uint16_t> bf((size_t)H * 448 * kKvLora);
+  for (size_t i = 0; i < bf.size(); i++) {  // fp16 → bf16 bits, exact only
+    __half_raw hr;
+    hr.x = kvb[i];
+    const float f = __half2float(__half(hr));
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    if (u & 0xFFFFu) return false;
+    bf[i] = uint16_t(u >> 16);
+  }
+  struct Planes {
+    std::vector<uint8_t> blk, base;
+    std::vector<uint32_t> xo, xe;
+  } pk[1];
+  // W_UK only: attn_out read through the 12-bit copy measured slower than the bf16 base (8 serial k64 steps a CTA)
+  const bool ok = p291::pack(H, kKvLora, kNope, [&](int h, int n, int k) { return bf[((size_t)h * 448 + k) * kKvLora + n]; },
+                             pk[0].blk, pk[0].base, pk[0].xo, pk[0].xe);
+  if (!ok) return false;
+  AttnW12 out[1];
+  for (int i = 0; i < 1; i++) {
+    auto up = [&](const void* src, size_t n) {
+      void* d = alloc(ctx, std::max<size_t>(n, 16));
+      if (n) CUDA_CHECK(cudaMemcpy(d, src, n, cudaMemcpyHostToDevice));
+      return d;
+    };
+    Planes& q = pk[i];
+    out[i].lo = static_cast<const uint8_t*>(up(q.blk.data(), q.blk.size()));
+    out[i].base = static_cast<const uint8_t*>(up(q.base.data(), q.base.size()));
+    out[i].xo = static_cast<const uint32_t*>(up(q.xo.data(), q.xo.size() * 4));
+    out[i].xe = static_cast<const uint32_t*>(up(q.xe.data(), q.xe.size() * 4));
+  }
+  w.uk12 = out[0];
+  return true;
+}
+
 void attn_prep(const bf16* cq, int ldcq, const bf16* wq, bf16* cq_out, int ldo, const bf16* kv, int ldkv,
                const bf16* wkv, const AttnRow* rows, int M, float theta, AttnCache c, bf16* krow, cudaStream_t s) {
   if (M <= 0) return;
@@ -711,7 +752,14 @@ void attn_q_absorb(const bf16* q, const AttnWkvb& w, const AttnRow* rows, int M,
   if (M <= 0) return;
   const int H = w.heads;
   const long xm = (long)H * kQkDim, ym = (long)H * kKvRow;
-  if (M <= 16)
+  if (patch::on(patch::attn_kvb12) && w.uk12.lo && !w.uk_lo && M <= 64) {  // P291
+    if (M <= 16)
+      p291::k_bmm12<16, 0, 3, 3><<<dim3(H, kKvLora / 64 + 1, 1), 128, 0, s>>>(q, xm, kQkDim, w.uk12, kKvLora, kNope, M, q576,
+                                                                        ym, kKvRow, nullptr, 0, rows, theta);
+    else
+      p291::k_bmm12<64, 0, 3, 3><<<dim3(H, kKvLora / 64 + 1, 1), 128, 0, s>>>(q, xm, kQkDim, w.uk12, kKvLora, kNope, M, q576,
+                                                                        ym, kKvRow, nullptr, 0, rows, theta);
+  } else if (M <= 16)
     k_bmm<16, 0><<<dim3(H, kKvLora / 64 + 1, 1), 128, 0, s>>>(q, xm, kQkDim, w.uk_hi, w.uk_lo, kKvLora, kNope, M, q576,
                                                              ym, kKvRow, nullptr, 0, rows, theta);
   else
@@ -752,9 +800,11 @@ void attn_core(const bf16* q576, int H, int h0, int nh, const float* sink, const
   const int rs = M * P.nhs;
   if (rs < kDecCtas) {
     if (!ws) qlog::fail("attn", "core: no workspace");
-    if (exact_p) k_core<true, true><<<rs * P.nch, kT, smem, s>>>(P);
+    if (patch::on(patch::attn_dec) && p290::run(P, rs, exact_p, s)) {
+    } else if (exact_p) k_core<true, true><<<rs * P.nch, kT, smem, s>>>(P);
     else k_core<true, false><<<rs * P.nch, kT, smem, s>>>(P);
-  } else if (!(patch::on(patch::attn_core_pf) && p184::run(P, rs, exact_p, s))) {
+  } else if (!(patch::on(patch::attn_pf2) && p280::run(P, rs, exact_p, s)) &&
+             !(patch::on(patch::attn_core_pf) && p184::run(P, rs, exact_p, s))) {
     if (exact_p) k_core<false, true><<<rs, kT, smem, s>>>(P);
     else k_core<false, false><<<rs, kT, smem, s>>>(P);
   }

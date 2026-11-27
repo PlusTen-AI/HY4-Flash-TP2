@@ -84,7 +84,6 @@ import qlog
 from copy_draft import MIN_COPY, Copier
 
 LOOP_SPAN, LOOP_PERIOD = 256, 8  # loop guard: the last 256 thinking tokens repeat a pattern of ≤ 8 tokens
-CKPT_MIN = 1024  # P146: no checkpoint below this history (it would save less prefill than its chunks are worth)
 
 
 # P230 verify_cost: confidence-logit bin width of the calibration, the labels the head's own σ(conf) (or, without the
@@ -407,7 +406,9 @@ class Scheduler:
         """A checkpoint of slot s at its history (a prompt's end, a prefill chunk's), if the pool has the chunks beyond
         the running requests' reservations; at the cap first the one adding the fewest positions over the one below"""
         q = len(s.hist)
-        if not self.ck_n or q < CKPT_MIN or any(p == q for p, _ in s.ck.values()):
+        # (any length: a short prompt's end is where its next turn leaves the history — the template drops the
+        # reply's reasoning unless thinking is preserved — and the chunks come back first when the pool is short)
+        if not self.ck_n or q < 1 or any(p == q for p, _ in s.ck.values()):
             return
         if len(s.ck) >= self.ck_n:
             ps = sorted((p, k) for k, (p, _) in s.ck.items())

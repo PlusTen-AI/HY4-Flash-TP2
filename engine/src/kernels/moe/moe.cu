@@ -803,12 +803,16 @@ __global__ void __launch_bounds__(kLatent / 4) k_comb(const bf16* __restrict__ o
 
 // ---- patches (patches.def) ------------------------------------------------------------------------------------
 const patch::Id kP243 = patch::moe_route_topk;
+const patch::Id kP270 = patch::moe_pf_gu, kP271 = patch::moe_pf_dncomb, kP272 = patch::moe_route_pf;
 }  // namespace
 }  // namespace hy4
 
 namespace hy4 {
 namespace {
 #include "kernels/moe/p243_moe_route_topk.cuh"
+#include "kernels/moe/p270_moe_pf_gu.cuh"
+#include "kernels/moe/p271_moe_pf_dn.cuh"
+#include "kernels/moe/p272_moe_route_pf.cuh"
 }  // namespace
 
 // ---- host -----------------------------------------------------------------------------------------------------
@@ -823,6 +827,7 @@ struct MoeScratch {
   half* xd = nullptr;       // [P][768]
   bf16* o = nullptr;        // [P][1536]
   unsigned* ticket = nullptr;  // P243: last-CTA ticket (0 between calls)
+  int* cnt = nullptr;          // P271: [T][6] combine tickets (0 between calls)
 };
 
 MoeScratch* moe_scratch(int max_rows) {
@@ -839,10 +844,14 @@ MoeScratch* moe_scratch(int max_rows) {
   CUDA_CHECK(cudaMalloc(&s->o, P * kLatent * 2));
   CUDA_CHECK(cudaMalloc(&s->ticket, 4));
   CUDA_CHECK(cudaMemset(s->ticket, 0, 4));
+  CUDA_CHECK(cudaMalloc(&s->cnt, size_t(max_rows) * p271::kNB * 4));
+  CUDA_CHECK(cudaMemset(s->cnt, 0, size_t(max_rows) * p271::kNB * 4));
   static bool attr = false;
   if (!attr) {
     CUDA_CHECK(cudaFuncSetAttribute(k_gu_pf, cudaFuncAttributeMaxDynamicSharedMemorySize, kPfSmemGU));
     CUDA_CHECK(cudaFuncSetAttribute(k_dn_pf, cudaFuncAttributeMaxDynamicSharedMemorySize, kPfSmemD));
+    CUDA_CHECK(cudaFuncSetAttribute(p270::k_gu, cudaFuncAttributeMaxDynamicSharedMemorySize, p270::kSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(p272::kern(), cudaFuncAttributeMaxDynamicSharedMemorySize, p272::kC::SMEM));
     attr = true;
   }
   return s;
@@ -851,12 +860,18 @@ MoeScratch* moe_scratch(int max_rows) {
 void moe_scratch_free(MoeScratch* s) {
   if (!s) return;
   cudaFree(s->logits), cudaFree(s->hist), cudaFree(s->members), cudaFree(s->items), cudaFree(s->info);
-  cudaFree(s->xh), cudaFree(s->xd), cudaFree(s->o), cudaFree(s->ticket);
+  cudaFree(s->xh), cudaFree(s->xd), cudaFree(s->o), cudaFree(s->ticket), cudaFree(s->cnt);
   delete s;
 }
 
 const float* moe_logits(const MoeScratch* sc) { return sc->logits; }
 const int* moe_used(const MoeScratch* sc) { return sc->info + 1; }
+void moe_scratch_poison(MoeScratch* sc, cudaStream_t s) {
+  const size_t P = size_t(sc->max_rows) * kTopK;
+  CUDA_CHECK(cudaMemsetAsync(sc->xh, 0xff, 2 * P * kLatent * 2, s));
+  CUDA_CHECK(cudaMemsetAsync(sc->xd, 0xff, P * kMoeInterR * 2, s));
+  CUDA_CHECK(cudaMemsetAsync(sc->o, 0xff, P * kLatent * 2, s));
+}
 
 void moe_pack_expert(int rank, const int16_t* gate, const int16_t* up, const int16_t* down, uint32_t* tgu,
                      uint32_t* td) {
@@ -880,7 +895,9 @@ void moe_route(const MoeW& W, MoeScratch* sc, const bf16* x, int T, int* ids, fl
     CUDA_CHECK(cudaGetLastError());
     return;
   }
-  if (T > kDecMax) k_logits_pf<<<dim3(kExperts / 32, cdiv(T, 16)), 256, 0, s>>>(x, W.router, T, sc->logits);
+  if (T > kDecMax && patch::on(kP272))
+    p272::kern()<<<dim3(kExperts / p272::kTE, cdiv(T, p272::kC::TT)), p272::kNW * 32, p272::kC::SMEM, s>>>(x, W.router, T, sc->logits);
+  else if (T > kDecMax) k_logits_pf<<<dim3(kExperts / 32, cdiv(T, 16)), 256, 0, s>>>(x, W.router, T, sc->logits);
   else if (T == 1) k_logits_dec<1><<<dim3(kExperts / 4, 1), 128, 0, s>>>(x, W.router, T, sc->logits);
   else if (T == 2) k_logits_dec<2><<<dim3(kExperts / 4, 1), 128, 0, s>>>(x, W.router, T, sc->logits);
   else if (T <= 4) k_logits_dec<4><<<dim3(kExperts / 4, 1), 128, 0, s>>>(x, W.router, T, sc->logits);
@@ -905,12 +922,20 @@ void moe_experts(const MoeW& W, MoeScratch* sc, const bf16* xl, const int* ids, 
     k_place<<<nch, kChunk, 0, s>>>(ids, P, sc->hist, sc->members);
   }
   ExpArgs a{W, sc->items, sc->info, sc->members, xl, sc->xh, sc->xd, sc->o, w, P};
-  k_rot<<<P, 256, 0, s>>>(xl, ids, P, W.suh_gu, sc->xh);
+  const bool on270 = !dec && patch::on(kP270);
+  if (!on270) k_rot<<<P, 256, 0, s>>>(xl, ids, P, W.suh_gu, sc->xh);
   if (dec) {
     k_gu_dec<<<dim3(kMoeInterR / 128, items), 256, 0, s>>>(a);
     k_dn_dec<<<dim3(kLatent / 256, items), 256, 0, s>>>(a);
   } else {
-    k_gu_pf<<<dim3(kMoeInterR / 128, items), 256, kPfSmemGU, s>>>(a);
+    if (on270) p270::k_gu<<<dim3(kMoeInterR / p270::kN, items), p270::kThreads, p270::kSmem, s>>>(a);
+    else k_gu_pf<<<dim3(kMoeInterR / 128, items), 256, kPfSmemGU, s>>>(a);
+    if (!dec && patch::on(kP271)) {
+      p271::k_dn<<<dim3(p271::kNB, items), p271::kThreads, p271::kSmem, s>>>(p271::Args{a, ids, sc->cnt, yl});
+      p271::k_zero<<<cdiv(T, 8), 256, 0, s>>>(ids, T, yl);
+      CUDA_CHECK(cudaGetLastError());
+      return;
+    }
     k_dn_pf<<<dim3(kLatent / 256, items), 256, kPfSmemD, s>>>(a);
   }
   k_comb<<<T, kLatent / 4, 0, s>>>(sc->o, ids, yl);

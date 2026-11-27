@@ -45,8 +45,17 @@ void dhead_quant(const float* w, int N, int g, int tok0, int8_t* q, float* sc, c
 // part [B][dhead_ctas()] = the max key of each CTA's share of list[0 … n) (token ids, n ≥ 0) for rows x [B][ldx] bf16
 void dhead_part(const int8_t* q, const float* sc, const int* list, int n, const bf16* x, int B, int ldx,
                 uint64_t* part, cudaStream_t s);
+// P252: lg[b · ldl + j] = the logit l[b, list[j]] (the value whose key dhead_part takes) for j < n
+void dhead_logits(const int8_t* q, const float* sc, const int* list, int n, const bf16* x, int B, int ldx, float* lg,
+                  int ldl, cudaStream_t s);
+// P252: out [B][kVocab] fp32: out[b][v] = both[b · ldb + pos[v]] where pos[v] ≥ 0, −inf elsewhere
+void dhead_qfill(const float* both, int ldb, const int* pos, int B, float* out, cudaStream_t s);
 // out[b] = the token of the max key of both [b][w] (w = 2 · dhead_ctas(): both ranks' parts)
 void dhead_pick(const uint64_t* both, int B, int w, int* out, cudaStream_t s);
+
+// P250 prob_draft: qs[(slot[b] · kDflyLayers + step) · V …] = lg[b · V …] for b < B (a drafting step's fp32 rows into
+// each slot's draft rows, kept until that slot's verify; a plain copy). V % 4 == 0, 16-B aligned rows; slot: device [B]
+void dhead_qrows(const float* lg, int B, int V, const int* slot, int step, float* qs, cudaStream_t s);
 
 class DraftHead {
  public:
@@ -62,6 +71,11 @@ class DraftHead {
   bool use(cudaStream_t s);
   // out[b] = the list's argmax for rows x [B][ldx] bf16; collective (one all-gather of B · 2G keys)
   void argmax(const bf16* x, int B, int ldx, int* out, cudaStream_t s);
+  // P252 draft_subq: rows out [B][kVocab] fp32 = the list's logits l (those argmax compares) at its tokens, −inf
+  // elsewhere — a draft distribution over the list (deterministic, batch-invariant; both ranks the same rows);
+  // collective (one all-gather of B · ⌈n/2⌉ floats)
+  void logits(const bf16* x, int B, int ldx, float* out, cudaStream_t s);
+  int size() const { return n_; }
   std::string stats(bool reset);  // one line for the log
 
  private:
@@ -73,6 +87,9 @@ class DraftHead {
   float* sc_ = nullptr;   // [kVocab][12]
   int* list_ = nullptr;   // [kVocab]
   uint64_t *part_ = nullptr, *both_ = nullptr;  // [rows][G], [rows][2G]
+  float *lc_ = nullptr, *lb_ = nullptr;          // P252: [rows][⌈V/2⌉], [rows][2·⌈V/2⌉]
+  int* pos_ = nullptr;                           // P252: [kVocab] token → list index, −1 outside
+  std::vector<int> pos_h_;
   bool built_ = false, was_on_ = false, dirty_ = true, mode_ = true;
   int n_ = 0, S_ = 0;
   std::vector<float> cnt_;

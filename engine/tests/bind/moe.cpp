@@ -82,6 +82,7 @@ int used() {
   return u;
 }
 void set_patch(const std::string& name, bool on) { hy4::patch::set(name, on); }
+void poison() { hy4::moe_scratch_poison(g_s, cur()); }
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -93,4 +94,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("experts", &experts);
   m.def("used", &used);
   m.def("set_patch", &set_patch);
+  m.def("poison", &poison);
 }

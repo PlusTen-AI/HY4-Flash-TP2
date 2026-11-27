@@ -168,10 +168,12 @@ void run(const IhcW& w, bf16* R, const bf16* y, const float* post_in, int T, flo
 }  // namespace hy4
 
 #include "kernels/ihc/p241_ihc_onepass.cuh"
+#include "kernels/ihc/p360_ihc_dec.cuh"
 
 namespace hy4 {
 namespace {
 const patch::Id kP241 = patch::ihc_onepass;  // P241
+bool use360(int T) { return T <= p360::kMaxT && patch::on(patch::ihc_pdl); }  // P360
 }
 
 IhcW ihc_make(int nm, const float* fn, const float* base, const float* scale, const uint16_t* normw) {
@@ -198,6 +200,7 @@ void ihc_free(IhcW& w) {
 
 void ihc_post(bf16* R, const bf16* y, const float* post, int T, cudaStream_t s) {
   if (T <= 0) return;
+  if (use360(T)) return p360::post(R, y, post, T, s);
   const size_t n8 = size_t(T) * kQ / 8;
   k_post<<<unsigned((n8 + 255) / 256), 256, 0, s>>>(R, y, post, T);
   CUDA_CHECK(cudaGetLastError());
@@ -207,12 +210,23 @@ void ihc_pre(const IhcW& w, bf16* R, const bf16* y, const float* post_in, int T,
              cudaStream_t s) {
   if (w.nm != 8) qlog::fail("ihc", "ihc_pre needs a sublayer mixer (nm 8)");
   if (T >= p241::kMinT && patch::on(kP241)) return p241::run<8, false>(w, R, y, post_in, T, ws, post_out, inp, s);
+  if (use360(T)) return p360::run<8, false>(w, R, y, nullptr, nullptr, post_in, T, ws, post_out, inp, s);
   run<8, false>(w, R, y, post_in, T, ws, post_out, inp, s);
+}
+
+void ihc_pre_norm(const IhcW& w, bf16* R, const bf16* z, const bf16* zw, bf16* y, const float* post_in, int T,
+                  float* ws, float* post_out, bf16* inp, cudaStream_t s) {
+  if (w.nm != 8) qlog::fail("ihc", "ihc_pre_norm needs a sublayer mixer (nm 8)");
+  if (use360(T) && patch::on(patch::ihc_norm))
+    return p360::run<8, false>(w, R, z, zw, y, post_in, T, ws, post_out, inp, s);
+  rmsnorm(z, nullptr, zw, T, kHidden, kEps, y, nullptr, s);
+  ihc_pre(w, R, y, post_in, T, ws, post_out, inp, s);
 }
 
 void ihc_head(const IhcW& w, bf16* R, const bf16* y, const float* post_in, int T, float* ws, bf16* h, cudaStream_t s) {
   if (w.nm != 4) qlog::fail("ihc", "ihc_head needs the head mixer (nm 4)");
   if (T >= p241::kMinT && patch::on(kP241)) return p241::run<4, true>(w, R, y, post_in, T, ws, nullptr, h, s);
+  if (use360(T)) return p360::run<4, true>(w, R, y, nullptr, nullptr, post_in, T, ws, nullptr, h, s);
   run<4, true>(w, R, y, post_in, T, ws, nullptr, h, s);
 }
 

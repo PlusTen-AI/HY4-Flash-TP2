@@ -149,6 +149,31 @@ void flush() {
   if (!g_flush.defined()) g_flush = torch::ones({int64_t(64) << 20}, torch::dtype(torch::kFloat32).device(torch::kCUDA));
   g_sink = g_flush.sum();
 }
+
+// P291 attn_kvb12: the 12-bit copy of a kv_b's W_UK (fp16 [H·448, 512]) → a handle (−1: not built); q_absorb on it
+std::vector<hy4::AttnWkvb> g_w12;
+int wkvb_pack12(torch::Tensor kvb) {
+  TORCH_CHECK(kvb.dtype() == torch::kFloat16 && kvb.size(1) == 512 && kvb.size(0) % 448 == 0 && kvb.is_contiguous());
+  auto h = kvb.cpu();
+  hy4::AttnWkvb w;
+  auto alloc = [](void*, size_t n) {
+    void* p = nullptr;
+    TORCH_CHECK(cudaMalloc(&p, n) == cudaSuccess, "cudaMalloc");
+    return p;
+  };
+  if (!hy4::attn_wkvb_pack12(reinterpret_cast<const uint16_t*>(h.data_ptr()), int(kvb.size(0) / 448), w, alloc, nullptr))
+    return -1;
+  g_w12.push_back(w);
+  return int(g_w12.size()) - 1;
+}
+torch::Tensor q_absorb12(torch::Tensor q, torch::Tensor uk_hi, torch::Tensor rows, double theta, int hd) {
+  const int M = int(q.size(0)), H = int(q.size(1));
+  auto q576 = torch::empty({M, H, 576}, q.options());
+  auto w = W(uk_hi, {}, {}, {}, H);
+  if (hd >= 0) w.uk12 = g_w12.at(hd).uk12;
+  hy4::attn_q_absorb(B(q), w, R(rows), M, float(theta), B(q576), st());
+  return q576;
+}
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -163,4 +188,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("set_patch", &set_patch);
   m.def("big_cache", &big_cache);
   m.def("pool_free", &pool_free);
+  m.def("wkvb_pack12", &wkvb_pack12);
+  m.def("q_absorb12", &q_absorb12);
 }
