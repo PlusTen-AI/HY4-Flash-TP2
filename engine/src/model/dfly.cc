@@ -1,0 +1,586 @@
+// dfly.cc — DFly2 speculative decoding of Hy4 flash (contract: model.h; math: docs/model.md "DFly2 draft", the
+// reference tools/ref/dfly_ref.py; vLLM @c58be70 hy_v4/nvidia/dfly.py, common/dfly_speculator.py).
+// One drafting = one pass of the block (anchor + 5 mask rows) through the 5 draft layers — DSA-shaped MLA over the
+// target layer 25 / 29 / 33 / 37 / 41's position-split cache at that layer's IndexPool selection of the source row plus
+// the block's own rows (written into the target's cache at anchor … anchor + 5: the next verify overwrites them) — then
+// 5 sequential hidden-correction + target lm_head + greedy steps. Verification: one target step over [last, drafts…],
+// standard speculative sampling with the greedy drafts' one-hot q (spec_accept; temp 0: argmax matching).
+// Each draft also gets the checkpoint's confidence head (SpecSeq::conf, host fp32) for the server's verify lengths.
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+#include "core/log.h"
+#include "kernels/misc/misc.h"
+#include "model/layer.h"
+#include "model/model.h"
+#include "model/patches.h"
+
+namespace hy4 {
+
+void chk_stage(cudaStream_t s, const char* what, int line);  // model.cc
+void chk_begin(cudaStream_t s);
+#define CHK(what) chk_stage(s_, what, 4096 + __LINE__)
+
+namespace {
+template <typename T>
+T* dmalloc(size_t n) {
+  T* p = nullptr;
+  CUDA_CHECK(cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)));
+  CUDA_CHECK(cudaMemset(p, 0, std::max<size_t>(n, 1) * sizeof(T)));
+  return p;
+}
+constexpr int kLd = 2056;  // draft key list width (2048 selected + 6 block rows, rounded)
+constexpr int kHcI = 1536; // hidden_correction intermediate a rank
+}  // namespace
+
+struct DflyLayer {
+  bf16 *in_ln = nullptr, *post_ln = nullptr;
+  Engine::AttnW a;
+  Exl3Mat gate, up, down;
+};
+
+struct Engine::Dfly {
+  DflyLayer L[kDflyLayers];
+  Exl3Mat eh, hg, hu, hd;
+  bf16 *enorm = nullptr, *hnorm = nullptr, *fnorm = nullptr, *hidn = nullptr, *embn = nullptr, *gate = nullptr;
+  // drafting buffers (MD = 6 · slots rows)
+  bf16 *E, *X1, *X2, *A, *Y, *D, *H, *z, *zt, *hs, *eb, *hp, *fz, *hgo, *huo, *hact;
+  AttnRow* arow;
+  int *slot, *anchor, *tok, *list, *hrow, *drafts;
+  float *dlg, *prob, *temp0, *topp1;
+  int* topk0;
+  uint64_t *seed0, *ctr0;
+  int last_B = 0;
+  // verify / accept (logit_rows)
+  float *q, *a_temp, *a_topp, *a_minp, *s_prob;
+  int *a_topk, *a_next, *a_nacc, *a_pst, *a_qst, *a_dr, *a_ntok;
+  uint64_t *a_seed, *a_ctr;
+  PenSeq* a_pen;
+  bf16* tail_snap;  // P168 long copies: the slot's IndexPool tail rings before the step [12][16][128]
+  // confidence_head.proj (fp16 in the checkpoint, exact in fp32) on the host: SpecSeq::conf; empty: no head
+  std::vector<float> cw;
+  float cb = 0.f;
+  cudaEvent_t ev[5];
+  SpecStats stats;
+};
+
+void Engine::dfly_delete(Dfly* d) {
+  if (!d) return;
+  for (void* p : std::initializer_list<void*>{d->E, d->X1, d->X2, d->A, d->Y, d->D, d->H, d->z, d->zt, d->hs, d->eb,
+                                              d->hp, d->fz, d->hgo, d->huo, d->hact, d->arow, d->slot, d->anchor,
+                                              d->tok, d->list, d->hrow, d->drafts, d->dlg, d->prob, d->temp0,
+                                              d->topp1, d->topk0, d->seed0, d->ctr0, d->q, d->a_temp, d->a_topp,
+                                              d->a_minp, d->s_prob, d->a_topk, d->a_next, d->a_nacc, d->a_pst,
+                                              d->a_qst, d->a_dr, d->a_ntok, d->a_seed, d->a_ctr, d->a_pen,
+                                              d->tail_snap})
+    if (p) cudaFree(p);
+  for (auto e : d->ev) cudaEventDestroy(e);
+  delete d;
+}
+
+void Engine::dfly_init() {
+  if (dfl_) return;
+  Dfly* d = new Dfly();
+  dfl_.reset(d);
+  const std::string P = "model.dfly_layers.";
+  for (int l = 0; l < kDflyLayers; l++) {
+    DflyLayer& y = d->L[l];
+    const std::string p = P + std::to_string(l) + ".";
+    load_attn(y.a, p, true, false);
+    want_exl3(y.gate, p + "mlp.gate_proj");
+    want_exl3(y.up, p + "mlp.up_proj");
+    want_exl3(y.down, p + "mlp.down_proj");
+    want(p + "input_layernorm.weight", &y.in_ln);
+    want(p + "post_attention_layernorm.weight", &y.post_ln);
+  }
+  want_exl3(d->eh, P + "mtp_fusion.eh_proj");
+  want_exl3(d->hg, P + "hidden_correction.gate_proj");
+  want_exl3(d->hu, P + "hidden_correction.up_proj");
+  want_exl3(d->hd, P + "hidden_correction.down_proj");
+  want(P + "mtp_fusion.enorm.weight", &d->enorm);
+  want(P + "mtp_fusion.hnorm.weight", &d->hnorm);
+  want(P + "final_norm.weight", &d->fnorm);
+  want(P + "hidden_correction.hidden_norm.weight", &d->hidn);
+  want(P + "hidden_correction.embed_norm.weight", &d->embn);
+  flush();
+  {  // mtp_fusion.gate: fp32 in the checkpoint, bf16-exact (vLLM holds it as a bf16 parameter)
+    auto g = w_->slice(P + "mtp_fusion.gate");
+    if (g.size() != size_t(kHidden) * 4) qlog::fail("dfly", "mtp_fusion.gate: %zu B", g.size());
+    std::vector<uint16_t> b(kHidden);
+    for (int i = 0; i < kHidden; i++) {
+      uint32_t u;
+      std::memcpy(&u, g.data() + 4 * i, 4);
+      if (u & 0xffff) qlog::fail("dfly", "mtp_fusion.gate[%d] is not bf16-exact", i);
+      b[i] = uint16_t(u >> 16);
+    }
+    d->gate = static_cast<bf16*>(dev_alloc(kHidden * 2));
+    CUDA_CHECK(cudaMemcpy(d->gate, b.data(), kHidden * 2, cudaMemcpyHostToDevice));
+  }
+  if (w_->has(P + "confidence_head.proj.weight") && w_->has(P + "confidence_head.proj.bias")) {
+    auto f16 = [](const uint8_t* b) {  // IEEE half → float (exact)
+      const uint32_t h = uint32_t(b[0]) | uint32_t(b[1]) << 8, sg = (h & 0x8000u) << 16, e = (h >> 10) & 31,
+                     m = h & 1023;
+      float v = e == 0 ? std::ldexp(float(m), -24)
+                       : e == 31 ? (m ? NAN : INFINITY) : std::ldexp(float(m | 1024), int(e) - 25);
+      uint32_t u;
+      std::memcpy(&u, &v, 4);
+      u |= sg;
+      std::memcpy(&v, &u, 4);
+      return v;
+    };
+    auto w = w_->slice(P + "confidence_head.proj.weight"), b = w_->slice(P + "confidence_head.proj.bias");
+    if (w.size() != size_t(kHidden) * 2 || b.size() != 2)
+      qlog::fail("dfly", "confidence_head: %zu / %zu B (want fp16 [1, %d] + [1])", w.size(), b.size(), kHidden);
+    d->cw.resize(kHidden);
+    for (int i = 0; i < kHidden; i++) d->cw[i] = f16(w.data() + 2 * i);
+    d->cb = f16(b.data());
+  }
+  w_->drop_cache();
+  if (d->hg.out != kHcI || d->L[0].gate.out * 2 != kDflyInter) qlog::fail("dfly", "shapes: correction %d, mlp %d a rank",
+                                                                          d->hg.out, d->L[0].gate.out);
+  const int S = c_.slots, MD = kDflyBlock * S, LR = c_.logit_rows;
+  for (int l = 0; l < kDflyLayers; l++)
+    for (const Exl3Mat* m : {&d->L[l].a.qa, &d->L[l].a.kva, &d->L[l].a.qb, &d->L[l].a.gate, &d->L[l].a.o,
+                             &d->L[l].gate, &d->L[l].up, &d->L[l].down})
+      xws_bytes_ = std::max(xws_bytes_, exl3_ws_bytes(*m, MD));
+  for (const Exl3Mat* m : {&d->eh, &d->hg, &d->hu, &d->hd}) xws_bytes_ = std::max(xws_bytes_, exl3_ws_bytes(*m, MD));
+  grow_xws();
+  d->E = dmalloc<bf16>(size_t(MD) * kHidden), d->X1 = dmalloc<bf16>(size_t(MD) * kHidden);
+  d->X2 = dmalloc<bf16>(size_t(MD) * kHidden), d->A = dmalloc<bf16>(size_t(MD) * kHidden);
+  d->Y = dmalloc<bf16>(size_t(MD) * kHidden), d->D = dmalloc<bf16>(size_t(MD) * kHidden);
+  d->H = dmalloc<bf16>(size_t(MD) * kHidden);
+  d->z = dmalloc<bf16>(size_t(S) * 2 * kHidden), d->zt = dmalloc<bf16>(size_t(S) * kHidden);
+  d->hs = dmalloc<bf16>(size_t(S) * kHidden), d->eb = dmalloc<bf16>(size_t(S) * kHidden);
+  d->hp = dmalloc<bf16>(size_t(kDflyLayers) * S * kHidden), d->fz = dmalloc<bf16>(size_t(S) * kHidden);  // h' a step
+  d->hgo = dmalloc<bf16>(size_t(S) * kHcI), d->huo = dmalloc<bf16>(size_t(S) * kHcI);
+  d->hact = dmalloc<bf16>(size_t(S) * kHcI);
+  d->arow = dmalloc<AttnRow>(MD), d->slot = dmalloc<int>(S), d->anchor = dmalloc<int>(S), d->tok = dmalloc<int>(MD);
+  d->list = dmalloc<int>(size_t(MD) * kLd), d->hrow = dmalloc<int>(size_t(kDflyLayers) * S);
+  d->drafts = dmalloc<int>(size_t(kDflyLayers) * S);
+  d->dlg = dmalloc<float>(size_t(kDflyLayers) * S * kVocab), d->prob = dmalloc<float>(S);
+  d->temp0 = dmalloc<float>(S), d->topp1 = dmalloc<float>(S), d->topk0 = dmalloc<int>(S);
+  d->seed0 = dmalloc<uint64_t>(S), d->ctr0 = dmalloc<uint64_t>(S);
+  {
+    std::vector<float> one(S, 1.f);
+    CUDA_CHECK(cudaMemcpy(d->topp1, one.data(), S * 4, cudaMemcpyHostToDevice));
+  }
+  d->q = dmalloc<float>(size_t(LR) * kVocab);
+  d->a_temp = dmalloc<float>(LR), d->a_topp = dmalloc<float>(LR), d->a_minp = dmalloc<float>(LR);
+  d->s_prob = dmalloc<float>(LR), d->a_topk = dmalloc<int>(LR), d->a_next = dmalloc<int>(LR);
+  d->a_nacc = dmalloc<int>(LR), d->a_pst = dmalloc<int>(LR + 1), d->a_qst = dmalloc<int>(LR + 1);
+  d->a_dr = dmalloc<int>(LR), d->a_ntok = dmalloc<int>(LR), d->a_seed = dmalloc<uint64_t>(LR);
+  d->a_ctr = dmalloc<uint64_t>(LR), d->a_pen = dmalloc<PenSeq>(LR);
+  d->tail_snap = dmalloc<bf16>(size_t(12) * kIdxRing * kIdxDim);
+  for (auto& e : d->ev) CUDA_CHECK(cudaEventCreate(&e));
+  CUDA_CHECK(cudaDeviceSynchronize());
+  qlog::ok("dfly", "rank%d · DFly2 drafter · 5 layers over target layers 25 … 41 · block %d", c_.rank, kDflyBlock);
+}
+
+// ---- the draft forward ---------------------------------------------------------------------------------------------
+void Engine::dfly_forward(const std::vector<SpecSeq*>& seqs) {
+  Dfly& d = *dfl_;
+  const int B = int(seqs.size()), M = kDflyBlock * B;
+  chk_begin(s_);
+  std::vector<AttnRow> ar(M);
+  std::vector<int> tok(M), sl(B), an(B), hr(size_t(kDflyLayers) * B);
+  for (int b = 0; b < B; b++) {
+    const SpecSeq& q = *seqs[b];
+    sl[b] = q.slot, an[b] = q.pos;
+    for (int j = 0; j < kDflyBlock; j++) {
+      tok[kDflyBlock * b + j] = j ? kMask : q.last;
+      ar[kDflyBlock * b + j] = AttnRow{q.pos + j, q.slot, kDflyBlock * b, q.pos, q.pos + kDflyBlock - 1};
+    }
+    for (int s = 0; s < kDflyLayers; s++) hr[size_t(s) * B + b] = kDflyBlock * b + s + 1;
+  }
+  CUDA_CHECK(cudaMemcpyAsync(d.arow, ar.data(), M * sizeof(AttnRow), cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaMemcpyAsync(d.tok, tok.data(), M * 4, cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaMemcpyAsync(d.slot, sl.data(), B * 4, cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaMemcpyAsync(d.anchor, an.data(), B * 4, cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaMemcpyAsync(d.hrow, hr.data(), hr.size() * 4, cudaMemcpyHostToDevice, s_));
+  const size_t HB = size_t(kHidden) * 2;
+  // embeddings (stream 0 of embed's residual rows) and the slot-0 fusion with the source row's final hidden
+  embed(emb_, emb_signs_, d.tok, M, R_, nullptr, s_);
+  CUDA_CHECK(cudaMemcpy2DAsync(d.E, HB, R_, size_t(kHcDim) * 2, HB, M, cudaMemcpyDeviceToDevice, s_));
+  for (int b = 0; b < B; b++) {
+    rmsnorm(d.E + size_t(kDflyBlock) * b * kHidden, nullptr, d.enorm, 1, kHidden, kEps, d.z + size_t(b) * 2 * kHidden,
+            nullptr, s_);
+    rmsnorm(src_h_ + size_t(sl[b]) * kHidden, nullptr, d.hnorm, 1, kHidden, kEps, d.z + size_t(b) * 2 * kHidden + kHidden,
+            nullptr, s_);
+  }
+  exl3_linear(d.eh, d.z, B, 2 * kHidden, d.fz, s_, xws_);
+  gate_add(d.E, long(kDflyBlock) * kHidden, d.gate, d.fz, kHidden, B, kHidden, s_);
+  CHK("dfly embed + fusion");
+  // 5 layers: x_l → a = RMS_in(x_l) → attention y → x' = bf16(y + x_l), m = RMS_post(x') → MLP → x_{l+1} = bf16(mlp + x')
+  bf16* xin = d.E;
+  rmsnorm(d.E, nullptr, d.L[0].in_ln, M, kHidden, kEps, d.A, nullptr, s_);
+  for (int l = 0; l < kDflyLayers; l++) {
+    DflyLayer& y = d.L[l];
+    const int dd = dsa_of_[kDflyTarget[l]];
+    const AttnCache c{dkv_[dd], drows_, 0, 2, c_.rank};
+    exl3_linear(y.a.qa, d.A, M, kHidden, cqr_, s_, xws_);
+    exl3_linear(y.a.kva, d.A, M, kHidden, kvr_, s_, xws_);
+    attn_prep(cqr_, kQLora, y.a.qan, cq_, kQLora, kvr_, 640, y.a.kvan, d.arow, M, kDsaTheta, c, nullptr, s_);
+    dfly_lists(src_sel_, kDflyLayers, l, d.slot, d.anchor, B, d.list, kLd, s_);
+    attn_dsa(y.a, dd, M, d.A, d.list, kLd, d.arow, d.Y);
+    bf16* x2 = xin == d.X1 ? d.X2 : d.X1;
+    rmsnorm(d.Y, xin, y.post_ln, M, kHidden, kEps, d.A, x2, s_);
+    exl3_linear(y.gate, d.A, M, kHidden, g1_, s_, xws_);
+    exl3_linear(y.up, d.A, M, kHidden, u1_, s_, xws_);
+    silu_mul(g1_, u1_, size_t(M) * y.gate.out, a1_, s_);
+    exl3_linear(y.down, a1_, M, y.down.in, d.D, s_, xws_);
+    comm_->all_reduce_bf16(d.D, size_t(M) * kHidden, s_);
+    if (l + 1 < kDflyLayers) {
+      bf16* xn = x2 == d.X1 ? (xin == d.X2 ? d.E : d.X2) : (xin == d.X1 ? d.E : d.X1);
+      rmsnorm(d.D, x2, d.L[l + 1].in_ln, M, kHidden, kEps, d.A, xn, s_);
+      xin = xn;
+    } else {
+      rmsnorm(d.D, x2, d.fnorm, M, kHidden, kEps, d.H, nullptr, s_);
+    }
+    CHK("dfly layer");
+  }
+  // 5 sequential corrections, each through the target lm_head (fp32 logits) and argmax
+  // the bonus tokens sit in the last draft slot until draft 4 overwrites them (draft 0 … 3 read them only before)
+  std::vector<int> b0(B);
+  for (int b = 0; b < B; b++) b0[b] = seqs[b]->last;
+  CUDA_CHECK(cudaMemcpyAsync(d.drafts + size_t(kDflyLayers - 1) * B, b0.data(), B * 4, cudaMemcpyHostToDevice, s_));
+  const int* prev = d.drafts + size_t(kDflyLayers - 1) * B;
+  for (int s = 0; s < kDflyLayers; s++) {
+    gather_rows(d.H, long(HB), d.hrow + size_t(s) * B, B, d.hs, long(HB), int(HB), s_);
+    rmsnorm(d.hs, nullptr, d.hidn, B, kHidden, kEps, d.zt, nullptr, s_);
+    CUDA_CHECK(cudaMemcpy2DAsync(d.z, 2 * HB, d.zt, HB, HB, B, cudaMemcpyDeviceToDevice, s_));
+    embed(emb_, emb_signs_, prev, B, R_, nullptr, s_);
+    CUDA_CHECK(cudaMemcpy2DAsync(d.eb, HB, R_, size_t(kHcDim) * 2, HB, B, cudaMemcpyDeviceToDevice, s_));
+    rmsnorm(d.eb, nullptr, d.embn, B, kHidden, kEps, d.zt, nullptr, s_);
+    CUDA_CHECK(cudaMemcpy2DAsync(reinterpret_cast<uint8_t*>(d.z) + HB, 2 * HB, d.zt, HB, HB, B, cudaMemcpyDeviceToDevice,
+                                 s_));
+    exl3_linear(d.hg, d.z, B, 2 * kHidden, d.hgo, s_, xws_);
+    exl3_linear(d.hu, d.z, B, 2 * kHidden, d.huo, s_, xws_);
+    silu_mul(d.hgo, d.huo, size_t(B) * kHcI, d.hact, s_);
+    exl3_linear(d.hd, d.hact, B, kHcI, d.fz, s_, xws_);
+    comm_->all_reduce_bf16(d.fz, size_t(B) * kHidden, s_);
+    bf16* hp = d.hp + size_t(s) * B * kHidden;  // (each step's own rows: the confidence head reads all 5 below)
+    add_bf16(d.hs, d.fz, size_t(B) * kHidden, hp, s_);
+    exl3_linear(lm_, hp, B, kHidden, lgh_, s_, xws_);
+    float* lg = d.dlg + size_t(s) * B * kVocab;
+    const AgPiece pc{lgh_, lg, (long long)kVocabHalf * 4, (long long)kVocab * 4, 0, (long long)kVocabHalf * 4,
+                     kVocabHalf * 4};
+    comm_->all_gather_rows(&pc, 1, B, s_);
+    int* out = d.drafts + size_t(s) * B;
+    sample_rows(lg, B, kVocab, d.temp0, d.topk0, d.topp1, d.seed0, d.ctr0, out, d.prob, s_);  // temp 0: argmax
+    prev = out;
+    CHK("dfly correction + head");
+  }
+  std::vector<int> dr(size_t(kDflyLayers) * B);
+  std::vector<uint16_t> hh(d.cw.empty() ? 0 : size_t(kDflyLayers) * B * kHidden);
+  CUDA_CHECK(cudaMemcpyAsync(dr.data(), d.drafts, dr.size() * 4, cudaMemcpyDeviceToHost, s_));
+  if (!hh.empty()) CUDA_CHECK(cudaMemcpyAsync(hh.data(), d.hp, hh.size() * 2, cudaMemcpyDeviceToHost, s_));
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  for (int b = 0; b < B; b++) {
+    auto& v = seqs[b]->drafts;
+    v.resize(kDflyLayers);
+    for (int s = 0; s < kDflyLayers; s++) v[s] = dr[size_t(s) * B + b];
+    auto& c = seqs[b]->conf;  // the confidence head: fp32, index order (the same on both ranks: h' is)
+    c.assign(hh.empty() ? 0 : kDflyLayers, 0.f);
+    for (int s = 0; s < int(c.size()); s++) {
+      const uint16_t* h = hh.data() + (size_t(s) * B + b) * kHidden;
+      float a = d.cb;
+      for (int i = 0; i < kHidden; i++) {
+        const uint32_t u = uint32_t(h[i]) << 16;
+        float x;
+        std::memcpy(&x, &u, 4);
+        a += d.cw[i] * x;
+      }
+      c[s] = a;
+    }
+  }
+  d.last_B = B;
+}
+
+void Engine::spec_draft(const std::vector<SpecSeq*>& seqs) {
+  if (!dfl_) qlog::fail("dfly", "spec_draft before dfly_init");
+  std::vector<SpecSeq*> go;
+  for (SpecSeq* q : seqs) {
+    q->drafts.clear(), q->conf.clear();
+    if (hist_.at(q->slot) != q->pos) qlog::fail("dfly", "slot %d: anchor at %d, history %d", q->slot, q->pos,
+                                                 hist_[q->slot]);
+    if (!q->src_ok || src_pos_[q->slot] != q->pos - 1)
+      qlog::fail("dfly", "slot %d: no target row produced its anchor — the drafts cannot start there", q->slot);
+    if (q->pos + kDflyBlock > c_.ctx) continue;  // the block would pass the cache rows: none (vLLM's rule)
+    go.push_back(q);
+  }
+  if (!go.empty()) dfly_forward(go);
+}
+
+// ---- first token, rounds -------------------------------------------------------------------------------------------
+int Engine::spec_first(SpecSeq& q, int lrow) {
+  Dfly& d = *dfl_;
+  if (lrow < 0 || lrow >= last_rows_) qlog::fail("dfly", "spec_first: logits row %d of %d", lrow, last_rows_);
+  q.pos = hist_.at(q.slot);
+  float* row = lg_ + size_t(lrow) * kVocab;
+  if (q.penal()) {
+    PenSeq ps{q.pen, q.rep, q.freq, q.pres};
+    const int st[2] = {0, 1};
+    CUDA_CHECK(cudaMemcpyAsync(d.a_pen, &ps, sizeof ps, cudaMemcpyHostToDevice, s_));
+    CUDA_CHECK(cudaMemcpyAsync(d.a_pst, st, 8, cudaMemcpyHostToDevice, s_));
+    penalize_rows(row, kVocab, 0, kVocab, kVocab, 1, d.a_pst, nullptr, nullptr, 1, d.a_pen, s_);
+  }
+  const float t = q.temp, tp = q.top_p, mp = q.min_p;
+  const uint64_t sd = q.seed, ct = uint64_t(q.pos);
+  CUDA_CHECK(cudaMemcpyAsync(d.a_temp, &t, 4, cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaMemcpyAsync(d.a_topp, &tp, 4, cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaMemcpyAsync(d.a_minp, &mp, 4, cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaMemcpyAsync(d.a_topk, &q.top_k, 4, cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaMemcpyAsync(d.a_seed, &sd, 8, cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaMemcpyAsync(d.a_ctr, &ct, 8, cudaMemcpyHostToDevice, s_));
+  sample_rows(row, 1, kVocab, d.a_temp, d.a_topk, d.a_topp, d.a_minp, d.a_seed, d.a_ctr, d.a_next, d.s_prob, s_);
+  int tok = 0;
+  CUDA_CHECK(cudaMemcpyAsync(&tok, d.a_next, 4, cudaMemcpyDeviceToHost, s_));
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  q.last = tok;
+  q.drafts.clear(), q.conf.clear();
+  q.src_ok = src_pos_[q.slot] == q.pos - 1;
+  return tok;
+}
+
+// keep[b] rows of the last verify step's sequences (rows p0[b] … p0[b] + n[b] − 1): the history, the token history,
+// the draft source (row keep − 1) and — a P168 copy round of more than 13 rows that rejected some — the IndexPool tail
+// rings (the step wrote its last 16 raw keys over positions the kept history still needs)
+void Engine::spec_commit(const std::vector<SpecSeq*>& seqs, const std::vector<int>& p0, const std::vector<int>& n,
+                         const std::vector<int>& keep) {
+  Dfly& d = *dfl_;
+  int r = 0;
+  for (size_t b = 0; b < seqs.size(); b++) {
+    const int s = seqs[b]->slot, q = p0[b] + keep[b];
+    if (keep[b] < 1 || keep[b] > n[b]) qlog::fail("dfly", "commit: keep %d of %d rows", keep[b], n[b]);
+    hist_[s] = q;
+    toks_[s].resize(q);
+    keep_source(s, r + keep[b] - 1, r + keep[b] - 1, q - 1);
+    if (kt_keep_ && keep[b] < n[b] && n[b] > kIdxRing - 3) {
+      const size_t tb = size_t(kIdxRing) * kIdxDim;
+      for (size_t dd = 0; dd < ic_.size(); dd++)
+        for (int p = std::max(0, q - kIdxRing); p < q; p++) {
+          const bf16* src = p >= p0[b] ? kt_st_ + (size_t(dd) * c_.logit_rows + (p - p0[b])) * kIdxDim
+                                       : d.tail_snap + dd * tb + size_t(p % kIdxRing) * kIdxDim;
+          CUDA_CHECK(cudaMemcpyAsync(ic_[dd].tail + size_t(s) * tb + size_t(p % kIdxRing) * kIdxDim, src, kIdxDim * 2,
+                                     cudaMemcpyDeviceToDevice, s_));
+        }
+    }
+    r += n[b];
+  }
+}
+
+std::vector<std::vector<int>> Engine::spec_round(const std::vector<SpecSeq*>& seqs, bool draft_next) {
+  if (!dfl_) qlog::fail("dfly", "spec_round before dfly_init");
+  Dfly& d = *dfl_;
+  const int B = int(seqs.size());
+  if (B < 1 || B > c_.slots) qlog::fail("dfly", "spec_round: %d sequences", B);
+  std::vector<int> ids, pos, slot, ss{0}, qst{0}, dr, kv(B), p0(B), nr(B);
+  std::vector<float> tmp, tpp, mpp;
+  std::vector<int> tpk;
+  std::vector<uint64_t> sd, ct;
+  std::vector<PenSeq> pen(B);
+  std::vector<long> end(B);
+  bool sampled = false, penal = false;
+  for (int b = 0; b < B; b++) {
+    const SpecSeq& q = *seqs[b];
+    if (hist_.at(q.slot) != q.pos) qlog::fail("dfly", "slot %d: last at %d, history %d", q.slot, q.pos, hist_[q.slot]);
+    int k = q.src_ok ? int(q.drafts.size()) : 0;
+    if (q.cap > 0) k = std::min(k, q.cap - 1);
+    kv[b] = k, p0[b] = q.pos, nr[b] = k + 1;
+    for (int j = 0; j <= k; j++) ids.push_back(j ? q.drafts[j - 1] : q.last), pos.push_back(q.pos + j);
+    for (int j = 0; j < k; j++) dr.push_back(q.drafts[j]);
+    slot.push_back(q.slot);
+    ss.push_back(int(ids.size()));
+    qst.push_back(int(dr.size()));
+    end[b] = q.pos + k + 1;
+    tmp.push_back(q.temp), tpp.push_back(q.top_p), mpp.push_back(q.min_p), tpk.push_back(q.top_k);
+    sd.push_back(q.seed), ct.push_back(uint64_t(q.pos));
+    pen[b] = PenSeq{q.penal() ? q.pen : PenSeen{nullptr, nullptr, nullptr}, q.rep, q.freq, q.pres};
+    sampled |= q.temp > 0.f;
+    penal |= q.penal();
+  }
+  const int M = int(ids.size()), ND = int(dr.size());
+  if (M > c_.logit_rows) qlog::fail("dfly", "verify of %d rows > logit_rows %d", M, c_.logit_rows);
+  kv_ensure(slot, end);  // (KvFull: the round did not happen)
+  CUDA_CHECK(cudaEventRecord(d.ev[0], s_));
+  if (penal) {  // the round's `last` counts as generated before its rows are penalised
+    std::vector<int> lasts(B);
+    for (int b = 0; b < B; b++) lasts[b] = seqs[b]->last;
+    CUDA_CHECK(cudaMemcpyAsync(d.a_pen, pen.data(), B * sizeof(PenSeq), cudaMemcpyHostToDevice, s_));
+    CUDA_CHECK(cudaMemcpyAsync(d.a_next, lasts.data(), B * 4, cudaMemcpyHostToDevice, s_));
+    penalty_add(d.a_pen, B, nullptr, nullptr, nullptr, d.a_next, kVocab, s_);
+  }
+  verify_ = true;
+  try {
+    step(ids, pos, slot, ss, true);
+  } catch (...) {
+    verify_ = false;
+    throw;
+  }
+  verify_ = false;
+  CUDA_CHECK(cudaEventRecord(d.ev[1], s_));
+  CUDA_CHECK(cudaMemcpyAsync(d.a_pst, ss.data(), (B + 1) * 4, cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaMemcpyAsync(d.a_qst, qst.data(), (B + 1) * 4, cudaMemcpyHostToDevice, s_));
+  if (ND) CUDA_CHECK(cudaMemcpyAsync(d.a_dr, dr.data(), ND * 4, cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaMemcpyAsync(d.a_temp, tmp.data(), B * 4, cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaMemcpyAsync(d.a_topp, tpp.data(), B * 4, cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaMemcpyAsync(d.a_minp, mpp.data(), B * 4, cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaMemcpyAsync(d.a_topk, tpk.data(), B * 4, cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaMemcpyAsync(d.a_seed, sd.data(), B * 8, cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaMemcpyAsync(d.a_ctr, ct.data(), B * 8, cudaMemcpyHostToDevice, s_));
+  if (penal) penalize_rows(lg_, kVocab, 0, kVocab, kVocab, M, d.a_pst, d.a_qst, d.a_dr, B, d.a_pen, s_);
+  if (sampled && ND) onehot_rows(d.q, kVocab, d.a_dr, ND, s_);  // greedy drafts: q one-hot at the draft
+  spec_accept(lg_, d.a_pst, d.q, d.a_qst, d.a_dr, B, kVocab, d.a_temp, d.a_topk, d.a_topp, d.a_minp, nullptr,
+              d.a_seed, d.a_ctr, d.a_nacc, d.a_next, s_);
+  std::vector<int> nacc(B), next(B);
+  CUDA_CHECK(cudaMemcpyAsync(nacc.data(), d.a_nacc, B * 4, cudaMemcpyDeviceToHost, s_));
+  CUDA_CHECK(cudaMemcpyAsync(next.data(), d.a_next, B * 4, cudaMemcpyDeviceToHost, s_));
+  CUDA_CHECK(cudaEventRecord(d.ev[2], s_));
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  std::vector<std::vector<int>> out(B);
+  std::vector<int> keep(B), ntok(B);
+  for (int b = 0; b < B; b++) {
+    SpecSeq& q = *seqs[b];
+    if (nacc[b] < 0 || nacc[b] > kv[b]) qlog::fail("dfly", "spec_accept: n_acc %d of %d drafts", nacc[b], kv[b]);
+    std::vector<int> t(q.drafts.begin(), q.drafts.begin() + nacc[b]);
+    t.push_back(next[b]);
+    const int kp = q.cap > 0 ? std::min<int>(q.cap, int(t.size())) : int(t.size());
+    t.resize(kp);
+    keep[b] = kp, ntok[b] = kp - 1;
+    out[b] = t;
+    d.stats.verified += kv[b], d.stats.accepted += nacc[b], d.stats.emitted += kp;
+  }
+  spec_commit(seqs, p0, nr, keep);
+  if (penal) {  // the kept drafts count now; the last emitted token counts with its round
+    CUDA_CHECK(cudaMemcpyAsync(d.a_ntok, ntok.data(), B * 4, cudaMemcpyHostToDevice, s_));
+    penalty_add(d.a_pen, B, d.a_dr, d.a_qst, d.a_ntok, nullptr, kVocab, s_);
+  }
+  for (int b = 0; b < B; b++) {
+    SpecSeq& q = *seqs[b];
+    q.pos += keep[b];
+    q.last = out[b].back();
+    q.drafts.clear(), q.conf.clear();
+    q.src_ok = true;
+  }
+  CUDA_CHECK(cudaEventRecord(d.ev[3], s_));
+  if (draft_next) spec_draft(seqs);
+  CUDA_CHECK(cudaEventRecord(d.ev[4], s_));
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  float ms[4];
+  for (int i = 0; i < 4; i++) CUDA_CHECK(cudaEventElapsedTime(&ms[i], d.ev[i], d.ev[i + 1]));
+  d.stats.ms_verify += ms[0], d.stats.ms_accept += ms[1], d.stats.ms_commit += ms[2], d.stats.ms_draft += ms[3];
+  d.stats.rounds++, d.stats.seqs += B, d.stats.rows += M;
+  return out;
+}
+
+const float* Engine::spec_logits(int* rows) const {
+  if (rows) *rows = last_rows_;
+  return lg_;
+}
+const float* Engine::draft_logits(int* rows) const {
+  if (rows) *rows = dfl_ ? kDflyLayers * dfl_->last_B : 0;
+  return dfl_ ? dfl_->dlg : nullptr;
+}
+SpecStats Engine::spec_stats(bool reset) {
+  if (!dfl_) return SpecStats{};
+  SpecStats s = dfl_->stats;
+  if (reset) dfl_->stats = SpecStats{};
+  return s;
+}
+
+// ---- P168 copy_draft: copy rounds (server/copy_draft.py) -------------------------------------------------------------
+// One sequence's round whose drafts are the caller's c_1 … c_k: one target step over [last, c_1 … c_k], every row drawn
+// as plain decoding draws that position (sample_rows, the drawn token's position as the Philox counter, penalties with
+// the row's copied tokens before it as extras), c_i kept while row i − 1's draw equals it — the tokens of plain
+// decoding itself. Then the DFly drafts (draft_next) unless the copy goes on (every c_i kept and next == follow ≥ 0).
+std::vector<int> Engine::spec_copy(SpecSeq& q, const std::vector<int>& copy, int follow, bool draft_next) {
+  if (!dfl_) qlog::fail("dfly", "spec_copy before dfly_init");
+  Dfly& d = *dfl_;
+  const int k = int(copy.size()), M = k + 1;
+  if (!patch::on(patch::copy_draft)) qlog::fail("dfly", "spec_copy with P168 copy_draft off");
+  if (k < 1 || M > c_.logit_rows || k > kPenMaxX)
+    qlog::fail("dfly", "spec_copy: %d copied tokens (1 … %d)", k, std::min(c_.logit_rows - 1, kPenMaxX));
+  if (q.cap > 0 && k > q.cap - 1) qlog::fail("dfly", "spec_copy: %d copied tokens, cap %d", k, q.cap);
+  if (hist_.at(q.slot) != q.pos) qlog::fail("dfly", "slot %d: last at %d, history %d", q.slot, q.pos, hist_[q.slot]);
+  std::vector<int> ids(M), pos(M);
+  ids[0] = q.last;
+  for (int i = 0; i < M; i++) pos[i] = q.pos + i;
+  for (int i = 0; i < k; i++) ids[i + 1] = copy[i];
+  kv_ensure({q.slot}, {long(q.pos) + M});  // (KvFull: the round did not happen)
+  CUDA_CHECK(cudaEventRecord(d.ev[0], s_));
+  const bool pen = q.penal();
+  if (pen) {
+    const PenSeq ps{q.pen, q.rep, q.freq, q.pres};
+    CUDA_CHECK(cudaMemcpyAsync(d.a_pen, &ps, sizeof ps, cudaMemcpyHostToDevice, s_));
+    CUDA_CHECK(cudaMemcpyAsync(d.a_next, &q.last, 4, cudaMemcpyHostToDevice, s_));
+    penalty_add(d.a_pen, 1, nullptr, nullptr, nullptr, d.a_next, kVocab, s_);
+  }
+  const bool longc = M > kIdxRing - 3;  // (rejected rows could overwrite tail-ring keys the kept history needs)
+  if (longc) {
+    const size_t tb = size_t(kIdxRing) * kIdxDim;
+    for (size_t dd = 0; dd < ic_.size(); dd++)
+      CUDA_CHECK(cudaMemcpyAsync(d.tail_snap + dd * tb, ic_[dd].tail + size_t(q.slot) * tb, tb * 2,
+                                 cudaMemcpyDeviceToDevice, s_));
+  }
+  verify_ = true, kt_keep_ = longc;
+  try {
+    step(ids, pos, {q.slot}, {0, M}, true);
+  } catch (...) {
+    verify_ = kt_keep_ = false;
+    throw;
+  }
+  verify_ = false;
+  CUDA_CHECK(cudaEventRecord(d.ev[1], s_));
+  std::vector<float> tmp(M, q.temp), tpp(M, q.top_p), mpp(M, q.min_p);
+  std::vector<int> tpk(M, q.top_k), drawn(M);
+  std::vector<uint64_t> sd(M, q.seed), ct(M);
+  for (int i = 0; i < M; i++) ct[i] = uint64_t(q.pos) + 1 + i;  // row i draws position q.pos + 1 + i
+  CUDA_CHECK(cudaMemcpyAsync(d.a_temp, tmp.data(), M * 4, cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaMemcpyAsync(d.a_topp, tpp.data(), M * 4, cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaMemcpyAsync(d.a_minp, mpp.data(), M * 4, cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaMemcpyAsync(d.a_topk, tpk.data(), M * 4, cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaMemcpyAsync(d.a_seed, sd.data(), M * 8, cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaMemcpyAsync(d.a_ctr, ct.data(), M * 8, cudaMemcpyHostToDevice, s_));
+  if (pen) {
+    const int st[2] = {0, M}, qst[2] = {0, k};
+    CUDA_CHECK(cudaMemcpyAsync(d.a_pst, st, 8, cudaMemcpyHostToDevice, s_));
+    CUDA_CHECK(cudaMemcpyAsync(d.a_qst, qst, 8, cudaMemcpyHostToDevice, s_));
+    CUDA_CHECK(cudaMemcpyAsync(d.a_dr, copy.data(), k * 4, cudaMemcpyHostToDevice, s_));
+    penalize_rows(lg_, kVocab, 0, kVocab, kVocab, M, d.a_pst, d.a_qst, d.a_dr, 1, d.a_pen, s_);
+  }
+  sample_rows(lg_, M, kVocab, d.a_temp, d.a_topk, d.a_topp, d.a_minp, d.a_seed, d.a_ctr, d.a_next, d.s_prob, s_);
+  CUDA_CHECK(cudaMemcpyAsync(drawn.data(), d.a_next, M * 4, cudaMemcpyDeviceToHost, s_));
+  CUDA_CHECK(cudaEventRecord(d.ev[2], s_));
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  int nacc = 0;
+  while (nacc < k && drawn[nacc] == copy[nacc]) nacc++;
+  std::vector<int> t(copy.begin(), copy.begin() + nacc);
+  t.push_back(drawn[nacc]);
+  const int kp = q.cap > 0 ? std::min<int>(q.cap, int(t.size())) : int(t.size());
+  t.resize(kp);
+  d.stats.verified += k, d.stats.accepted += nacc, d.stats.emitted += kp;
+  spec_commit({&q}, {q.pos}, {M}, {kp});
+  kt_keep_ = false;
+  if (pen && kp > 1) {
+    const int nt = kp - 1;
+    CUDA_CHECK(cudaMemcpyAsync(d.a_ntok, &nt, 4, cudaMemcpyHostToDevice, s_));
+    penalty_add(d.a_pen, 1, d.a_dr, d.a_qst, d.a_ntok, nullptr, kVocab, s_);
+  }
+  q.pos += kp;
+  q.last = t.back();
+  q.drafts.clear(), q.conf.clear();
+  q.src_ok = true;
+  CUDA_CHECK(cudaEventRecord(d.ev[3], s_));
+  const bool on = follow >= 0 && nacc == k && kp == M && t.back() == follow;  // the copy goes on: no drafts
+  if (draft_next && !on) spec_draft({&q});
+  CUDA_CHECK(cudaEventRecord(d.ev[4], s_));
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  float ms[4];
+  for (int i = 0; i < 4; i++) CUDA_CHECK(cudaEventElapsedTime(&ms[i], d.ev[i], d.ev[i + 1]));
+  d.stats.ms_verify += ms[0], d.stats.ms_accept += ms[1], d.stats.ms_commit += ms[2], d.stats.ms_draft += ms[3];
+  d.stats.rounds++, d.stats.seqs += 1, d.stats.rows += M;
+  return t;
+}
+
+}  // namespace hy4

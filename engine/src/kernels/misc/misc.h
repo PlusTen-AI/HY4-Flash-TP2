@@ -1,0 +1,31 @@
+// misc.h — small glue kernels of the step assembly (model/): elementwise ops at the reference's rounding points
+// (tools/ref/hy4_ref.py, dfly_ref.py), row gathers and the DFly / verify helper rows. Each output element is one fixed
+// chain of operations on its own inputs (no reductions): deterministic and batch-invariant.
+#pragma once
+#include "core/common.h"
+
+namespace hy4 {
+
+// out[i] = bf16(bf16(silu(g[i])) · u[i]), silu(x) = x / (1 + expf(−x)) in fp32 (vLLM SiluAndMul, no clamp)
+void silu_mul(const bf16* g, const bf16* u, size_t n, bf16* out, cudaStream_t s);
+// out[i] = bf16(a[i] + b[i]) (fp32 add, one rounding)
+void add_bf16(const bf16* a, const bf16* b, size_t n, bf16* out, cudaStream_t s);
+// rows m < M of x (stride ldx elements): x[m][i] = bf16(x[m][i] + bf16(g[i] · f[m][i])) — DFly mtp_fusion (slot 0)
+void gate_add(bf16* x, long ldx, const bf16* g, const bf16* f, long ldf, int M, int n, cudaStream_t s);
+// fp32 ⇄ bf16
+void bf16_to_f32(const bf16* a, size_t n, float* out, cudaStream_t s);
+void f32_to_bf16(const float* a, size_t n, bf16* out, cudaStream_t s);
+void f32_round_bf16(float* a, size_t n, cudaStream_t s);  // a[i] = fp32(bf16(a[i])) in place
+// dst row i (dst + i·dst_ld bytes) = src row rows[i] (src + rows[i]·src_ld bytes), width bytes (multiples of 4,
+// 4-byte aligned); rows: device [n]
+void gather_rows(const void* src, long src_ld, const int* rows, int n, void* dst, long dst_ld, int width,
+                 cudaStream_t s);
+// q [n][V]: row i = −inf everywhere but 0 at tok[i] (the one-hot draft distribution of a greedy draft at any
+// temperature / truncation); tok: device [n]
+void onehot_rows(float* q, int V, const int* tok, int n, cudaStream_t s);
+// DFly key lists of B blocks of 6 rows: row 6b + j = sel_b (2048 entries, the source row's selection of this draft
+// layer: sel + (slot[b]·nsel + layer)·2048) then anchor[b] + k for k ≤ j, −1 up to ld (ld ≥ 2054). slot, anchor: device
+void dfly_lists(const int* sel, int nsel, int layer, const int* slot, const int* anchor, int B, int* list, int ld,
+                cudaStream_t s);
+
+}  // namespace hy4

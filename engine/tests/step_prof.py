@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""step_prof.py — where a verify step's time goes (TP=2; through tools/tp2.sh, which appends --rank and --head-ip):
+  HY4_TREE=<t> tools/tp2.sh prof python3 engine/tests/step_prof.py [--ctx 8192] [--rows 1,2,4,6] [--reps 8]
+One sequence prefilled to --ctx (doc_long's tokens repeated), then for each verify width n in --rows: an n-row step
+(all logits, rewound to the same position each time — a DFly verify's target step), and one DFly drafting (draft_at:
+the block's 5 layers + 5 corrections / lm_heads) at the end of the prompt:
+  wall    median ms of --reps calls (synchronized at each end, nothing in between)
+  parts   the same with every stage synchronized and timed (model.cc / dfly.cc chk, sync mode 2): ms per call of each
+          stage. Synchronizing every stage adds ~tens of µs a stage, so the parts sum above the wall time.
+Also each node's MemFree after load / Engram / DFly (memory). Rank 0 prints."""
+import argparse
+import collections
+import json
+import os
+import statistics
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import ext  # noqa: E402
+import torch  # noqa: E402
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--ctx", type=int, default=8192)
+ap.add_argument("--rows", default="1,2,4,6")
+ap.add_argument("--reps", type=int, default=8)
+ap.add_argument("--model", default="/models/Hy4-flash-EXL3-4bpw")
+ap.add_argument("--table", default="/work/cache/table.tsv")
+ap.add_argument("--prompts", default="/work/results/ref/prompts.json")
+ap.add_argument("--rank", type=int, required=True)
+ap.add_argument("--head-ip", required=True)
+ap.add_argument("--port", type=int, default=29611)
+ap.add_argument("--reserve", type=float, default=15.0)
+a = ap.parse_args()
+R0 = a.rank == 0
+
+
+def say(*x):
+    if R0:
+        print(*x, flush=True)
+
+
+ROWS = [int(x) for x in a.rows.split(",")]
+E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
+E.init(a.model, a.table, a.rank, a.head_ip, 1, a.ctx + 64, 4096, 64, a.port)
+m0 = E.mem_free()
+E.engram_init()
+m1 = E.mem_free()
+E.dfly_init()
+m2 = E.mem_free()
+say(f"[mem] MemFree GiB rank0/rank1 · after load {m0[0]:.1f}/{m0[1]:.1f} · after Engram {m1[0]:.1f}/{m1[1]:.1f} · "
+    f"after DFly {m2[0]:.1f}/{m2[1]:.1f}")
+d = json.load(open(a.prompts))["doc_long"]
+ids = (d * (a.ctx // len(d) + 2))[:a.ctx + 64]
+E.reset(0)
+for c0 in range(0, a.ctx, 4096):
+    n = min(4096, a.ctx - c0)
+    E.fill(ids[c0:c0 + n], list(range(c0, c0 + n)), [0], [0, n])
+m3 = E.mem_free()
+say(f"[mem] after a {a.ctx}-token prefill {m3[0]:.1f}/{m3[1]:.1f} GiB")
+P = a.ctx
+lg = E.step([ids[P]], [P], [0], [0, 1], False)  # the source row for the drafting (position P)
+bonus = int(lg[0].argmax())
+P += 1
+
+
+def timed(f, n):
+    ts = []
+    for _ in range(n):
+        torch.cuda.synchronize()
+        t = time.perf_counter()
+        f()
+        E.sync()
+        ts.append((time.perf_counter() - t) * 1e3)
+    return statistics.median(ts)
+
+
+def staged(f, n):
+    E.sync_mode(2)
+    E.prof()
+    for _ in range(n):
+        f()
+    E.sync()
+    pr = E.prof()
+    E.sync_mode(0)
+    g = collections.OrderedDict()
+    for what, line, ms, cnt in sorted(pr, key=lambda x: x[1]):
+        g[what] = g.get(what, 0.0) + ms / n
+    return g
+
+
+def verify(n):
+    def f():
+        E.set_history(0, P)
+        E.step(ids[P:P + n], list(range(P, P + n)), [0], [0, n], True)
+    return f
+
+
+def draft():
+    E.set_history(0, P)  # (the source: the step at P − 1 above; draft_at only writes rows ≥ P)
+    E.draft_at(0, bonus, P)
+
+
+E.set_history(0, P)
+E.step(ids[P:P + 1], [P], [0], [0, 1], True)  # warm
+for n in ROWS:
+    w = timed(verify(n), a.reps)
+    g = staged(verify(n), max(2, a.reps // 2))
+    say(f"[prof] verify {n} row{'s' if n > 1 else ''} @ {P}: wall {w:.2f} ms · parts (synchronized, sum "
+        f"{sum(g.values()):.2f}): " + " · ".join(f"{k} {v:.2f}" for k, v in g.items()))
+# the source row at P − 1 again (the verifies above replaced it)
+E.set_history(0, P - 1)
+E.step([ids[P - 1]], [P - 1], [0], [0, 1], False)
+w = timed(draft, a.reps)
+g = staged(draft, max(2, a.reps // 2))
+say(f"[prof] DFly drafting (5 drafts) @ {P}: wall {w:.2f} ms · parts (synchronized, sum {sum(g.values()):.2f}): " +
+    " · ".join(f"{k} {v:.2f}" for k, v in g.items()))
+# the KV pool the room left would give (P125; reserve as serve.toml's memory_free_gib default)
+tot = E.kv_pool_init(a.reserve, 0.0, False)
+per = 12 * (1152 / 2 + 8448 / 512)  # growing cache bytes a token on one rank (DSA rows + IndexPool pages, split)
+say(f"[mem] KV pool with {a.reserve} GiB kept free: {tot} chunks = {tot * 2 / 1024:.1f} GiB a rank ≈ "
+    f"{tot * 2 ** 21 / per / 1e6:.2f}M tokens ({per:.0f} B a token a rank)")
+E.close()

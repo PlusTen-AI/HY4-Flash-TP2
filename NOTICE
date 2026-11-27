@@ -1,0 +1,22 @@
+HY4-Flash-TP2 (the Plus engine for Hy4 flash)
+Copyright 2026 PlusTen-AI
+
+Licensed under the Apache License, Version 2.0 (LICENSE), except the file listed under "Tencent Hy License" below.
+
+Tencent Hy License 1.0 (server/hy4_proto/LICENSE.Tencent-Hy, a copy of the checkpoint's LICENSE):
+  server/hy4_proto/chat_template.jinja — from the checkpoint tencent/Hy4-flash @ 1e3e400, unchanged except one
+  leading comment line naming its license. Copyright Tencent. The license's terms apply to it.
+
+This product includes code ported from:
+  ExLlamaV3 (https://github.com/turboderp-org/exllamav3, dev @ 2d79ab5), MIT License, Copyright (c) 2025 Turboderp —
+    the EXL3 format and decode (tools/ref/exl3_ref.py, engine/src/kernels/exl3/exl3_dq.cuh, and kernels that say so).
+  TensorFold (https://github.com/ashhart/TensorFold @ 73acccd), Apache-2.0 — EXL3 kernels on GB10 (files that say so).
+  vLLM (https://github.com/vllm-project/vllm @ c58be70), Apache-2.0 — server/hy4_proto/tool_args.py (tool argument
+    typing of the hy_v4 tool parser), and files that say so.
+
+The model's math (docs/model.md) and the reference forward (tools/ref/hy4_ref.py) are written from vLLM @ c58be70
+(vllm/models/hy_v4_flash, vllm/models/hy_v4), cross-checked with transformers PR #50903 @ eb1d5db and SGLang @ 69de3ef
+(all Apache-2.0).
+
+The model weights (tencent/Hy4-flash, quantized as turboderp/Hy4-flash-exl3) are not part of this repository and keep
+their own license (Tencent Hy License 1.0).
