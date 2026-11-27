@@ -331,9 +331,10 @@ class Engine {
   cudaStream_t s2_ = nullptr, s3_ = nullptr, s4_ = nullptr, s6_ = nullptr;
   void *xws2_ = nullptr, *xws4_ = nullptr;  // s2_'s / s4_'s EXL3 workspaces (xws_side_ bytes: M ≤ 64)
   size_t xws_side_ = 0;
-  cudaEvent_t ev_fork_ = nullptr, ev_side_[11] = {};
+  cudaEvent_t ev_fork_ = nullptr, ev_side_[11] = {}, ev_cut_ = nullptr;
   void side_fork(cudaStream_t t);
   void side_mark(cudaStream_t t, int k);
+  void side_cut(cudaStream_t t);  // (model.cc: a non-kernel graph node at t's end before a join)
   void side_wait(int k);
   bool side_attn_ = false, side_ffn_ = false, eng_early_ = false;  // this step's P203 / P204 / P205
   bool side_route_ = false, side_kva_ = false;                      // P206 / P207

@@ -390,6 +390,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   CUDA_CHECK(cudaStreamCreateWithFlags(&s6_, cudaStreamNonBlocking));
   CUDA_CHECK(cudaEventCreateWithFlags(&ev_pfj_, cudaEventDisableTiming));
   CUDA_CHECK(cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming));
+  CUDA_CHECK(cudaEventCreateWithFlags(&ev_cut_, cudaEventDisableTiming));
   for (auto& e : ev_side_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
   for (auto& e : in_ev_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
   if (c_.slots < 1 || c_.ctx < 64 || c_.max_rows < 1 || c_.logit_rows < c_.slots)
@@ -554,7 +555,7 @@ Engine::~Engine() {
   }
   for (cudaEvent_t e : ev_side_)
     if (e) cudaEventDestroy(e);
-  for (cudaEvent_t e : {ev_fork_, ev_pfj_, in_ev_[0], in_ev_[1]})
+  for (cudaEvent_t e : {ev_fork_, ev_cut_, ev_pfj_, in_ev_[0], in_ev_[1]})
     if (e) cudaEventDestroy(e);
   comm_.reset();
   for (cudaStream_t x : {s2_, s3_, s4_, s5_, s6_, s_})
@@ -872,6 +873,17 @@ void Engine::side_fork(cudaStream_t t) {
   CUDA_CHECK(cudaStreamWaitEvent(t, ev_fork_, 0));
 }
 void Engine::side_mark(cudaStream_t t, int k) { CUDA_CHECK(cudaEventRecord(ev_side_[k], t)); }
+// In a captured step graph: an external event record on t (an event-record node, not a kernel) as t's last node before
+// its side_mark, so the programmatic dependent that follows the join on s_ takes an ordinary edge from the side work
+// instead of a second programmatic edge beside its main-stream predecessor's. Needed where the joined side work is
+// P540's mid linear (DSA gate → attn_out): with two programmatic in-edges the join's kernel read rows the side or main
+// work had not finished in some replays (cold prefill of 33–35 rows: 6 different last rows in 6 runs;
+// engine/tests/sched_exact.py). Each such node delays its join ~10 µs, so only that join takes one. Eager: nothing.
+void Engine::side_cut(cudaStream_t t) {
+  cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+  CUDA_CHECK(cudaStreamIsCapturing(t, &st));
+  if (st == cudaStreamCaptureStatusActive) CUDA_CHECK(cudaEventRecordWithFlags(ev_cut_, t, cudaEventRecordExternal));
+}
 void Engine::side_wait(int k) { CUDA_CHECK(cudaStreamWaitEvent(s_, ev_side_[k], 0)); }
 
 // P350 l2pf: called on s_ right before a collective — s5_ forks there and prefetches, paced, the weights read next
@@ -1016,6 +1028,7 @@ void Engine::attention(Layer& l, int L, int M, int B, int max_pos) {
       attn_q_absorb(q_, a.uk, d_arow_, M, kDsaTheta, q576_, s2_);
       side_mark(s2_, 0);
       exl3_linear(a.gate, inp_, M, kHidden, g_, s2_, xws2_);
+      side_cut(s2_);  // (the gate joins attn_out's programmatic launch: side_cut)
       side_mark(s2_, 1);
     }
     dbg_keep("inp", inp_, kHidden * 2);
