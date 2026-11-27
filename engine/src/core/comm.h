@@ -55,6 +55,7 @@ class Comm {
   // r·stride on both ranks; 16-byte aligned). RDMA with P076, else NCCL (packed through a scratch buffer).
   void all_gather_rows(const AgPiece* p, int np, int M, cudaStream_t s);
   void barrier(cudaStream_t s);
+  void graph_seq(bool on) { if (rd_) rd_->graph_seq(on); }  // P382 (rdma_ar.h): around the step graph's capture
 
   // P075 (above)
   int all_reduce_bf16_async(bf16* buf, size_t n, cudaStream_t s);

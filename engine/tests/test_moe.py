@@ -34,13 +34,18 @@ ap.add_argument("--patches-only", action="store_true", help="only section 5 (pat
 ap.add_argument("--bench", action="store_true", help="only section 6: prefill patches on the real routing (T 4096 / 8192)")
 ap.add_argument("--part", default="all", choices=["all", "bits", "time"], help="section 6: bitwise checks, timing or both")
 ap.add_argument("--router-only", action="store_true", help="section 6: only the router patches")
-ap.add_argument("--ncu", default="", help="only one prefill experts call on the real routing, these patches on (ncu)")
+ap.add_argument("--pf", default="", help="section 6: only these expert patch sets (comma list of PF_BITS / extra names)")
+ap.add_argument("--ncu", default="", help="only prefill experts calls on the real routing (ncu): patch sets split by /, "
+                "patches of a set by ','; each set 3 calls at T 4096 and 8192")
 ap.add_argument("--real", default="/work/results/ref/doc_long.safetensors,/work/results/ref/en_tools.safetensors,"
                 "/work/results/ref/ko_short.safetensors", help="reference dumps whose 'route' [42, T, 16] give real ids")
 a = ap.parse_args()
 m = ext.load("moe", ["src/kernels/moe/moe.cu", "src/model/patches.cc"], log=a.log)
 PATCHES = ["moe_route_topk"]
 PF_PATCHES = ["moe_pf_gu", "moe_pf_dncomb"]  # prefill expert patches (section 6)
+PF_DEFAULT = ["moe_pf_gu"]  # of those, on by default (patches.def): section 6 times base, defaults, defaults + each extra
+PF_EXTRA = [["moe_pf_dncomb"]]
+PF_BITS = PF_PATCHES + ["+".join(PF_PATCHES)]
 for p_ in PF_PATCHES:
     m.set_patch(p_, False)
 if a.bench or a.ncu:
@@ -117,13 +122,15 @@ if a.bench or a.ncu:
             ts.append(s.elapsed_time(e))
         return statistics.median(ts)
 
-    if a.ncu:
-        for pn in a.ncu.split(","):
-            if pn != "base":
-                m.set_patch(pn, True)
-        T = 4096
-        m.experts(xl[:T], rid[:T], rw_[:T])
-        torch.cuda.synchronize()
+    if a.ncu:  # sets separated by "/", patches of a set by ","; each set: 3 calls at T = 4096 (and 8192), L2 flushed
+        for set_ in a.ncu.split("/"):
+            for q in PF_PATCHES:
+                m.set_patch(q, q in set_.split(","))
+            for T in (4096, 8192):
+                for _ in range(3):
+                    flush.sum()
+                    m.experts(xl[:T], rid[:T], rw_[:T])
+                torch.cuda.synchronize()
         sys.exit(0)
     c = torch.bincount(rid[:4096].flatten().long(), minlength=E)
     print(f"[moe] 6. real routing layer {a.layer} T=4096: {(c > 0).sum().item()} experts, max {c.max().item()} rows, "
@@ -131,7 +138,7 @@ if a.bench or a.ncu:
     ok6 = True
     cases = [(0, 1), (7, 2), (100, 6), (300, 32), (400, 33), (500, 64), (600, 65), (700, 100), (0, 1000), (0, 4096),
              (0, 8192)]
-    for pn in ((PF_PATCHES + (["+".join(PF_PATCHES)] if len(PF_PATCHES) > 1 else [])) if a.part != "time" and not a.router_only else []):
+    for pn in ([q for q in PF_BITS if not a.pf or q in a.pf.split(",")] if a.part != "time" and not a.router_only else []):
         bad = []
         for (t0, T) in cases:
             for src, ids_ in (("real", rid), ("rand", None)):
@@ -155,16 +162,22 @@ if a.bench or a.ncu:
               (" bitwise identical to the base" if not bad else " DIFFERENT: " + "; ".join(bad)))
         for q in pn.split("+"):
             m.set_patch(q, False)
-    on_ = []
-    for pn in ([None] + PF_PATCHES if a.part != "bits" and not a.router_only else []):
-        if pn:
-            m.set_patch(pn, True)
-            on_.append(pn)
-        line = []
+    sets = [[], PF_DEFAULT] + [PF_DEFAULT + x for x in PF_EXTRA if not a.pf or "+".join(x) in a.pf.split(",")]
+    if a.part != "bits" and not a.router_only:
+        res = {}
         for T in (4096, 8192):
-            t = timed6(lambda: m.experts(xl[:T], rid[:T], rw_[:T]))
-            line.append(f"T={T} {t:.3f} ms ({flop1 * T / t / 1e9:.1f} TFLOPS)")
-        print(f"  {'+'.join(on_) or 'base'}: " + " · ".join(line))
+            ts = [[] for _ in sets]
+            for _ in range(9):  # the sets interleaved, one call each a round (drift / other GPU users hit all alike)
+                for i, st in enumerate(sets):
+                    for q in PF_PATCHES:
+                        m.set_patch(q, q in st)
+                    ts[i].append(timed6(lambda: m.experts(xl[:T], rid[:T], rw_[:T]), reps=1))
+            res[T] = [statistics.median(v) for v in ts]
+        for i, st in enumerate(sets):
+            print(f"  {'+'.join(st) or 'base'}: " + " · ".join(
+                f"T={T} {res[T][i]:.3f} ms ({flop1 * T / res[T][i] / 1e9:.1f} TFLOPS)" for T in (4096, 8192)))
+        for q in PF_PATCHES:
+            m.set_patch(q, False)
     RT_PATCHES = ["moe_route_pf"]  # prefill router patches: logits, ids, w bitwise; route ms
     bits = lambda t: t.contiguous().view(torch.int32)  # noqa: E731
     for pn in RT_PATCHES:
@@ -194,9 +207,9 @@ if a.bench or a.ncu:
         m.set_patch(pn, False)
     if a.prof and a.part != "bits":
         from torch.profiler import ProfilerActivity, profile
-        for state in (False, True):
+        for st in sets[1:]:
             for pn in PF_PATCHES:
-                m.set_patch(pn, state)
+                m.set_patch(pn, pn in st)
             for T in (4096, 8192):
                 with profile(activities=[ProfilerActivity.CUDA]) as pr:
                     for _ in range(3):
@@ -208,7 +221,7 @@ if a.bench or a.ncu:
                     km = re.search(r"\b(k_\w+)", ev.name)
                     if ev.device_type == torch.autograd.DeviceType.CUDA and km:
                         tot[km.group(1)] = tot.get(km.group(1), 0) + ev.device_time / 3
-                print(f"  prof {'patches' if state else 'base'} T={T}: " +
+                print(f"  prof {'+'.join(st)} T={T}: " +
                       ", ".join(f"{k} {v:.0f}" for k, v in tot.items()) + " µs")
     print(f"[moe] gates: prefill patches {'ok' if ok6 else 'FAIL'}")
     sys.exit(0)

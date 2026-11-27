@@ -45,13 +45,33 @@ def tile_perm(device="cpu"):
     return torch.tensor(perm, dtype=torch.int64, device=device)
 
 
+def tile_k(w16):
+    """int16 words per tile → K: 16K for integer K 1..8, 16K + 8 for the half-integer K 1.5 / 2.5 / 3.5 (mul1 only;
+    exllamav3 quant/bits_k.cuh)."""
+    if w16 % 16 == 0 and 1 <= w16 // 16 <= 8:
+        return w16 // 16
+    if w16 % 16 == 8 and 1 <= w16 // 16 <= 3:
+        return w16 // 16 + 0.5
+    raise ValueError(f"trellis width {w16}: not an EXL3 bitrate")
+
+
+def ring_ends(K, device="cpu"):
+    """End bit (exclusive) of ring position p's window, p = 0..255. Integer K: (p+1)·K. Half-integer K = KA + 0.5:
+    positions alternate KA and KA + 1 bits, the odd ones carrying the extra bit (exllamav3 frac mask 0xAAAA,
+    quant/exl3_dq.cuh dq8_half): E(p) = (p//2)·(2KA + 1) + (KA if p even else 2KA + 1)."""
+    p = torch.arange(256, dtype=torch.int64, device=device)
+    if K == int(K):
+        return (p + 1) * int(K)
+    ka = int(K)
+    return (p // 2) * (2 * ka + 1) + torch.where(p % 2 == 0, ka, 2 * ka + 1)
+
+
 def tile_states(words_u32, K):
     """words_u32: [T, 8K] int64 (each the uint32 of two int16 trellis words, little-endian) → states [T, 256] int64.
     The tile is a ring of 256·K bits, MSB-first within each uint32, words in order; state p = the 16 bits ending at bit
-    (p+1)·K (mod 256·K)."""
-    nw = 8 * K
-    p = torch.arange(256, dtype=torch.int64, device=words_u32.device)
-    b0 = (p * K + K - 16) % (256 * K)              # first bit of the 16-bit window (MSB-first stream index)
+    E(p) (ring_ends; (p+1)·K for integer K), mod 256·K."""
+    nw, nb = int(8 * K), int(256 * K)
+    b0 = (ring_ends(K, words_u32.device) - 16) % nb  # first bit of the 16-bit window (MSB-first stream index)
     i0, off = b0 // 32, b0 % 32
     hi = words_u32[:, i0]
     lo = words_u32[:, (i0 + 1) % nw]
@@ -60,10 +80,9 @@ def tile_states(words_u32, K):
 
 
 def wprime(trellis, lut=None, chunk=1 << 16):
-    """trellis int16 [in/16, out/16, 16K] → W' fp16 [in, out] (bit-exact)."""
+    """trellis int16 [in/16, out/16, 16K] (16K + 8 for half-integer K) → W' fp16 [in, out] (bit-exact)."""
     kt, nt, w16 = trellis.shape
-    K = w16 // 16
-    assert w16 == 16 * K and K in (2, 3, 4, 5, 6, 7, 8), "integer K only"
+    K = tile_k(w16)
     dev = trellis.device
     lut = mul1_lut(dev) if lut is None else lut
     perm = tile_perm(dev)
@@ -154,25 +173,33 @@ def ring_rows(packed, K, lut=None, aux=None, heads=None, rotate=False):
 
 
 def embed_rows(trellis, signs, ids, lut=None):
-    """Token embedding rows [n, 3072] fp16: 12 groups of 256 per token, K 6, rotated."""
+    """Token embedding rows [n, 3072] fp16: 12 groups of 256 per token (1 + 16K words a group; K 6 in sc_4.00bpw),
+    rotated."""
     G = signs.shape[0]
-    packed = trellis[ids.long()].reshape(-1, trellis.shape[1] // G)
+    words = trellis.shape[1] // G
+    K = (words - 1) * 16 // signs.shape[1]
+    packed = trellis[ids.long()].reshape(-1, words)
     heads = torch.arange(G, device=trellis.device).repeat(ids.numel())
-    return ring_rows(packed, 6, lut, aux=signs, heads=heads, rotate=True).view(ids.numel(), -1)
+    return ring_rows(packed, K, lut, aux=signs, heads=heads, rotate=True).view(ids.numel(), -1)
 
 
 # ---- self-check against a slow per-bit decoder -------------------------------------------------------------------
 def _slow_tile(u16, K, lut):
-    """One tile straight from the bit definitions: stream bits MSB-first in little-endian uint32s."""
+    """One tile straight from the bit definitions: stream bits MSB-first in little-endian uint32s; position p takes
+    D(p) new bits (K, or for K = KA + 0.5: KA + bit p%16 of the mask 0xAAAA, exllamav3 quant/frac.cu), its window the
+    16 bits ending at the prefix sum S(p) = D(0) + … + D(p)."""
     bits = []
     for j in range(0, len(u16), 2):
         u32 = (int(u16[j]) & 0xFFFF) | ((int(u16[j + 1]) & 0xFFFF) << 16)
         bits += [(u32 >> (31 - b)) & 1 for b in range(32)]
-    n = 256 * K
+    n = len(bits)
+    assert n == 256 * K
     perm = tile_perm().tolist()
     tile = [0.0] * 256
+    end = 0
     for p in range(256):
-        end = (p + 1) * K
+        end += K if K == int(K) else int(K) + ((0xAAAA >> (p % 16)) & 1)
+        end = int(end)
         s = 0
         for b in range(end - 16, end):
             s = (s << 1) | bits[b % n]
@@ -198,9 +225,10 @@ if __name__ == "__main__":
           f"std {v.std():.4f}")
     torch.manual_seed(0)
     for name in ("model.layers.1.mlp.experts.7.gate_proj", "model.layers.3.mlp.shared_experts.up_proj",
-                 "model.layers.0.mlp.down_proj", "model.layers.5.self_attn.q_b_proj", "lm_head"):
+                 "model.layers.0.mlp.down_proj", "model.layers.5.self_attn.q_b_proj", "model.layers.5.self_attn.o_proj",
+                 "lm_head"):
         tr = get(name + ".trellis")
-        K = tr.shape[-1] // 16
+        K = tile_k(tr.shape[-1])
         wp = wprime(tr if tr.shape[0] * tr.shape[1] <= 1 << 16 else tr[:8, :64].contiguous(), lut)
         kt, nt = (tr.shape[0], tr.shape[1]) if tr.shape[0] * tr.shape[1] <= 1 << 16 else (8, 64)
         bad = 0

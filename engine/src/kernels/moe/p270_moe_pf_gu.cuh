@@ -22,7 +22,7 @@ constexpr int kES = kN + 4;            // epilogue row stride (floats)
 constexpr int kSmem = 2 * kBuf * 2;    // 69632 B (the epilogue's 2 × 16 × 260 floats = 33280 B reuse it)
 constexpr int kD = 8;                  // k tiles of weights in flight a lane
 constexpr int kThreads = 512;          // 16 warps: warp w = column tile w of gate and of up
-constexpr int kWK = kNtGU * 64;        // words of one k tile of tgu (all column tiles, gate + up)
+constexpr int kWK = kNtGU * 64;        // words of one k tile of tgu (all column tiles, gate + up), K 4
 constexpr int kKB = kLatent / 128;     // 12 k blocks
 
 // fwht128 with each butterfly as one FFMA: lower lane fmaf(1, v, o) = v + o, upper fmaf(−1, v, o) = o − v — the
@@ -72,16 +72,20 @@ __device__ __forceinline__ uint2 rot_raw(uint2 xr, uint2 sr, int lane) {
   return pack_h4(v);
 }
 
-// NM = active 16-row m tiles of the item (compile-time: no per-MMA guards, no divergence wrappers around the MMAs)
-template <int NM>
+// NM = active 16-row m tiles of the item (compile-time: no per-MMA guards, no divergence wrappers around the MMAs);
+// K2 = the expert tile format (moe_tile.cuh)
+template <int K2, bool IL, int NM>
 __device__ __forceinline__ void run(const ExpArgs& a, const int4 it, unsigned char* smem, const int* rows,
                                     const int* xo) {
+  using TL = Tile<K2>;
+  using PR = Pair<K2, IL>;
+  constexpr int WK = kNtGU * 2 * TL::kW;  // words of one k tile of tgu
   half* As = reinterpret_cast<half*>(smem);
   float* eg = reinterpret_cast<float*>(smem);  // epilogue [16][260] gate, then up
   float* eu = eg + 16 * kES;
   const int e = it.x, nb = blockIdx.x;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, t = lane & 3, g = lane >> 2;
-  const uint32_t* wt = a.W.tgu + size_t(e) * kMoeTguWords + size_t(nb * 16 + warp) * 64 + lane;
+  const uint32_t* wt = a.W.tgu + size_t(e) * moe_tgu_words(K2) + size_t(nb * 16 + warp) * (2 * TL::kW);  // the pair
   const half* suh = a.W.suh_gu + size_t(e) * 2 * kLatent + 4 * lane;
   // rotation: rows 4 warp + q (q 0..3), both matrices; k tile i of a block rotates (row i / 2, matrix i % 2) of the next
   // block (rows past the item: zeros, never stored and never read by a stored row)
@@ -97,7 +101,7 @@ __device__ __forceinline__ void run(const ExpArgs& a, const int4 it, unsigned ch
   };
   uint32_t wb[kD][2];
 #pragma unroll
-  for (int d = 0; d < kD; ++d) wb[d][0] = ldw(wt + size_t(d) * kWK), wb[d][1] = ldw(wt + size_t(d) * kWK + 32);
+  for (int d = 0; d < kD; ++d) PR::load(wt + size_t(d) * WK, lane, wb[d][0], wb[d][1]);
   {  // block 0
     const uint2 s0 = *reinterpret_cast<const uint2*>(suh), s1 = *reinterpret_cast<const uint2*>(suh + kLatent);
     uint2 x[4];
@@ -124,11 +128,11 @@ __device__ __forceinline__ void run(const ExpArgs& a, const int4 it, unsigned ch
       const int kt = b * 8 + i;
       const uint32_t wc[2] = {wb[i % kD][0], wb[i % kD][1]};
       if (kt + kD < kKtGU)
-        wb[i % kD][0] = ldw(wt + size_t(kt + kD) * kWK), wb[i % kD][1] = ldw(wt + size_t(kt + kD) * kWK + 32);
+        PR::load(wt + size_t(kt + kD) * WK, lane, wb[i % kD][0], wb[i % kD][1]);
 #pragma unroll
       for (int mat = 0; mat < 2; ++mat) {
         uint32_t b0[2], b1[2];
-        dec4(wc[mat], lane, b0, b1);
+        TL::dec(wc[mat], lane, b0, b1);
 #pragma unroll
         for (int m = 0; m < 4; ++m)
           if (m < NM) {
@@ -173,6 +177,7 @@ __device__ __forceinline__ void run(const ExpArgs& a, const int4 it, unsigned ch
   }
 }
 
+template <int K2, bool IL = false>
 __global__ void __launch_bounds__(kThreads, 1) k_gu(const ExpArgs a) {
   extern __shared__ __align__(16) unsigned char smem[];
   __shared__ int rows[kRows], xo[kRows];  // pair, latent row offset of its token (−1: no row)
@@ -185,10 +190,10 @@ __global__ void __launch_bounds__(kThreads, 1) k_gu(const ExpArgs a) {
   }
   __syncthreads();
   switch ((it.z + 15) >> 4) {
-    case 1: run<1>(a, it, smem, rows, xo); break;
-    case 2: run<2>(a, it, smem, rows, xo); break;
-    case 3: run<3>(a, it, smem, rows, xo); break;
-    default: run<4>(a, it, smem, rows, xo); break;
+    case 1: run<K2, IL, 1>(a, it, smem, rows, xo); break;
+    case 2: run<K2, IL, 2>(a, it, smem, rows, xo); break;
+    case 3: run<K2, IL, 3>(a, it, smem, rows, xo); break;
+    default: run<K2, IL, 4>(a, it, smem, rows, xo); break;
   }
 }
 

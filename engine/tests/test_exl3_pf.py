@@ -22,10 +22,12 @@ ap.add_argument("--build-only", action="store_true")
 ap.add_argument("--check", action="store_true", help="bitwise patches vs base only (no timing)")
 ap.add_argument("--only", default="", help="these tags only (comma list)")
 ap.add_argument("--M", default="4096")
+ap.add_argument("--exact", action="store_true", help="P51x proof: error vs fp64, row invariance, determinism")
 ap.add_argument("--var", default="", help="patch sets to time, ';'-separated, each a comma list ('' = base)")
 a = ap.parse_args()
 try:
-    m = ext.load("exl3", ["src/kernels/exl3/exl3.cu", "src/model/patches.cc"], log="/tmp/build-exl3.log")
+    m = ext.load("exl3", ["src/kernels/exl3/exl3.cu", "src/kernels/misc/misc.cu", "src/model/patches.cc"],
+                 log="/tmp/build-exl3.log")
 except Exception:
     print(open("/tmp/build-exl3.log").read()[-6000:])
     raise
@@ -33,7 +35,7 @@ if a.build_only:
     print("[exl3pf] built")
     sys.exit(0)
 idx = json.load(open(os.path.join(a.model, "model.safetensors.index.json")))["weight_map"]
-MINE = ("exl3_pf",)
+MINE = ("exl3_pf", "exl3_pf2")
 
 
 def get(key, out=None, inp=None):
@@ -74,7 +76,7 @@ torch.manual_seed(0)
 for p in MINE:
     m.set_patch(p, False)
 if a.check:
-    print("[exl3pf] patches vs base (bitwise, tiled path)")
+    print("[exl3pf] patches vs base (bitwise, tiled path; P320 only — P510 has its own chain: --exact)")
     for tag, key, sl, n in PF:
         if a.only and tag not in a.only.split(","):
             continue
@@ -89,7 +91,7 @@ if a.check:
                     m.set_patch(p, False)
                 base = m.linear(tr, su, sv, xm, mode, True, None if y0 is None else y0.clone())
                 e = True
-                for q in range(len(MINE)):  # cumulative: each patch with the ones before it
+                for q in range(1):  # P320 (same chain); P510 is checked by --exact
                     for pi, p in enumerate(MINE):
                         m.set_patch(p, pi <= q)
                     e &= same(m.linear(tr, su, sv, xm, mode, True, None if y0 is None else y0.clone()), base)
@@ -103,6 +105,66 @@ if a.check:
         print(f"  {tag:10s} {su.numel():5d}->{sv.numel():5d} K{tr.shape[2] // 16} S={m.split(su.numel(), sv.numel())}: "
               + " · ".join(res))
         del x
+    print(f"[exl3pf] {'all passed' if ok else 'FAILED'}")
+    sys.exit(0 if ok else 1)
+
+H128 = torch.ones(1, 1, dtype=torch.float64)
+while H128.shape[0] < 128:  # Sylvester order = fwht128's butterflies (strides 1 … 64, lo + hi | lo − hi)
+    H128 = torch.cat([torch.cat([H128, H128], 1), torch.cat([H128, -H128], 1)], 0)
+H128 = H128.cuda()
+
+
+def run(p_on, tr, su, sv, x, mode=0, y0=None):
+    for p in MINE:
+        m.set_patch(p, p in p_on)
+    return m.linear(tr, su, sv, x, mode, True, None if y0 is None else y0.clone())
+
+
+if a.exact:
+    # (a) error vs fp64 (same xh / W' operands; exact sums, exact output transform) for P320 and P510;
+    # (b) P510 rows bitwise the same for M 65 … 8192 and shuffled rows; (c) repeated runs identical; modes 1 / 2 = 0
+    print("[exl3pf] P510 proof: error vs fp64 (rows 0..1023 of M 8192), invariance, determinism")
+    NEW = ("exl3_pf2",)
+    for tag, key, sl, n in PF:
+        if a.only and tag not in a.only.split(","):
+            continue
+        tr, su, sv = get(key, **sl)
+        x = torch.randn(8192, su.numel(), device="cuda").bfloat16()
+        xh = m.rotate(tr, su, sv, x[:1024].contiguous()).double()
+        wp = m.reconstruct(tr, su, sv, 0).double()
+        z = xh @ wp
+        ex = (z.view(1024, -1, 128) @ H128).view(1024, -1) * float(torch.tensor(0.088388347648, dtype=torch.float32)) \
+            * sv.double()
+        del xh, wp, z
+        ys = {}
+        for name, on in (("P320", ("exl3_pf",)), ("P510", NEW)):
+            y = run(on, tr, su, sv, x)
+            ys[name] = y
+        rms = ex.pow(2).mean().sqrt().item()
+        err = {k: ((v[:1024].double() - ex).pow(2).mean().sqrt().item() / rms,
+                   (v[:1024].double() - ex).abs().max().item() / rms) for k, v in ys.items()}
+        yn = ys["P510"]
+        inv = True
+        for M in (65, 100, 1000, 4097, 8191):
+            inv &= same(run(NEW, tr, su, sv, x[:M].contiguous()), yn[:M])
+        perm = torch.randperm(8192, device="cuda")
+        inv &= same(run(NEW, tr, su, sv, x[perm].contiguous()), yn[perm])
+        det = all(same(run(NEW, tr, su, sv, x), yn) for _ in range(2))
+        for bm in ("64", "128"):  # both CTA heights (dev switch read per call), any M: the same bits
+            os.environ["HY4_PF2_BM"] = bm
+            inv &= same(run(NEW, tr, su, sv, x), yn) and same(run(NEW, tr, su, sv, x[:1000].contiguous()), yn[:1000])
+            del os.environ["HY4_PF2_BM"]
+        y0 = torch.randn(8192, sv.numel(), device="cuda")
+        md = same(run(NEW, tr, su, sv, x, 1), yn.bfloat16()) and same(run(NEW, tr, su, sv, x, 2, y0), y0 + yn)
+        good = inv and det and md and err["P510"][0] <= 1.25 * err["P320"][0]
+        ok &= good
+        print(f"  {tag:10s} {su.numel():5d}->{sv.numel():5d} K{tr.shape[2] // 16}: rel rms / max err P320 "
+              f"{err['P320'][0]:.3e} / {err['P320'][1]:.3e} · P510 {err['P510'][0]:.3e} / {err['P510'][1]:.3e} · "
+              f"rows M65…8191+shuffle+BM64/128 {'=' if inv else 'DIFF'} · repeat {'=' if det else 'DIFF'} · "
+              f"modes {'=' if md else 'DIFF'}{'' if good else '  FAIL'}")
+        del x, ys, yn, ex
+    for p in MINE:
+        m.set_patch(p, False)
     print(f"[exl3pf] {'all passed' if ok else 'FAILED'}")
     sys.exit(0 if ok else 1)
 

@@ -98,6 +98,11 @@ class RdmaAR {
 
   void all_reduce_bf16(bf16* buf, size_t n, cudaStream_t s);  // in place, sum, stream-ordered
   void all_reduce_f32(float* buf, size_t n, cudaStream_t s);  // the same for fp32 (fp32 adds; max_elems counts bf16)
+  // P382 ar_graph_seq: graph_seq(true) right before the capture of a graph that is replayed as a whole (the engine's
+  // step graph), false after it: in that graph the small calls after the first one take seq = gbase + their place
+  // (gbase: ctl->seq before the first call, stored by it at its end) instead of the device count — no grid count at
+  // their end; the first call (and every large one) keeps the device count. The same bytes, places and order.
+  void graph_seq(bool on);
   // P094: buf [2·n] bf16; rank r's half [r·n, (r+1)·n) ← its own + the peer's (the peer's half is sent, not changed)
   void reduce_scatter_bf16(bf16* buf, size_t n, cudaStream_t s);
   // P076: rows [M] of np ≤ kAgMaxPieces pieces (rows split in several calls when a call exceeds the staging).

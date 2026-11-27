@@ -3,6 +3,7 @@
 
 #include "core/log.h"
 #include "kernels/misc/misc.h"
+#include "kernels/misc/p380_pdl.cuh"  // P380 dec_pdl
 
 namespace hy4 {
 namespace {
@@ -42,8 +43,10 @@ __global__ void k_fround(float* a, size_t n) {
   for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
     a[i] = __bfloat162float(__float2bfloat16_rn(a[i]));
 }
+template <bool PDL = false>  // (P380)
 __global__ void k_gather(const uint32_t* __restrict__ src, long sld, const int* __restrict__ rows, uint32_t* dst,
                          long dld, int w) {
+  if constexpr (PDL) p380::enter();
   const int i = blockIdx.x;
   const uint32_t* s = src + size_t(rows[i]) * sld;
   uint32_t* d = dst + size_t(i) * dld;
@@ -105,8 +108,12 @@ void gather_rows(const void* src, long src_ld, const int* rows, int n, void* dst
   if (n <= 0) return;
   if (width % 4 || src_ld % 4 || dst_ld % 4) qlog::fail("misc", "gather_rows: %d / %ld / %ld B not words", width,
                                                        src_ld, dst_ld);
-  k_gather<<<n, 128, 0, s>>>(static_cast<const uint32_t*>(src), src_ld / 4, rows, static_cast<uint32_t*>(dst),
-                             dst_ld / 4, width / 4);
+  if (p380::on(n))  // P380
+    p380::launch(k_gather<true>, dim3(n), dim3(128), 0, s, static_cast<const uint32_t*>(src), src_ld / 4, rows,
+                 static_cast<uint32_t*>(dst), dst_ld / 4, width / 4);
+  else
+    k_gather<<<n, 128, 0, s>>>(static_cast<const uint32_t*>(src), src_ld / 4, rows, static_cast<uint32_t*>(dst),
+                               dst_ld / 4, width / 4);
   CUDA_CHECK(cudaGetLastError());
 }
 void onehot_rows(float* q, int V, const int* tok, int n, cudaStream_t s) {

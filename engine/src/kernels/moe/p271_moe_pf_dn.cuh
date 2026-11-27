@@ -20,7 +20,7 @@ constexpr int kThreads = 256;
 constexpr int kES = kN + 4;                // epilogue row stride (floats)
 constexpr int kSmem = 2 * kRows * kAS * 2;  // A [2][64][136] fp16 = 34816 B; the epilogue's 16 × 260 floats reuse it
 constexpr int kD = 8;                      // k tiles of weights in flight a lane
-constexpr int kWK = kNtD * 32;             // words of one k tile of td
+constexpr int kWK = kNtD * 32;             // words of one k tile of td (K 4)
 
 struct Args {
   ExpArgs a;
@@ -47,14 +47,17 @@ __device__ __forceinline__ int n_valid(const int* ids, int t) {
   return n;
 }
 
-template <int NM>
+template <int K2, bool IL, int NM>  // K2 = the expert tile format (moe_tile.cuh)
 __device__ __forceinline__ void run(const Args& A, const int4 it, unsigned char* smem, const int* rows, int* last) {
+  using TL = Tile<K2>;
+  using PR = Pair<K2, IL>;
+  constexpr int WK = kNtD * TL::kW;  // words of one k tile of td
   const ExpArgs& a = A.a;
   half* As = reinterpret_cast<half*>(smem);
   float* ey = reinterpret_cast<float*>(smem);  // epilogue [16][260]
   const int e = it.x, nb = blockIdx.x;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, t = lane & 3, g = lane >> 2;
-  const uint32_t* wt = a.W.td + size_t(e) * kMoeTdWords + size_t(nb * (kN / 16) + 2 * warp) * 32 + lane;
+  const uint32_t* wt = a.W.td + size_t(e) * moe_td_words(K2) + size_t(nb * (kN / 16) + 2 * warp) * TL::kW;  // the pair
   auto stage = [&](int c, int buf) {  // 64 rows × 256 B: 4 × 16 B a thread
 #pragma unroll
     for (int q = 0; q < 1024 / kThreads; ++q) {
@@ -66,7 +69,7 @@ __device__ __forceinline__ void run(const Args& A, const int4 it, unsigned char*
   };
   uint32_t wb[kD][2];
 #pragma unroll
-  for (int d = 0; d < kD; ++d) wb[d][0] = ldw(wt + size_t(d) * kWK), wb[d][1] = ldw(wt + size_t(d) * kWK + 32);
+  for (int d = 0; d < kD; ++d) PR::load(wt + size_t(d) * WK, lane, wb[d][0], wb[d][1]);
   float acc[4][2][2][4] = {};  // [m][tile j][n8 half][4]
   constexpr int kC = kMoeInterR / 128;
   stage(0, 0);
@@ -84,14 +87,14 @@ __device__ __forceinline__ void run(const Args& A, const int4 it, unsigned char*
       const int kt = c * 8 + i;
       const uint32_t wc[2] = {wb[i % kD][0], wb[i % kD][1]};
       if (kt + kD < kKtD)
-        wb[i % kD][0] = ldw(wt + size_t(kt + kD) * kWK), wb[i % kD][1] = ldw(wt + size_t(kt + kD) * kWK + 32);
+        PR::load(wt + size_t(kt + kD) * WK, lane, wb[i % kD][0], wb[i % kD][1]);
       uint32_t af[4][4];
 #pragma unroll
       for (int m = 0; m < NM; ++m) ldsm4(af[m], Ab + (m * 16 + (lane & 15)) * kAS + i * 16 + (lane >> 4) * 8);
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
         uint32_t b0[2], b1[2];
-        dec4(wc[j], lane, b0, b1);
+        TL::dec(wc[j], lane, b0, b1);
 #pragma unroll
         for (int m = 0; m < NM; ++m) {
           mma16816(acc[m][j][0], af[m], b0);
@@ -163,6 +166,7 @@ __device__ __forceinline__ void run(const Args& A, const int4 it, unsigned char*
   }
 }
 
+template <int K2, bool IL = false>
 __global__ void __launch_bounds__(kThreads, 2) k_dn(const Args A) {
   extern __shared__ __align__(16) unsigned char smem[];
   __shared__ int rows[kRows], last[kRows];
@@ -171,10 +175,10 @@ __global__ void __launch_bounds__(kThreads, 2) k_dn(const Args A) {
   if (threadIdx.x < kRows) rows[threadIdx.x] = (int)threadIdx.x < it.z ? A.a.members[it.y + threadIdx.x] : -1;
   __syncthreads();
   switch ((it.z + 15) >> 4) {
-    case 1: run<1>(A, it, smem, rows, last); break;
-    case 2: run<2>(A, it, smem, rows, last); break;
-    case 3: run<3>(A, it, smem, rows, last); break;
-    default: run<4>(A, it, smem, rows, last); break;
+    case 1: run<K2, IL, 1>(A, it, smem, rows, last); break;
+    case 2: run<K2, IL, 2>(A, it, smem, rows, last); break;
+    case 3: run<K2, IL, 3>(A, it, smem, rows, last); break;
+    default: run<K2, IL, 4>(A, it, smem, rows, last); break;
   }
 }
 

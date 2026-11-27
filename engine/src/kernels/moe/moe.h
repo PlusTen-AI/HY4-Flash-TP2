@@ -33,12 +33,14 @@
 
 namespace hy4 {
 
-// One MoE layer on this rank, device memory. Expert tensors packed by moe_pack_expert (rank r's half):
-//   tgu   uint32 [512][96 kt][48 nt][2: gate, up][32]  tile (kt, 48r + nt) of gate_proj / up_proj .trellis (K 4: 32
-//         words = 64 int16 per tile, as stored)
-//   td    uint32 [512][48 kt][96 nt][32]               tile (48r + kt, nt) of down_proj.trellis
+// One MoE layer on this rank, device memory. Expert tensors packed by moe_pack_expert (rank r's half), W words (uint32)
+// a 16×16 tile = moe_tile_words(k2): 32 at K 4 (64 int16 as stored), 28 at K 3.5 (56 int16):
+//   tgu   uint32 [512][96 kt][48 nt][2: gate, up][W]  tile (kt, 48r + nt) of gate_proj / up_proj .trellis, as stored
+//   td    uint32 [512][48 kt][96 nt][W]               tile (48r + kt, nt) of down_proj.trellis
 //   suh_gu fp16 [512][2][1536] (gate, up), svh_gu fp16 [512][2][768] (columns 768r…), suh_d fp16 [512][768] (rows
 //   768r…), svh_d fp16 [512][1536]
+// k2 = 2·K of the layer's expert trellises (all 512 × 3 the same; the loader reads it from the trellis width 8·k2):
+// 8 (K 4) or 7 (K 3.5, mul1 half-integer rate, kernels/moe/moe_tile.cuh).
 struct MoeW {
   const half* router = nullptr;  // gate.weight fp16 [512, 3072] (replicated)
   const float* bias = nullptr;   // gate.e_score_correction_bias fp32 [512]
@@ -48,15 +50,27 @@ struct MoeW {
   const half* svh_gu = nullptr;
   const half* suh_d = nullptr;
   const half* svh_d = nullptr;
+  int k2 = 8;
+  bool il = false;  // P480 moe_pair_ld: tile pairs word-interleaved (moe_pair_interleave), set when packed
 };
 constexpr int kMoeInterR = kExpInter / 2;                                  // 768 intermediate columns per rank
-constexpr size_t kMoeTguWords = size_t(kLatent / 16) * (kMoeInterR / 16) * 2 * 32;  // per expert
-constexpr size_t kMoeTdWords = size_t(kMoeInterR / 16) * (kLatent / 16) * 32;
+constexpr bool moe_k2_ok(int k2) { return k2 == 8 || k2 == 7; }            // expert bitrates the kernels take
+constexpr int moe_tile_words(int k2) { return 4 * k2; }                    // uint32 a tile (256·K bits)
+constexpr size_t moe_tgu_words(int k2) { return size_t(kLatent / 16) * (kMoeInterR / 16) * 2 * moe_tile_words(k2); }
+constexpr size_t moe_td_words(int k2) { return size_t(kMoeInterR / 16) * (kLatent / 16) * moe_tile_words(k2); }
+constexpr size_t kMoeTguWords = moe_tgu_words(8);  // per expert, K 4
+constexpr size_t kMoeTdWords = moe_td_words(8);
 
-// Host: repack one expert's stored trellises (int16 [96, 96, 64] each, host memory) into its rank-r slots of tgu / td
-// (host buffers of kMoeTguWords / kMoeTdWords uint32). Scales are plain slices (see MoeW).
+// Host: repack one expert's stored trellises (int16 [96, 96, 8·k2] each, host memory) into its rank-r slots of tgu / td
+// (host buffers of moe_tgu_words(k2) / moe_td_words(k2) uint32). Scales are plain slices (see MoeW).
 void moe_pack_expert(int rank, const int16_t* gate, const int16_t* up, const int16_t* down, uint32_t* tgu,
-                     uint32_t* td);
+                     uint32_t* td, int k2 = 8);
+// P480: a packed tgu / td buffer (any run of tile pairs: (gate, up) of a column tile, down tiles (2j, 2j + 1), 2·W
+// words each) → word-interleaved in place: word i of the pair's tile m at 2i + m (MoeW::il = true for it)
+void moe_pair_interleave(uint32_t* buf, size_t pairs, int k2);
+
+// Tests: decode n packed tiles (tgu / td words, moe_tile_words(k2) a tile) as the expert kernels do → fp16 [n][16 k][16 n]
+void moe_tile_dequant(const uint32_t* tiles, int n, int k2, half* out, cudaStream_t s);
 
 // Scratch for T ≤ max_rows tokens (stream-ordered; one per engine): ~168 KB a token (16 pairs × rotated gate/up inputs
 // 6 KB + down input 1.5 KB + slot outputs 3 KB), 690 MB at 4096.

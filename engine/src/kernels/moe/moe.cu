@@ -62,6 +62,7 @@ __device__ __forceinline__ void dec4(uint32_t w, int lane, uint32_t (&b0)[2], ui
   const uint32_t ww[2] = {__shfl_sync(0xffffffffu, w, (lane + 31) & 31), w};
   exl3::lane_frag<4>(ww, lane, b0, b1);
 }
+#include "kernels/moe/moe_tile.cuh"  // Tile<K2>: the expert kernels' tile format (K 4: dec4, K 3.5)
 
 // Unnormalized WHT of 128 fp32 values, lane l holds 4l..4l+3: strides 1, 2 in-lane, then 4 … 64 (xor 1 … 16);
 // lower index gets lo + hi, upper lo − hi (tools/ref/exl3_ref.py fwht order)
@@ -444,9 +445,13 @@ struct ExpArgs {
   int P;
 };
 
-constexpr int kG = 4;  // k tiles a lane loads ahead (decode)
+constexpr int kG = 4;  // k tiles a lane loads ahead (decode, K 4: Tile<8>::kG)
 
+template <int K2, bool IL = false>
 __global__ void __launch_bounds__(256) k_gu_dec(const ExpArgs a) {
+  using TL = Tile<K2>;
+  using PR = Pair<K2, IL>;
+  constexpr int G = TL::kG;  // k tiles a lane loads ahead
   const int4 it = a.items[blockIdx.y];
   if ((int)blockIdx.y >= a.info[0]) return;
   const int e = it.x, nb = blockIdx.x;
@@ -459,15 +464,14 @@ __global__ void __launch_bounds__(256) k_gu_dec(const ExpArgs a) {
   const half* xg0 = a.xh + size_t(max(r0, 0)) * kLatent + 2 * t;
   const half* xg1 = a.xh + size_t(max(r1, 0)) * kLatent + 2 * t;
   const size_t up = size_t(a.P) * kLatent;
-  const uint32_t* wt = a.W.tgu + size_t(e) * kMoeTguWords + size_t(nb * 8 + warp) * 64 + lane;
+  const uint32_t* wt = a.W.tgu + size_t(e) * moe_tgu_words(K2) + size_t(nb * 8 + warp) * (2 * TL::kW);  // the pair
   float acc[2][2][4] = {};  // [mat][n8 half][4]
-  uint32_t wn[kG][2], an[kG][2][4];
-  auto load = [&](int k0, uint32_t (&w)[kG][2], uint32_t (&x)[kG][2][4]) {
+  uint32_t wn[G][2], an[G][2][4];
+  auto load = [&](int k0, uint32_t (&w)[G][2], uint32_t (&x)[G][2][4]) {
 #pragma unroll
-    for (int i = 0; i < kG; ++i) {
+    for (int i = 0; i < G; ++i) {
       const int kt = k0 + i, k = kt * 16;
-      w[i][0] = ldw(wt + size_t(kt) * (kNtGU * 64));
-      w[i][1] = ldw(wt + size_t(kt) * (kNtGU * 64) + 32);
+      PR::load(wt + size_t(kt) * (kNtGU * 2 * TL::kW), lane, w[i][0], w[i][1]);
 #pragma unroll
       for (int m = 0; m < 2; ++m) {
         const size_t o = m * up;
@@ -479,23 +483,23 @@ __global__ void __launch_bounds__(256) k_gu_dec(const ExpArgs a) {
     }
   };
   load(0, wn, an);
-  for (int k0 = 0; k0 < kKtGU; k0 += kG) {
-    uint32_t wc[kG][2], ac[kG][2][4];
+  for (int k0 = 0; k0 < kKtGU; k0 += G) {
+    uint32_t wc[G][2], ac[G][2][4];
 #pragma unroll
-    for (int i = 0; i < kG; ++i) {
+    for (int i = 0; i < G; ++i) {
       wc[i][0] = wn[i][0], wc[i][1] = wn[i][1];
 #pragma unroll
       for (int m = 0; m < 2; ++m)
 #pragma unroll
         for (int q = 0; q < 4; ++q) ac[i][m][q] = an[i][m][q];
     }
-    if (k0 + kG < kKtGU) load(k0 + kG, wn, an);
+    if (k0 + G < kKtGU) load(k0 + G, wn, an);
 #pragma unroll
-    for (int i = 0; i < kG; ++i)
+    for (int i = 0; i < G; ++i)
 #pragma unroll
       for (int m = 0; m < 2; ++m) {
         uint32_t b0[2], b1[2];
-        dec4(wc[i][m], lane, b0, b1);
+        TL::dec(wc[i][m], lane, b0, b1);
         mma16816(acc[m][0], ac[i][m], b0);
         mma16816(acc[m][1], ac[i][m], b1);
       }
@@ -519,7 +523,11 @@ __global__ void __launch_bounds__(256) k_gu_dec(const ExpArgs a) {
   }
 }
 
+template <int K2, bool IL = false>
 __global__ void __launch_bounds__(256) k_dn_dec(const ExpArgs a) {
+  using TL = Tile<K2>;
+  using PR = Pair<K2, IL>;
+  constexpr int G = TL::kG;  // k tiles a lane loads ahead
   const int4 it = a.items[blockIdx.y];
   if ((int)blockIdx.y >= a.info[0]) return;
   const int e = it.x, nb = blockIdx.x;
@@ -531,15 +539,14 @@ __global__ void __launch_bounds__(256) k_dn_dec(const ExpArgs a) {
   const int r0 = rows[g], r1 = rows[g + 8];
   const half* x0 = a.xd + size_t(max(r0, 0)) * kMoeInterR + 2 * t;
   const half* x1 = a.xd + size_t(max(r1, 0)) * kMoeInterR + 2 * t;
-  const uint32_t* wt = a.W.td + size_t(e) * kMoeTdWords + size_t(nb * 16 + 2 * warp) * 32 + lane;
+  const uint32_t* wt = a.W.td + size_t(e) * moe_td_words(K2) + size_t(nb * 16 + 2 * warp) * TL::kW;  // the pair
   float acc[2][2][4] = {};  // [tile][n8 half][4]
-  uint32_t wn[kG][2], an[kG][4];
-  auto load = [&](int k0, uint32_t (&w)[kG][2], uint32_t (&x)[kG][4]) {
+  uint32_t wn[G][2], an[G][4];
+  auto load = [&](int k0, uint32_t (&w)[G][2], uint32_t (&x)[G][4]) {
 #pragma unroll
-    for (int i = 0; i < kG; ++i) {
+    for (int i = 0; i < G; ++i) {
       const int kt = k0 + i, k = kt * 16;
-      w[i][0] = ldw(wt + size_t(kt) * (kNtD * 32));
-      w[i][1] = ldw(wt + size_t(kt) * (kNtD * 32) + 32);
+      PR::load(wt + size_t(kt) * (kNtD * TL::kW), lane, w[i][0], w[i][1]);
       x[i][0] = r0 >= 0 ? ld32(x0 + k) : 0u;
       x[i][1] = r1 >= 0 ? ld32(x1 + k) : 0u;
       x[i][2] = r0 >= 0 ? ld32(x0 + k + 8) : 0u;
@@ -547,21 +554,21 @@ __global__ void __launch_bounds__(256) k_dn_dec(const ExpArgs a) {
     }
   };
   load(0, wn, an);
-  for (int k0 = 0; k0 < kKtD; k0 += kG) {
-    uint32_t wc[kG][2], ac[kG][4];
+  for (int k0 = 0; k0 < kKtD; k0 += G) {
+    uint32_t wc[G][2], ac[G][4];
 #pragma unroll
-    for (int i = 0; i < kG; ++i) {
+    for (int i = 0; i < G; ++i) {
       wc[i][0] = wn[i][0], wc[i][1] = wn[i][1];
 #pragma unroll
       for (int q = 0; q < 4; ++q) ac[i][q] = an[i][q];
     }
-    if (k0 + kG < kKtD) load(k0 + kG, wn, an);
+    if (k0 + G < kKtD) load(k0 + G, wn, an);
 #pragma unroll
-    for (int i = 0; i < kG; ++i)
+    for (int i = 0; i < G; ++i)
 #pragma unroll
       for (int n = 0; n < 2; ++n) {
         uint32_t b0[2], b1[2];
-        dec4(wc[i][n], lane, b0, b1);
+        TL::dec(wc[i][n], lane, b0, b1);
         mma16816(acc[n][0], ac[i], b0);
         mma16816(acc[n][1], ac[i], b1);
       }
@@ -596,7 +603,10 @@ constexpr int kPfSmemD = 2 * 64 * kAS * 2;   // two A stages [64][136] fp16 = 34
 // rotated once, not once per column block) staged by cp.async, 64-wide k chunks double-buffered.
 constexpr int kAS2 = 72;                         // smem row stride (halves) of a 64-wide chunk: 144 B
 constexpr int kPfSmemGU = 2 * 2 * 64 * kAS2 * 2;  // [2 buf][2 mat][64][72] fp16 = 36864 B
+template <int K2, bool IL = false>
 __global__ void __launch_bounds__(256, 2) k_gu_pf(const ExpArgs a) {
+  using TL = Tile<K2>;
+  using PR = Pair<K2, IL>;
   extern __shared__ __align__(16) unsigned char smem[];
   half* As = reinterpret_cast<half*>(smem);
   float* eg = reinterpret_cast<float*>(smem);  // epilogue [32][132] gate, then up (33792 B)
@@ -609,7 +619,7 @@ __global__ void __launch_bounds__(256, 2) k_gu_pf(const ExpArgs a) {
   __syncthreads();
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, t = lane & 3, g = lane >> 2;
   const int nm = (it.z + 15) >> 4;
-  const uint32_t* wt = a.W.tgu + size_t(e) * kMoeTguWords + size_t(nb * 8 + warp) * 64 + lane;
+  const uint32_t* wt = a.W.tgu + size_t(e) * moe_tgu_words(K2) + size_t(nb * 8 + warp) * (2 * TL::kW);  // the pair
   const size_t up = size_t(a.P) * kLatent;
   auto stage = [&](int c, int buf) {  // 2 mats × 64 rows × 128 B: 4 × 16 B a thread
 #pragma unroll
@@ -625,7 +635,7 @@ __global__ void __launch_bounds__(256, 2) k_gu_pf(const ExpArgs a) {
   float acc[4][2][2][4] = {};  // [m][mat][half][4]
   uint32_t wn[4][2];
 #pragma unroll
-  for (int i = 0; i < 4; ++i) wn[i][0] = ldw(wt + size_t(i) * (kNtGU * 64)), wn[i][1] = ldw(wt + size_t(i) * (kNtGU * 64) + 32);
+  for (int i = 0; i < 4; ++i) PR::load(wt + size_t(i) * (kNtGU * 2 * TL::kW), lane, wn[i][0], wn[i][1]);
   stage(0, 0);
   for (int c = 0; c < kC; ++c) {
     if (c + 1 < kC) {
@@ -642,7 +652,7 @@ __global__ void __launch_bounds__(256, 2) k_gu_pf(const ExpArgs a) {
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         const size_t kt = size_t(c + 1) * 4 + i;
-        wn[i][0] = ldw(wt + kt * (kNtGU * 64)), wn[i][1] = ldw(wt + kt * (kNtGU * 64) + 32);
+        PR::load(wt + kt * (kNtGU * 2 * TL::kW), lane, wn[i][0], wn[i][1]);
       }
     const half* A0 = As + (c & 1) * 2 * 64 * kAS2;
 #pragma unroll
@@ -650,7 +660,7 @@ __global__ void __launch_bounds__(256, 2) k_gu_pf(const ExpArgs a) {
 #pragma unroll
       for (int mat = 0; mat < 2; ++mat) {
         uint32_t b0[2], b1[2];
-        dec4(wc[i][mat], lane, b0, b1);
+        TL::dec(wc[i][mat], lane, b0, b1);
         const half* A = A0 + mat * 64 * kAS2;
 #pragma unroll
         for (int m = 0; m < 4; ++m) {
@@ -691,7 +701,10 @@ __global__ void __launch_bounds__(256, 2) k_gu_pf(const ExpArgs a) {
   }
 }
 
+template <int K2, bool IL = false>
 __global__ void __launch_bounds__(256, 2) k_dn_pf(const ExpArgs a) {
+  using TL = Tile<K2>;
+  using PR = Pair<K2, IL>;
   extern __shared__ __align__(16) unsigned char smem[];
   half* As = reinterpret_cast<half*>(smem);  // [2][64][136]
   float* ey = reinterpret_cast<float*>(smem);  // epilogue [32][260]
@@ -703,7 +716,7 @@ __global__ void __launch_bounds__(256, 2) k_dn_pf(const ExpArgs a) {
   __syncthreads();
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, t = lane & 3, g = lane >> 2;
   const int nm = (it.z + 15) >> 4;
-  const uint32_t* wt = a.W.td + size_t(e) * kMoeTdWords + size_t(nb * 16 + 2 * warp) * 32 + lane;
+  const uint32_t* wt = a.W.td + size_t(e) * moe_td_words(K2) + size_t(nb * 16 + 2 * warp) * TL::kW;  // the pair
   auto stage = [&](int c, int buf) {  // 64 rows × 256 B: 4 × 16 B a thread
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
@@ -716,7 +729,7 @@ __global__ void __launch_bounds__(256, 2) k_dn_pf(const ExpArgs a) {
   float acc[4][2][2][4] = {};  // [m][tile][half][4]
   uint32_t wn[8][2];
 #pragma unroll
-  for (int i = 0; i < 8; ++i) wn[i][0] = ldw(wt + size_t(i) * (kNtD * 32)), wn[i][1] = ldw(wt + size_t(i) * (kNtD * 32) + 32);
+  for (int i = 0; i < 8; ++i) PR::load(wt + size_t(i) * (kNtD * TL::kW), lane, wn[i][0], wn[i][1]);
   stage(0, 0);
   for (int c = 0; c < kMoeInterR / 128; ++c) {
     if (c + 1 < kMoeInterR / 128) {
@@ -733,14 +746,14 @@ __global__ void __launch_bounds__(256, 2) k_dn_pf(const ExpArgs a) {
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
         const size_t kt = size_t(c + 1) * 8 + i;
-        wn[i][0] = ldw(wt + kt * (kNtD * 32)), wn[i][1] = ldw(wt + kt * (kNtD * 32) + 32);
+        PR::load(wt + kt * (kNtD * TL::kW), lane, wn[i][0], wn[i][1]);
       }
     const half* A = As + (c & 1) * 64 * kAS;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       uint32_t b[2][2][2];
-      dec4(wc[i][0], lane, b[0][0], b[0][1]);
-      dec4(wc[i][1], lane, b[1][0], b[1][1]);
+      TL::dec(wc[i][0], lane, b[0][0], b[0][1]);
+      TL::dec(wc[i][1], lane, b[1][0], b[1][1]);
 #pragma unroll
       for (int m = 0; m < 4; ++m) {
         if (m >= nm) break;
@@ -804,6 +817,7 @@ __global__ void __launch_bounds__(kLatent / 4) k_comb(const bf16* __restrict__ o
 // ---- patches (patches.def) ------------------------------------------------------------------------------------
 const patch::Id kP243 = patch::moe_route_topk;
 const patch::Id kP270 = patch::moe_pf_gu, kP271 = patch::moe_pf_dncomb, kP272 = patch::moe_route_pf;
+const patch::Id kP410 = patch::moe_dec_q;
 }  // namespace
 }  // namespace hy4
 
@@ -813,6 +827,7 @@ namespace {
 #include "kernels/moe/p270_moe_pf_gu.cuh"
 #include "kernels/moe/p271_moe_pf_dn.cuh"
 #include "kernels/moe/p272_moe_route_pf.cuh"
+#include "kernels/moe/p410_moe_dec_q.cuh"
 }  // namespace
 
 // ---- host -----------------------------------------------------------------------------------------------------
@@ -828,6 +843,8 @@ struct MoeScratch {
   bf16* o = nullptr;        // [P][1536]
   unsigned* ticket = nullptr;  // P243: last-CTA ticket (0 between calls)
   int* cnt = nullptr;          // P271: [T][6] combine tickets (0 between calls)
+  float* dq_s = nullptr;       // P410: gate/up [2][512][768] + down [512][1536] fp32 sums
+  p410::Ctr* dq_c = nullptr;   // P410: counters (0 between calls)
 };
 
 MoeScratch* moe_scratch(int max_rows) {
@@ -846,11 +863,17 @@ MoeScratch* moe_scratch(int max_rows) {
   CUDA_CHECK(cudaMemset(s->ticket, 0, 4));
   CUDA_CHECK(cudaMalloc(&s->cnt, size_t(max_rows) * p271::kNB * 4));
   CUDA_CHECK(cudaMemset(s->cnt, 0, size_t(max_rows) * p271::kNB * 4));
+  CUDA_CHECK(cudaMalloc(&s->dq_s, size_t(p410::kPMax) * (2 * kMoeInterR + kLatent) * 4));
+  CUDA_CHECK(cudaMalloc(&s->dq_c, sizeof(p410::Ctr)));
+  CUDA_CHECK(cudaMemset(s->dq_c, 0, sizeof(p410::Ctr)));  // P410's counters are 0 between calls
   static bool attr = false;
   if (!attr) {
-    CUDA_CHECK(cudaFuncSetAttribute(k_gu_pf, cudaFuncAttributeMaxDynamicSharedMemorySize, kPfSmemGU));
-    CUDA_CHECK(cudaFuncSetAttribute(k_dn_pf, cudaFuncAttributeMaxDynamicSharedMemorySize, kPfSmemD));
-    CUDA_CHECK(cudaFuncSetAttribute(p270::k_gu, cudaFuncAttributeMaxDynamicSharedMemorySize, p270::kSmem));
+    for (auto f : {k_gu_pf<8, false>, k_gu_pf<7, false>, k_gu_pf<8, true>, k_gu_pf<7, true>})
+      CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, kPfSmemGU));
+    for (auto f : {k_dn_pf<8, false>, k_dn_pf<7, false>, k_dn_pf<8, true>, k_dn_pf<7, true>})
+      CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, kPfSmemD));
+    for (auto f : {p270::k_gu<8, false>, p270::k_gu<7, false>, p270::k_gu<8, true>, p270::k_gu<7, true>})
+      CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, p270::kSmem));
     CUDA_CHECK(cudaFuncSetAttribute(p272::kern(), cudaFuncAttributeMaxDynamicSharedMemorySize, p272::kC::SMEM));
     attr = true;
   }
@@ -861,6 +884,7 @@ void moe_scratch_free(MoeScratch* s) {
   if (!s) return;
   cudaFree(s->logits), cudaFree(s->hist), cudaFree(s->members), cudaFree(s->items), cudaFree(s->info);
   cudaFree(s->xh), cudaFree(s->xd), cudaFree(s->o), cudaFree(s->ticket), cudaFree(s->cnt);
+  cudaFree(s->dq_s), cudaFree(s->dq_c);
   delete s;
 }
 
@@ -874,17 +898,35 @@ void moe_scratch_poison(MoeScratch* sc, cudaStream_t s) {
 }
 
 void moe_pack_expert(int rank, const int16_t* gate, const int16_t* up, const int16_t* down, uint32_t* tgu,
-                     uint32_t* td) {
-  constexpr int kTile = 64;  // int16 per stored tile (K 4)
+                     uint32_t* td, int k2) {
+  if (!moe_k2_ok(k2)) qlog::fail("moe", "pack: expert bitrate K %d/2 not supported", k2);
+  const int tw = moe_tile_words(k2), kTile = 2 * tw;  // uint32 / int16 per stored tile
   for (int kt = 0; kt < kKtGU; ++kt)
     for (int nt = 0; nt < kNtGU; ++nt) {
       const size_t src = (size_t(kt) * (kExpInter / 16) + kNtGU * rank + nt) * kTile;
-      uint32_t* d = tgu + (size_t(kt) * kNtGU + nt) * 64;
-      std::memcpy(d, gate + src, 128);
-      std::memcpy(d + 32, up + src, 128);
+      uint32_t* d = tgu + (size_t(kt) * kNtGU + nt) * 2 * tw;
+      std::memcpy(d, gate + src, size_t(tw) * 4);
+      std::memcpy(d + tw, up + src, size_t(tw) * 4);
     }
   for (int kt = 0; kt < kKtD; ++kt)
-    std::memcpy(td + size_t(kt) * kNtD * 32, down + (size_t(kKtD * rank + kt) * kNtD) * kTile, size_t(kNtD) * 128);
+    std::memcpy(td + size_t(kt) * kNtD * tw, down + (size_t(kKtD * rank + kt) * kNtD) * kTile, size_t(kNtD) * tw * 4);
+}
+
+void moe_pair_interleave(uint32_t* buf, size_t pairs, int k2) {
+  if (!moe_k2_ok(k2)) qlog::fail("moe", "pair_interleave: bitrate K %d/2 not supported", k2);
+  const int w = moe_tile_words(k2);
+  uint32_t t[64];
+  for (size_t p = 0; p < pairs; ++p) {
+    uint32_t* q = buf + p * 2 * w;
+    for (int i = 0; i < w; ++i) t[2 * i] = q[i], t[2 * i + 1] = q[w + i];
+    std::memcpy(q, t, size_t(8) * w);
+  }
+}
+
+void moe_tile_dequant(const uint32_t* tiles, int n, int k2, half* out, cudaStream_t s) {
+  if (!moe_k2_ok(k2)) qlog::fail("moe", "tile_dequant: bitrate K %d/2 not supported", k2);
+  (k2 == 7 ? k_tile_dq<7> : k_tile_dq<8>)<<<cdiv(n, 8), 256, 0, s>>>(tiles, n, out);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void moe_route(const MoeW& W, MoeScratch* sc, const bf16* x, int T, int* ids, float* w, cudaStream_t s) {
@@ -914,6 +956,16 @@ void moe_experts(const MoeW& W, MoeScratch* sc, const bf16* xl, const int* ids, 
   const bool dec = T <= kDecMax;
   const int R = dec ? kRowsDec : kRowsPf;
   const int items = std::min(P, P / R + std::min(P, kExperts));  // ≥ Σ_e ⌈count_e / R⌉
+  if (dec && T >= p410::kTMin && patch::on(kP410)) {  // plan, then one persistent queue kernel (rotation … combine)
+    if (!moe_k2_ok(W.k2)) qlog::fail("moe", "experts: bitrate K %d/2 not supported", W.k2);
+    const p410::Args A{ExpArgs{W, sc->items, sc->info, sc->members, xl, sc->xh, sc->xd, sc->o, w, P}, ids, sc->hist,
+                       sc->items, sc->info, sc->members, sc->xh, sc->dq_s, sc->dq_s + size_t(2) * P * kMoeInterR,
+                       sc->dq_c, yl, T};
+    (W.il ? (W.k2 == 7 ? p410::run<7, true> : p410::run<8, true>)
+          : (W.k2 == 7 ? p410::run<7, false> : p410::run<8, false>))(A, s);
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
   if (nch == 1) {
     k_plan1<<<1, kChunk, 0, s>>>(ids, P, R, sc->hist, sc->items, sc->info, sc->members);
   } else {
@@ -922,24 +974,28 @@ void moe_experts(const MoeW& W, MoeScratch* sc, const bf16* xl, const int* ids, 
     k_place<<<nch, kChunk, 0, s>>>(ids, P, sc->hist, sc->members);
   }
   ExpArgs a{W, sc->items, sc->info, sc->members, xl, sc->xh, sc->xd, sc->o, w, P};
+  if (!moe_k2_ok(W.k2)) qlog::fail("moe", "experts: bitrate K %d/2 not supported", W.k2);
+  const bool k35 = W.k2 == 7;  // K 3.5 experts: the same kernels on Tile<7>; W.il (P480): on interleaved pairs
+#define MOE_TILE_K(k) (W.il ? (k35 ? k<7, true> : k<8, true>) : (k35 ? k<7, false> : k<8, false>))
   const bool on270 = !dec && patch::on(kP270);
   if (!on270) k_rot<<<P, 256, 0, s>>>(xl, ids, P, W.suh_gu, sc->xh);
   if (dec) {
-    k_gu_dec<<<dim3(kMoeInterR / 128, items), 256, 0, s>>>(a);
-    k_dn_dec<<<dim3(kLatent / 256, items), 256, 0, s>>>(a);
+    MOE_TILE_K(k_gu_dec)<<<dim3(kMoeInterR / 128, items), 256, 0, s>>>(a);
+    MOE_TILE_K(k_dn_dec)<<<dim3(kLatent / 256, items), 256, 0, s>>>(a);
   } else {
-    if (on270) p270::k_gu<<<dim3(kMoeInterR / p270::kN, items), p270::kThreads, p270::kSmem, s>>>(a);
-    else k_gu_pf<<<dim3(kMoeInterR / 128, items), 256, kPfSmemGU, s>>>(a);
+    if (on270) MOE_TILE_K(p270::k_gu)<<<dim3(kMoeInterR / p270::kN, items), p270::kThreads, p270::kSmem, s>>>(a);
+    else MOE_TILE_K(k_gu_pf)<<<dim3(kMoeInterR / 128, items), 256, kPfSmemGU, s>>>(a);
     if (!dec && patch::on(kP271)) {
-      p271::k_dn<<<dim3(p271::kNB, items), p271::kThreads, p271::kSmem, s>>>(p271::Args{a, ids, sc->cnt, yl});
+      MOE_TILE_K(p271::k_dn)<<<dim3(p271::kNB, items), p271::kThreads, p271::kSmem, s>>>(p271::Args{a, ids, sc->cnt, yl});
       p271::k_zero<<<cdiv(T, 8), 256, 0, s>>>(ids, T, yl);
       CUDA_CHECK(cudaGetLastError());
       return;
     }
-    k_dn_pf<<<dim3(kLatent / 256, items), 256, kPfSmemD, s>>>(a);
+    MOE_TILE_K(k_dn_pf)<<<dim3(kLatent / 256, items), 256, kPfSmemD, s>>>(a);
   }
   k_comb<<<T, kLatent / 4, 0, s>>>(sc->o, ids, yl);
   CUDA_CHECK(cudaGetLastError());
+#undef MOE_TILE_K
 }
 
 }  // namespace hy4

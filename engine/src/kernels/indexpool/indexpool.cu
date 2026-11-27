@@ -7,6 +7,7 @@
 #include <climits>
 
 #include "core/log.h"
+#include "kernels/misc/p380_pdl.cuh"  // P380 dec_pdl
 #include "model/patches.h"
 
 namespace hy4 {
@@ -123,8 +124,10 @@ __global__ void k_pack(const half* tk, const half* hwp, const float* wv, const f
 // ---- projection --------------------------------------------------------------------------------------------------
 // decode (M ≤ 16): block = 16 outputs × 32 segments (thread = (segment, output)), the thread's 96 weights loaded
 // up front from the n-major copy; the 32 segment sums in order
+template <bool PDL = false>  // (P380)
 __global__ void __launch_bounds__(512) k_proj_dec(const bf16* __restrict__ x, int M, const half* __restrict__ wnk,
                                                   float* __restrict__ y) {
+  if constexpr (PDL) p380::enter();
   __shared__ float part[kNSeg][16][16];
   const int s = threadIdx.x >> 4, nl = threadIdx.x & 15, n = blockIdx.x * 16 + nl;
   uint4 wr[12];
@@ -214,8 +217,10 @@ __global__ void __launch_bounds__(128) k_proj_pf(const bf16* __restrict__ x, int
 
 // warp per row: k̃ = bf16(RMSNorm(bf16(y[0:128]))) — Σ of squares: lane l sums 4l … 4l+3 in order, then xor 16 … 1;
 // (v · rsqrt(mean + eps)) · w, one rounding. hw = bf16(y[128:144]).
+template <bool PDL = false>  // (P380)
 __global__ void __launch_bounds__(128) k_proj_epi(const float* __restrict__ y, int M, const bf16* __restrict__ tkn,
                                                   bf16* __restrict__ kt, bf16* __restrict__ hw) {
+  if constexpr (PDL) p380::enter();
   const int r = blockIdx.x * 4 + (threadIdx.x >> 5), l = threadIdx.x & 31;
   if (r >= M) return;
   const float* yr = y + (size_t)r * kN;
@@ -249,8 +254,10 @@ __device__ __forceinline__ float block_sum(float x, int l) {
   return __fadd_rn(t, __shfl_xor_sync(kFull, t, 4));
 }
 
+template <bool PDL = false>  // (P380)
 __global__ void __launch_bounds__(128) k_pool(const bf16* __restrict__ kt, const IdxSeq* __restrict__ seqs, int B,
                                               int nslot, IdxW w, IdxCache c) {
+  if constexpr (PDL) p380::enter();
   __shared__ float raw[4][4][kIdxDim];
   __shared__ __align__(16) float wsh[32 * 32 * 8];  // 32 k of the packed weights
   const int wid = threadIdx.x >> 5, l = threadIdx.x & 31, slot = blockIdx.x * 4 + wid;
@@ -331,8 +338,10 @@ __global__ void __launch_bounds__(128) k_pool(const bf16* __restrict__ kt, const
 }
 
 // the step's last ≤ 16 raw keys → ring[slot][pos % 16] (after k_pool read the committed members)
+template <bool PDL = false>  // (P380)
 __global__ void __launch_bounds__(256) k_tail(const bf16* __restrict__ kt, const IdxSeq* __restrict__ seqs,
                                               IdxCache c) {
+  if constexpr (PDL) p380::enter();
   const IdxSeq q = seqs[blockIdx.x];
   const int lo = max(q.pos0, q.pos0 + q.n - kIdxRing), cnt = q.pos0 + q.n - lo;
   for (int i = threadIdx.x; i < cnt * 16; i += blockDim.x) {
@@ -344,9 +353,11 @@ __global__ void __launch_bounds__(256) k_tail(const bf16* __restrict__ kt, const
 
 // ---- query -------------------------------------------------------------------------------------------------------
 // grid (M, 4), 4 warps = 4 heads
+template <bool PDL = false>  // (P380)
 __global__ void __launch_bounds__(128) k_query(const bf16* __restrict__ qi, const bf16* __restrict__ hw,
                                                const IdxSeq* __restrict__ seqs, int B, const float* __restrict__ inv,
                                                uint8_t* __restrict__ q8, float* __restrict__ wq) {
+  if constexpr (PDL) p380::enter();
   const int r = blockIdx.x, h = blockIdx.y * 4 + (threadIdx.x >> 5), l = threadIdx.x & 31;
   const int si = find_seq(seqs, B, r);
   if (si < 0) return;
@@ -363,9 +374,11 @@ __global__ void __launch_bounds__(128) k_query(const bf16* __restrict__ qi, cons
 // w, w + 8; else warp w has rows 4w … 4w+3, every n-tile).
 // One score: d_h = q8_h · k8 over 4 m16n8k32 MMAs (k fed as 32t + 8kk + i, the same map for A and B); per lane the
 // pair (h, h + 8): w_h·relu(d_h) + w_{h+8}·relu(d_{h+8}), then xor 4, 8, 16 (head bits 0, 1, 2); × s_g.
+template <bool PDL = false>  // (P380)
 __global__ void __launch_bounds__(256) k_score(const uint8_t* __restrict__ q8, const float* __restrict__ wq,
                                                const IdxSeq* __restrict__ seqs, int B, int r0, int nrows, IdxCache c,
                                                float* __restrict__ L, int ldl) {
+  if constexpr (PDL) p380::enter();
   int t = blockIdx.y, si = -1, tr0 = 0, tn = 0;
   for (int i = 0; i < B; i++) {
     const int a = max(seqs[i].row0, r0), b = min(seqs[i].row0 + seqs[i].n, r0 + nrows);
@@ -535,8 +548,10 @@ __device__ __forceinline__ void list_tail(IdxCand* o, int cnt) {
 }
 
 // level 0: grid (chunks of 8192 local groups, rows) → lists [row][chunk][512], g ascending
+template <bool PDL = false>  // (P380)
 __global__ void __launch_bounds__(512) k_sel0(const float* __restrict__ L, int ldl, const IdxSeq* __restrict__ seqs,
                                               int B, int r0, IdxCache c, IdxCand* __restrict__ out, int nch) {
+  if constexpr (PDL) p380::enter();
   __shared__ uint32_t sk[kC0];
   __shared__ RadixSh sh;
   __shared__ int wsum[16];
@@ -570,10 +585,11 @@ __global__ void __launch_bounds__(512) k_sel0(const float* __restrict__ L, int l
 
 // merge ≤ kFan sorted lists (row r: list l at in + r·rs + l·ls) → the top min(511, Σ counts), g ascending.
 // Final: expand to idx [row][2048] instead (row positions from seqs).
-template <bool kFinal>
+template <bool kFinal, bool PDL = false>  // (PDL: P380)
 __global__ void __launch_bounds__(512) k_merge(const IdxCand* __restrict__ in, long rs, long ls, int nin,
                                                IdxCand* __restrict__ out, int nout, const IdxSeq* __restrict__ seqs,
                                                int B, int* __restrict__ idx) {
+  if constexpr (PDL) p380::enter();
   __shared__ uint32_t sk[kFan * kIdxList];
   __shared__ int sg[kFan * kIdxList];
   __shared__ short pre[kFan][kIdxList + 1];
@@ -675,22 +691,32 @@ void idx_pack(const half* tk, const half* hwp, const float* wv, const float* wg,
 
 void idx_proj(const bf16* x, int M, const IdxW& w, float* y, bf16* kt, bf16* hw, cudaStream_t s) {
   if (M <= 0) return;
-  if (M <= 16) k_proj_dec<<<kN / 16, 512, 0, s>>>(x, M, w.proj_nk, y);
+  const bool pdl = p380::on(M);  // P380
+  if (M <= 16 && pdl) p380::launch(k_proj_dec<true>, dim3(kN / 16), dim3(512), 0, s, x, M, w.proj_nk, y);
+  else if (M <= 16) k_proj_dec<<<kN / 16, 512, 0, s>>>(x, M, w.proj_nk, y);
   else if (patch::on(patch::idx_proj_pf)) p331::k_proj_pf2<<<cdiv(M, p331::kR), p331::kT, 0, s>>>(x, M, w.proj, y);
   else k_proj_pf<<<cdiv(M, kPR), 128, 0, s>>>(x, M, w.proj, y);
-  k_proj_epi<<<cdiv(M, 4), 128, 0, s>>>(y, M, w.tk_norm, kt, hw);
+  if (pdl) p380::launch(k_proj_epi<true>, dim3(cdiv(M, 4)), dim3(128), 0, s, y, M, w.tk_norm, kt, hw);
+  else k_proj_epi<<<cdiv(M, 4), 128, 0, s>>>(y, M, w.tk_norm, kt, hw);
 }
 
 void idx_pool(const bf16* kt, const IdxSeq* seqs, int B, int M, const IdxW& w, IdxCache c, cudaStream_t s) {
   if (B <= 0) return;
   const int nslot = (M + 3 * B) / 4;
+  if (p380::on(M)) {  // P380
+    if (nslot > 0) p380::launch(k_pool<true>, dim3(cdiv(nslot, 4)), dim3(128), 0, s, kt, seqs, B, nslot, w, c);
+    p380::launch(k_tail<true>, dim3(B), dim3(256), 0, s, kt, seqs, c);
+    return;
+  }
   if (nslot > 0) k_pool<<<cdiv(nslot, 4), 128, 0, s>>>(kt, seqs, B, nslot, w, c);
   k_tail<<<B, 256, 0, s>>>(kt, seqs, c);
 }
 
 void idx_query(const bf16* qi, const bf16* hw, const IdxSeq* seqs, int B, int M, const IdxW& w, uint8_t* q8,
                float* wq, cudaStream_t s) {
-  if (M > 0) k_query<<<dim3(M, kIdxHeads / 4), 128, 0, s>>>(qi, hw, seqs, B, w.inv, q8, wq);
+  if (M > 0 && p380::on(M))  // P380
+    p380::launch(k_query<true>, dim3(M, kIdxHeads / 4), dim3(128), 0, s, qi, hw, seqs, B, w.inv, q8, wq);
+  else if (M > 0) k_query<<<dim3(M, kIdxHeads / 4), 128, 0, s>>>(qi, hw, seqs, B, w.inv, q8, wq);
 }
 
 int idx_score_ld(int max_pos, int rank, int nrank) {
@@ -701,7 +727,10 @@ void idx_score(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, in
                IdxCache c, float* L, int ldl, cudaStream_t s) {
   const int ul = idx_local_groups(max_pos / 4, c.rank, c.nrank);
   if (rows <= 0 || ul <= 0) return;
-  k_score<<<dim3(cdiv(ul, kSC), cdiv(rows, kTR) + B), 256, 0, s>>>(q8, wq, seqs, B, r0, rows, c, L, ldl);
+  if (p380::on(rows))  // P380
+    p380::launch(k_score<true>, dim3(cdiv(ul, kSC), cdiv(rows, kTR) + B), dim3(256), 0, s, q8, wq, seqs, B, r0, rows, c,
+                 L, ldl);
+  else k_score<<<dim3(cdiv(ul, kSC), cdiv(rows, kTR) + B), 256, 0, s>>>(q8, wq, seqs, B, r0, rows, c, L, ldl);
 }
 
 namespace {
@@ -739,13 +768,17 @@ void idx_select(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, i
     const int rows = std::min(P, M - r0);
     if (M > 64 && patch::on(patch::idx_score_pf)) idx_score_p330(q8, wq, seqs, B, r0, rows, max_pos, c, L, p.ldl, s);
     else idx_score(q8, wq, seqs, B, r0, rows, max_pos, c, L, p.ldl, s);
-    k_sel0<<<dim3(p.nch, rows), 512, 0, s>>>(L, p.ldl, seqs, B, r0, c, p.nch == 1 ? cand + (size_t)r0 * kIdxList : la,
-                                             p.nch);
+    IdxCand* o0 = p.nch == 1 ? cand + (size_t)r0 * kIdxList : la;
+    if (p380::on(M)) p380::launch(k_sel0<true>, dim3(p.nch, rows), dim3(512), 0, s, L, p.ldl, seqs, B, r0, c, o0, p.nch);
+    else k_sel0<<<dim3(p.nch, rows), 512, 0, s>>>(L, p.ldl, seqs, B, r0, c, o0, p.nch);
     IdxCand *in = la, *nx = lb;
     for (int n = p.nch; n > 1;) {
       const int no = cdiv(n, kFan);
       IdxCand* o = no == 1 ? cand + (size_t)r0 * kIdxList : nx;
-      k_merge<false><<<dim3(no, rows), 512, 0, s>>>(in, long(n) * kIdxList, kIdxList, n, o, no, seqs, B, nullptr);
+      if (p380::on(M))  // P380
+        p380::launch(k_merge<false, true>, dim3(no, rows), dim3(512), 0, s, in, long(n) * kIdxList, kIdxList, n, o, no,
+                     seqs, B, nullptr);
+      else k_merge<false><<<dim3(no, rows), 512, 0, s>>>(in, long(n) * kIdxList, kIdxList, n, o, no, seqs, B, nullptr);
       std::swap(in, nx);
       n = no;
     }
@@ -756,8 +789,8 @@ void idx_score_p330(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int 
                     IdxCache c, float* L, int ldl, cudaStream_t s) {
   const int ul = idx_local_groups(max_pos / 4, c.rank, c.nrank);
   if (rows <= 0 || ul <= 0) return;
-  p330::k_score2<0><<<dim3(cdiv(ul, p330::kCG), cdiv(rows, p330::kCR) + B), 256, 0, s>>>(
-      q8, wq, seqs, B, r0, rows, c, 1, L, nullptr, ldl, nullptr, nullptr, nullptr, nullptr, 0);
+  p330::score<0>(dim3(cdiv(ul, p330::kCG), cdiv(rows, p330::kCR) + B), s, q8, wq, seqs, B, r0, rows, c, 1, L, nullptr,
+                 ldl, nullptr, nullptr, nullptr, nullptr, 0);
 }
 
 void idx_p330_st(int st, int rows, int min_n) { p330::g_st = st, p330::g_rows = rows, p330::g_minn = min_n; }
@@ -766,7 +799,10 @@ void idx_p330_prof(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B
   p330::profile(q8, wq, seqs, B, M, max_pos, c, cand, ws, ws_bytes, s, ms);
 }
 void idx_merge(const IdxCand* cand, int nrank, const IdxSeq* seqs, int B, int M, int* idx, cudaStream_t s) {
-  if (M > 0)
+  if (M > 0 && p380::on(M))  // P380
+    p380::launch(k_merge<true, true>, dim3(1, M), dim3(512), 0, s, cand, long(kIdxList), long(M) * kIdxList, nrank,
+                 nullptr, 1, seqs, B, idx);
+  else if (M > 0)
     k_merge<true><<<dim3(1, M), 512, 0, s>>>(cand, kIdxList, long(M) * kIdxList, nrank, nullptr, 1, seqs, B, idx);
 }
 

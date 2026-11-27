@@ -176,7 +176,7 @@ void init_k() {
 }
 void init() {
   static std::once_flag once;
-  std::call_once(once, [] { init_k<4>(), init_k<6>(), init_k<8>(); });
+  std::call_once(once, [] { init_k<4>(), init_k<5>(), init_k<6>(), init_k<7>(), init_k<8>(); });
 }
 
 int sms() {

@@ -9,7 +9,7 @@ chunk at that position (rewound to it before every call, so its pages are there 
           group (layer kind / sublayer / collectives). Synchronizing every stage adds ~tens of µs a stage (~700 stages
           a chunk), so the parts sum above the wall time; wall − Σ(compute parts) bounds what overlap could hide.
 --variants off,2,4,4s (P260 pf_lanes A / B in one run): per shape the wall ms of each variant — off = the patch off,
-n = on with HY4_PF_LANES=n, ns = that + P261 pf_sp — and the last row's logits compared bitwise with the first variant's; staged parts for the
+n = on with HY4_PF_LANES=n, ns = that + P261 pf_sp, +name / -name = that one patch on / off (the rest as loaded) — and the last row's logits compared bitwise with the first variant's; staged parts for the
 first variant only. --md <file>: also the tables as markdown. Rank 0 prints."""
 import argparse
 import collections
@@ -77,6 +77,9 @@ PF_NEW = ["pf_lanes", "pf_sp", "moe_pf_gu", "moe_route_pf", "attn_pf2", "exl3_pf
 
 
 def variant(v):  # off · n (P260, n lanes) · ns (P260 + P261 pf_sp) · old / new (session3's prefill patches off / on)
+    if v[0] in "+-":  # +name / -name: that one patch on / off, the rest as loaded (defaults / HY4_PATCHES)
+        E.patch(v[1:], v[0] == "+")
+        return
     if v in ("old", "new"):
         for x in PF_NEW:
             E.patch(x, v == "new")
@@ -191,10 +194,9 @@ if a.trace:
         chunk(AT[-1], N)
         E.sync()
         os.environ["HY4_COMM_TRACE"] = f"c{N}"
-        rewind(AT[-1])
-        chunk(AT[-1], N)
-        E.sync()
+        tw = wall(lambda: (rewind(AT[-1]), chunk(AT[-1], N)))
         os.environ["HY4_COMM_TRACE"] = ""
+        say(f"[pf] traced chunk {N} rows @ {AT[-1]}: wall {tw:.1f} ms")
     variant(VAR[0] if VAR else "off")
 if VAR:
     md.insert(0, "| at | rows | " + " | ".join(VAR) + " |\n|---:|---:|" + "---:|" * len(VAR))
@@ -229,8 +231,8 @@ if a.md and R0:
     open(a.md, "w").write("\n".join(md) + "\n")
     say(f"[pf] wrote {a.md}")
 E.close()
-if a.trace and R0:
-    rec = [ln.rstrip("\n").split("\t") for ln in open(TRF + ".rank0")]
+if a.trace:  # (each rank its own trace: rank 1's lines in its log)
+    rec = [ln.rstrip("\n").split("\t") for ln in open(TRF + f".rank{a.rank}")]
     nl = int(a.trace.rstrip("s"))
     for N in SIZES:
         lab = f"c{N}"
@@ -265,6 +267,6 @@ if a.trace and R0:
                 c = cls.get(int(r[3]), "?")
                 wait[c] += e1 - e0
                 cnt[c] += 1
-        say(f"[pf] trace {N} rows, {nl} lanes: main stream waits at joins {sum(wait.values()):.1f} ms in all · " +
+        print(f"[pf] rank{a.rank} trace {N} rows, {nl} lanes: main stream waits at joins {sum(wait.values()):.1f} ms in all · " +
             " · ".join(f"{c} {w:.1f} ({cnt[c]})" for c, w in wait.most_common()) +
-            f" · (first issue → last end {t1 - t0:.0f} ms)")
+            f" · (first issue → last end {t1 - t0:.0f} ms)", flush=True)

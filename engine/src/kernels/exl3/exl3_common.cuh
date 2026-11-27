@@ -63,6 +63,14 @@ template <int K>
 __device__ __forceinline__ void tile_words(const uint32_t (&r)[Vec<K>::VW], int lane, uint32_t (&w)[lane_words<K>()]) {
   if constexpr (K == 8) {  // lane L needs words 2L − 1, 2L, 2L + 1
     w[0] = __shfl_sync(0xffffffffu, r[1], (lane + 31) & 31), w[1] = r[0], w[2] = r[1];
+  } else if constexpr (K == 5 || K == 7) {  // words word … word + 2 lie in the pairs of lanes word/2 and word/2 + 1
+    int word, off;
+    lane_start<K>(lane, word, off);
+    const int p0 = word >> 1, p1 = (p0 + 1) % (4 * K);
+    const uint32_t a0 = __shfl_sync(0xffffffffu, r[0], p0), b0 = __shfl_sync(0xffffffffu, r[1], p0);
+    const uint32_t a1 = __shfl_sync(0xffffffffu, r[0], p1), b1 = __shfl_sync(0xffffffffu, r[1], p1);
+    const bool odd = word & 1;
+    w[0] = odd ? b0 : a0, w[1] = odd ? a1 : b0, w[2] = odd ? b1 : a1;
   } else {
     constexpr int VW = Vec<K>::VW;
     int word, off;

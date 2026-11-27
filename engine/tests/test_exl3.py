@@ -37,9 +37,11 @@ ap.add_argument("--dec", action="store_true", help="step 7 only: every decode / 
 ap.add_argument("--pred", type=int, default=0, help="with --dec: graph calls behind an ordinary kernel (1)")
 ap.add_argument("--only", default="", help="with --dec: these tags only (comma list)")
 ap.add_argument("--dec-check", action="store_true", help="with --dec: also bitwise == the base (patches off) at M 1…16, 64")
+ap.add_argument("--grp", action="store_true", help="step 8 only: P400 / P401 group calls, bitwise vs off at M 1…64, µs")
 a = ap.parse_args()
 try:
-    m = ext.load("exl3", ["src/kernels/exl3/exl3.cu", "src/model/patches.cc"], log="/tmp/build-exl3.log")
+    m = ext.load("exl3", ["src/kernels/exl3/exl3.cu", "src/kernels/misc/misc.cu", "src/model/patches.cc"],
+                 log="/tmp/build-exl3.log")
 except Exception:
     print(open("/tmp/build-exl3.log").read()[-6000:])
     raise
@@ -186,7 +188,7 @@ def patches():
         del cp
 
 
-MINE = ("exl3_deep", "exl3_fin")  # exl3dec patches (P300…) switched on with --dec-check
+MINE = ()  # decode patches under test (names), switched on with --dec-check
 DEC = (  # tag, key, slice, calls a step (rank 0's slice, the decode / verify shapes of model.cc)
     ("q_a", "model.layers.2.self_attn.q_a_proj", {}, 42),
     ("kv_a", "model.layers.2.self_attn.kv_a_proj_with_mqa", {}, 42),
@@ -208,6 +210,9 @@ DEC = (  # tag, key, slice, calls a step (rank 0's slice, the decode / verify sh
 )
 
 
+DM = (1, 4, 6)  # --dec row counts
+
+
 def dec():
     """step 7: µs per call at M 1 / 6 — one L2-cold call, and a CUDA graph of back-to-back calls over weight copies
     (> L2: DRAM, behind a predecessor as in the step graph); floor = bytes / 237 GB/s (GB10 streaming read)"""
@@ -221,7 +226,7 @@ def dec():
     print(f"[exl3] 7. decode shapes (torch read 1 GiB: {(1 << 30) / statistics.median(ts) / 1e6:.0f} GB/s)")
     del fl
     VARS = [("cur", ())] + [(p, (p,)) for p in MINE] + ([("all", MINE)] if len(MINE) > 1 else [])
-    tot = {M: [[0.0, 0.0] for _ in VARS] for M in (1, 6)}
+    tot = {M: [[0.0, 0.0] for _ in VARS] for M in DM}
     for tag, key, sl, n in DEC:
         if a.only and tag not in a.only.split(","):
             continue
@@ -252,7 +257,7 @@ def dec():
         cp = [tr.clone() for _ in range(nc)]
         calls = max(16, 2 * nc)
         line = []
-        for M in (1, 6):
+        for M in DM:
             x = torch.randn(M, su.numel(), device="cuda").bfloat16()
             cell = []
             pr = statistics.median(m.bench_graph(cp, su, sv, x, 0, calls, 9, 2)) * 1e3 if a.pred else 0.0
@@ -276,11 +281,76 @@ def dec():
         print(f"  {tag:10s} {su.numel():5d}->{sv.numel():5d} S={S} {nbytes / 1e6:6.2f} MB x{n:2d} floor {fl_us:6.1f} us · "
               + " · ".join(line) + (f" · bitwise {'=' if res else 'DIFF'}" if a.dec_check else ""))
         del cp
-    for M in (1, 6):
+    for M in DM:
         print(f"  step sum M={M} (graph, ms; floor {tot[M][0][1] / 1e3:.2f}): "
               + " · ".join(f"{vn} {tot[M][vi][0] / 1e3:.2f}" for vi, (vn, _) in enumerate(VARS)))
 
 
+GRP = (  # tag, kind (bind/exl3.cpp group), key a, slice a, key b, slice b, calls a step
+    ("qa+kva", 0, "model.layers.2.self_attn.q_a_proj", {}, "model.layers.2.self_attn.kv_a_proj_with_mqa", {}, 42),
+    ("sh_gate+up", 1, "model.layers.2.mlp.shared_experts.gate_proj", {"out": 768},
+     "model.layers.2.mlp.shared_experts.up_proj", {"out": 768}, 41),
+    ("sh_down", 2, "model.layers.2.mlp.shared_experts.down_proj", {"inp": 768}, None, None, 41),
+    ("lat_up", 3, "model.layers.2.mlp.routed_expert_up_proj", {}, None, None, 41),
+)
+GP = {0: ("exl3_pair",), 1: ("exl3_pair", "exl3_epi"), 2: ("exl3_epi",), 3: ("exl3_epi",)}
+
+
+def grp():
+    """step 8: P400 exl3_pair / P401 exl3_epi — the model.cc call (patch, else the base calls + misc kernels): outputs
+    bitwise on == off at M 1…64; µs per call, CUDA graph of back-to-back calls over weight copies behind an ordinary
+    kernel (its time subtracted), off → on"""
+    global ok
+    print("[exl3] 8. group calls (P400 / P401): bitwise on == off, graph µs off → on")
+    tot = {M: [0.0, 0.0] for M in DM}
+
+    def setp(kind, on):
+        for p in GP[kind]:
+            m.set_patch(p, on)
+    for tag, kind, ka, sa, kb, sb, n in GRP:
+        tr0, su0, sv0 = get(ka, **sa)
+        tr1, su1, sv1 = get(kb, **sb) if kb else (tr0, su0, sv0)
+        res = True
+        for M in (1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17, 33, 64):
+            x = torch.randn(M, su0.numel(), device="cuda").bfloat16()
+            y0 = torch.randn(M, sv0.numel(), device="cuda")
+            outs = []
+            for on in (False, True):
+                setp(kind, on)
+                outs.append(m.group(kind, tr0, su0, sv0, tr1, su1, sv1, x, y0.clone() if kind == 3 else None))
+            setp(kind, False)
+            e = all(same(u, v) for u, v in zip(*outs))
+            if not e:
+                print(f"    {tag} M={M} DIFF")
+            res &= e
+        ok &= res
+        nbytes = sum(t.numel() * 2 for t in (tr0, su0, sv0)) + (sum(t.numel() * 2 for t in (tr1, su1, sv1)) if kb else 0)
+        nc = max(2, -(-(96 << 20) // nbytes))
+        cp0 = [tr0.clone() for _ in range(nc)]
+        cp1 = [tr1.clone() for _ in range(nc)] if kb else cp0
+        calls = max(16, 2 * nc)
+        line = []
+        for M in DM:
+            x = torch.randn(M, su0.numel(), device="cuda").bfloat16()
+            pr = statistics.median(m.group_graph(kind, cp0, su0, sv0, cp1, su1, sv1, x, calls, 9, 2)) * 1e3
+            t = []
+            for on in (False, True):
+                setp(kind, on)
+                t.append(statistics.median(m.group_graph(kind, cp0, su0, sv0, cp1, su1, sv1, x, calls, 9, 1)) * 1e3 - pr)
+            setp(kind, False)
+            tot[M][0] += n * t[0]
+            tot[M][1] += n * t[1]
+            line.append(f"M={M} {t[0]:.1f} → {t[1]:.1f}")
+        print(f"  {tag:10s} {nbytes / 1e6:5.2f} MB floor {nbytes / 237e3:5.1f} us x{n} · " + " · ".join(line) +
+              f" · bitwise {'=' if res else 'DIFF'}")
+        del cp0, cp1
+    print("  step sum (ms, off → on): " + " · ".join(f"M={M} {tot[M][0] / 1e3:.3f} → {tot[M][1] / 1e3:.3f}" for M in DM))
+
+
+if a.grp:
+    grp()
+    print(f"[exl3] {'all passed' if ok else 'FAILED'}")
+    sys.exit(0 if ok else 1)
 if a.dec:
     dec()
     print(f"[exl3] {'all passed' if ok else 'FAILED'}")

@@ -36,9 +36,11 @@ __device__ __forceinline__ uint32_t state(const uint32_t* tile, int p) {
   return uint32_t((i0 == i1 ? (uint64_t(tile[i0]) >> (s & 31)) : (cat >> s))) & 0xffffu;
 }
 
-// Four consecutive positions p..p+3 (p % 4 == 0) → two half2 (positions p, p+1 | p+2, p+3): one B-fragment register pair
+// Four consecutive positions p..p+3 (p % 4 == 0) → two half2 (positions p, p+1 | p+2, p+3): one B-fragment register
+// pair. Their windows (3K + 16 bits) must lie in two words: K 4, 5, 6, 8 (K 7 can need three: dq2x2)
 template <int K>
 __device__ __forceinline__ void dq4(const uint32_t* tile, int p, half2& d01, half2& d23) {
+  static_assert(K != 7, "K 7: dq2x2");
   constexpr int kWords = 8 * K;
   const int b0 = (p + 257) * K - 16;         // first bit of position p's window (+256K keeps it positive)
   const int b2 = b0 + 3 * K + 16;            // end of position p+3's window
@@ -51,6 +53,23 @@ __device__ __forceinline__ void dq4(const uint32_t* tile, int p, half2& d01, hal
   const uint32_t w0 = uint32_t(cat >> (s2 + 3 * K)) & 0xffffu;
   d01 = mul1_2(w0, w1);
   d23 = mul1_2(w2, w3);
+}
+
+// dq4's result as two pairs (positions p, p+1 and p+2, p+3: K + 16 bits each, always in two words) — exllamav3's
+// K 7 form
+template <int K>
+__device__ __forceinline__ void dq2x2(const uint32_t* tile, int p, half2& d01, half2& d23) {
+  constexpr int kWords = 8 * K;
+  half2 d[2];
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const int b0 = (p + 2 * i + 257) * K - 16, b2 = b0 + K + 16;
+    const int i0 = (b0 >> 5) % kWords, i2 = ((b2 - 1) >> 5) % kWords;
+    const int s2 = ((b2 - 1) / 32 + 1) * 32 - b2;
+    const uint64_t cat = (uint64_t(tile[i0]) << 32) | tile[i2];
+    d[i] = mul1_2(uint32_t(cat >> (s2 + K)) & 0xffffu, uint32_t(cat >> s2) & 0xffffu);
+  }
+  d01 = d[0], d23 = d[1];
 }
 
 // Row-major element (r, c) of the tile for ring position p (tensor_core_perm)

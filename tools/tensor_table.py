@@ -15,7 +15,9 @@ tensor, sorted by (file, offset):
             rep · own:k · d<k> (dim k halved) · heads:G:<n><r|s>,… · rng:a,b,c (dim0 row ranges) · skip
   lin     EXL3 linear parts (trellis / suh / svh / mul1): the linear's split — out (output features) | in (input
           features) | rep; '-' for plain tensors
-EXL3 linear <key>: trellis int16 [in/16, out/16, 16K], suh fp16 [in], svh fp16 [out], mul1 int32 [].
+EXL3 linear <key>: trellis int16 [in/16, out/16, 16K], suh fp16 [in], svh fp16 [out], mul1 int32 []. K per tensor from
+  the trellis width: 16K for integer K 1…8, 16K + 8 for the half-integer K 1.5 / 2.5 / 3.5 (mul1; sc_3.50bpw's routed
+  experts are K 3.5, [96, 96, 56]); the splits only cut dims 0 / 1, never a tile. The loader reads K from the shape.
   out split: trellis d1 + svh d0 (suh, mul1 rep); in split: trellis d0 + suh d0 (svh, mul1 rep). Both need the half to
   be a multiple of 128 (the Hadamard blocks of the input / output transform), checked here.
 
@@ -220,8 +222,15 @@ def check(rows):
     the shapes. → per-rank bytes"""
     G = defaultdict(lambda: [0, 0])
     lin = defaultdict(set)
+    ks = defaultdict(set)
     for r in rows:
         tp, d = r["tp"], r["dims"]
+        if r["lin"] != "-" and r["name"].endswith(".trellis"):
+            w = d[2]
+            k = w // 16 if w % 16 == 0 and 1 <= w // 16 <= 8 else w // 16 + 0.5 if w % 16 == 8 and 1 <= w // 16 <= 3 else 0
+            if not k or r["dtype"] != "I16":
+                raise SystemExit(f"{r['name']}: trellis {d} {r['dtype']} is not an EXL3 bitrate")
+            ks[r["block"]].add(k)
         if (r["block"] == "vit") != (tp == "skip"):
             raise SystemExit(f"{r['name']}: skip only vit.* ({tp})")
         if r["lin"] != "-":
@@ -256,6 +265,9 @@ def check(rows):
     for k, s in lin.items():
         if len(s) != 1:
             raise SystemExit(f"{k}: EXL3 parts disagree {s}")
+    if len(ks.get("expert", ())) > 1:
+        raise SystemExit(f"routed experts at several bitrates {sorted(ks['expert'])}: kernels/moe takes one a layer")
+    check.ks = ks
     for i in range(42):  # layer kinds: the indexer exists exactly on DSA layers; SWA has 64 heads
         has_idx = any(r["layer"] == str(i) and r["block"] == "dsa_indexer" for r in rows)
         sinks = next(r["dims"][0] for r in rows if r["name"] == f"model.layers.{i}.self_attn.learnable_sink_param")
@@ -275,6 +287,7 @@ def main():
             fo.write("\t".join(str(r[c]) for c in COLS) + "\n")
     tot = [sum(v[k] for v in G.values()) for k in (0, 1)]
     n_skip = sum(r["tp"] == "skip" for r in rows)
+    print("[table] EXL3 K: " + " · ".join(f"{b} {'/'.join(str(k) for k in sorted(v))}" for b, v in sorted(check.ks.items())))
     print(f"[table] {len(rows)} tensors ({n_skip} vit skipped) → {out} · per rank {tot[0] / 2**30:.2f} / "
           f"{tot[1] / 2**30:.2f} GiB: " + " · ".join(f"{k} {v[0] / 2**30:.2f}" + (f"/{v[1] / 2**30:.2f}" if v[0] != v[1] else "")
                                                    for k, v in sorted(G.items(), key=lambda x: -x[1][0]) if v[0] or v[1]))

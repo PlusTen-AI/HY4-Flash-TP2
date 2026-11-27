@@ -154,6 +154,32 @@ def calls(name, M, ctx, xp):
         o = (torch.randn(M, 32, 512, device=dev) * 0.5).to(BF)
         gt = torch.randn(M, 32 * 256, device=dev).to(BF)
         out.append(lambda: [m.q_absorb12(q, uk_hi, rw, DSA_T, hd)])
+    elif name == "dec_pdl" and not xp:  # P380: every decode attention kernel it launches as a programmatic dependent
+        out += calls("attn_dec", M, ctx, xp)
+        if ctx == 8192:
+            uk_hi, uv_hi, _ = kvb_rand()
+            q = torch.randn(M, 32, 256, device=dev).to(BF)
+            rw = verify_rows(9000, M)
+            o = (torch.randn(M, 32, 512, device=dev) * 0.5).to(BF)
+            gt = torch.randn(M, 32 * 256, device=dev).to(BF)
+            pa, pb = (torch.randn(M, 16 * 512 + 32, device=dev) for _ in range(2))
+            pa[:, 16 * 512:] = pa[:, 16 * 512:].abs()
+            pb[:, 16 * 512:] = pb[:, 16 * 512:].abs()
+            cq, kv = torch.randn(M, 1024, device=dev).to(BF), torch.randn(M, 640, device=dev).to(BF)
+            wq, wkv = torch.randn(1024, device=dev).to(BF), torch.randn(512, device=dev).to(BF)
+            rs, kr = swa_case(M, 1 + M % 3)
+
+            def prep():
+                cqo, krow = torch.empty(M, 1024, device=dev, dtype=BF), torch.empty(M, 576, device=dev, dtype=BF)
+                m.prep(cq, wq, cqo, kv, wkv, rw, DSA_T, E, 0, 1, 0, krow)
+                return [cqo, krow]
+
+            def store():
+                c = ring.clone()
+                m.ring_store(kr, rs, c, RING)
+                return [c]
+            out += [lambda: [m.q_absorb(q, uk_hi, E, rw, DSA_T)], lambda: [m.out(o, uv_hi, E, gt)],
+                    lambda: m.merge2(pa, pb, SINK[:16].contiguous()), prep, store]
     return out
 
 

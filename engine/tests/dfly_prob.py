@@ -40,6 +40,7 @@ ap.add_argument("--diag", action="store_true")
 ap.add_argument("--greedy3", action="store_true")
 ap.add_argument("--subq-ms", action="store_true", help="--subq: also the drafting ms")
 ap.add_argument("--heads", default="", help="draft heads stage: configs, e.g. full,sub32768,k4,full+g,k4+g")
+ap.add_argument("--fast", default="", help="dfast stage: configs, e.g. \"base;+draft_side\"")
 ap.add_argument("--gate", default="", help="P253 stage: gates, e.g. 0,0.1,0.15,0.25 (0 = the patch off)")
 ap.add_argument("--subq", default="", help="P252 stage: list sizes, e.g. 16384,32768 (0 = the full head)")
 ap.add_argument("--model", default="/models/Hy4-flash-EXL3-4bpw")
@@ -350,7 +351,106 @@ def heads(cfgs):
         E.patch(n, False)
 
 
-if a.greedy3 or a.subq or a.gate or a.heads:
+def fast(cfgs):
+    T = 0.9
+    keep = {t[1:]: E.patch_on(t[1:]) for c in cfgs if c != "base" for t in c.split(",")}
+
+    def apply(c):
+        for n, v in keep.items():
+            E.patch(n, v)
+        if c != "base":
+            for t in c.split(","):
+                E.patch(t[1:], t[0] == "+")
+
+    def drafted():
+        return list(E.spec_drafts(0)), E.draft_logits().clone(), list(E.spec_conf(0))
+
+    def same(x, y):
+        return x[0] == y[0] and torch.equal(x[1].view(torch.int32), y[1].view(torch.int32)) and x[2] == y[2]
+
+    ref, toks0 = cfgs[0], {}
+    for c in cfgs:
+        for nm, ids in P3.items():
+            PR[nm] = ids
+            apply(c)
+            toks, wall, nd, bad = [begin(0, nm, T, 11)], [], 0, 0
+            E.spec_stats(True)
+            while len(toks) < a.n and toks[-1] not in EOS:
+                if c != ref:  # the reference's drafting in the same context, then this config's again
+                    mine = drafted()
+                    apply(ref)
+                    E.spec_draft([0])
+                    r = drafted()
+                    apply(c)
+                    E.spec_draft([0])
+                    again = drafted()
+                    nd += 1
+                    bad += int(not (same(mine, r) and same(again, r)))
+                t = time.perf_counter()
+                o = E.spec_round([0], True, [0])[0]
+                wall.append((time.perf_counter() - t) * 1e3)
+                toks += o
+            st = E.spec_stats(True)
+            R = st["rounds"]
+            if c == ref:
+                toks0[nm] = toks
+            say(f"[fast] {c:44s} {nm:10s}: {len(toks)} tokens · {st['emitted'] / R:.2f} tokens / round · "
+                f"{sum(wall) / R:.2f} ms a round, {sum(wall) / st['emitted']:.2f} a token · draft "
+                f"{st['ms_draft'] / R:.2f} ms" + ("" if c == ref else
+                f" · tokens {'IDENTICAL' if toks == toks0[nm] else 'DIFFERENT'} · drafts / q rows / conf of {nd} "
+                f"rounds {'BITWISE IDENTICAL' if not bad else f'DIFFERENT in {bad}'}"))
+        out = []
+        for cc in (ref, c):
+            apply(cc)
+            nm = "code_think"
+            tk = [begin(0, nm, 0.0, 11)]
+            while len(tk) < a.n and tk[-1] not in EOS:
+                d = list(E.spec_drafts(0))
+                tk += E.spec_round([0], True, [cap_of(d, a.n - len(tk))])[0]
+            out.append(tk)
+        if c != ref:
+            say(f"[fast] {c:44s} greedy code_think tokens vs {ref}: {'IDENTICAL' if out[0] == out[1] else 'DIFFERENT'}")
+    d = PR["doc_long"]
+    ids = (d * (a.ctx // len(d) + 2))[:a.ctx + 64]
+    E.reset(0)
+    for c0 in range(0, a.ctx, 4096):
+        n = min(4096, a.ctx - c0)
+        E.fill(ids[c0:c0 + n], list(range(c0, c0 + n)), [0], [0, n])
+    lg = E.step([ids[a.ctx]], [a.ctx], [0], [0, 1], False)
+    bonus, P = int(lg[0].argmax()), a.ctx + 1
+    E.spec_begin(0, T, 11, 0, -1, 1.0, 0.0, 1.0, 0.0, 0.0, True)
+
+    def greedy():
+        E.set_history(0, P)
+        E.draft_at(0, bonus, P)
+
+    def ms(f):
+        f(), f()
+        ts = []
+        for _ in range(a.reps):
+            torch.cuda.synchronize()
+            t = time.perf_counter()
+            f()
+            E.sync()
+            ts.append((time.perf_counter() - t) * 1e3)
+        return statistics.median(ts)
+
+    res = {c: ([], []) for c in cfgs}
+    for _ in range(2):  # alternating rounds
+        for c in cfgs:
+            apply(c)
+            E.set_history(0, P)  # (greedy()'s set_history dropped the speculative sequence)
+            E.spec_begin(0, T, 11, 0, -1, 1.0, 0.0, 1.0, 0.0, 0.0, True)
+            res[c][0].append(ms(lambda: E.spec_draft([0])))
+            res[c][1].append(ms(greedy))
+    for c in cfgs:
+        say(f"[fast] drafting @ {P}: {c:44s} drawn {statistics.median(res[c][0]):.2f} ms "
+            f"({'/'.join(f'{x:.2f}' for x in res[c][0])}) · greedy {statistics.median(res[c][1]):.2f} ms "
+            f"({'/'.join(f'{x:.2f}' for x in res[c][1])})")
+    apply("base")
+
+
+if a.greedy3 or a.subq or a.gate or a.heads or a.fast:
     import dfly_prompts
     P3 = dfly_prompts.load(a.model, a.prompts)
     if a.greedy3:
@@ -361,6 +461,8 @@ if a.greedy3 or a.subq or a.gate or a.heads:
         gates([float(x) for x in a.gate.split(",")])
     if a.heads:
         heads(a.heads.split(","))
+    if a.fast:
+        fast([c.strip() for c in a.fast.split(";") if c.strip()])
     E.close()
     sys.exit(0)
 if a.diag:

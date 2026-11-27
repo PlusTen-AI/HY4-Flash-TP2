@@ -4,7 +4,10 @@
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
 
+#include <algorithm>
+
 #include "kernels/exl3/exl3.h"
+#include "kernels/misc/misc.h"
 #include "model/patches.h"
 
 
@@ -192,6 +195,122 @@ std::vector<double> bench_graph(std::vector<torch::Tensor> trs, torch::Tensor su
   return out;
 }
 
+// P400 / P401 (exl3small): the model.cc call sites — the patch's call, else the base sequence (misc kernels).
+// kind 0: ya, yb = bf16(x @ a), bf16(x @ b) · 1: act = silu_mul(bf16(x @ a), bf16(x @ b)) (u1 / g1 scratch) ·
+// 2: y = f32_round_bf16(x @ a) · 3: y += x @ a, yb = bf16(y)
+struct Grp {
+  int kind;
+  hy4::Exl3Mat a, b;
+  torch::Tensor x, ya, yb, act, y;
+};
+void grp_call(Grp& g, void* ws, cudaStream_t st) {
+  const int M = int(g.x.size(0)), ld = int(g.x.stride(0));
+  const auto* x = reinterpret_cast<const bf16*>(g.x.data_ptr());
+  auto bp = [](torch::Tensor& t) { return reinterpret_cast<bf16*>(t.data_ptr()); };
+  if (g.kind == 0) {
+    if (!hy4::exl3_linear2(g.a, g.b, x, M, ld, bp(g.ya), bp(g.yb), st, ws)) {
+      hy4::exl3_linear(g.a, x, M, ld, bp(g.ya), st, ws);
+      hy4::exl3_linear(g.b, x, M, ld, bp(g.yb), st, ws);
+    }
+  } else if (g.kind == 1) {
+    if (!hy4::exl3_linear2_silu(g.a, g.b, x, M, ld, bp(g.act), st, ws)) {
+      hy4::exl3_linear(g.a, x, M, ld, bp(g.ya), st, ws);
+      hy4::exl3_linear(g.b, x, M, ld, bp(g.yb), st, ws);
+      hy4::silu_mul(bp(g.ya), bp(g.yb), size_t(M) * g.a.out, bp(g.act), st);
+    }
+  } else if (g.kind == 2) {
+    if (!hy4::exl3_linear_round(g.a, x, M, ld, g.y.data_ptr<float>(), st, ws)) {
+      hy4::exl3_linear(g.a, x, M, ld, g.y.data_ptr<float>(), st, ws);
+      hy4::f32_round_bf16(g.y.data_ptr<float>(), size_t(M) * g.a.out, st);
+    }
+  } else {
+    if (!hy4::exl3_linear_acc_bf16(g.a, x, M, ld, g.y.data_ptr<float>(), bp(g.yb), st, ws)) {
+      hy4::exl3_linear_acc(g.a, x, M, ld, g.y.data_ptr<float>(), st, ws);
+      hy4::f32_to_bf16(g.y.data_ptr<float>(), size_t(M) * g.a.out, bp(g.yb), st);
+    }
+  }
+}
+Grp grp_make(int kind, const torch::Tensor& tr0, const torch::Tensor& su0, const torch::Tensor& sv0,
+             const torch::Tensor& tr1, const torch::Tensor& su1, const torch::Tensor& sv1, const torch::Tensor& x,
+             c10::optional<torch::Tensor> y0) {
+  Grp g;
+  g.kind = kind;
+  g.a = mat(tr0, su0, sv0);
+  g.b = kind < 2 ? mat(tr1, su1, sv1) : g.a;
+  g.x = x;
+  const int M = int(x.size(0));
+  auto bo = x.options().dtype(torch::kBFloat16);
+  g.ya = torch::zeros({M, g.a.out}, bo);
+  g.yb = torch::zeros({M, kind == 3 ? g.a.out : g.b.out}, bo);
+  g.act = torch::zeros({M, g.a.out}, bo);
+  g.y = kind == 3 ? y0.value() : torch::zeros({M, g.a.out}, x.options().dtype(torch::kFloat32));
+  return g;
+}
+size_t grp_ws(const Grp& g, int M) {
+  return std::max({hy4::exl3_ws_bytes(g.a, M), hy4::exl3_ws_bytes(g.b, M), hy4::exl3_ws_bytes2(g.a, g.b, M)});
+}
+std::vector<torch::Tensor> group(int kind, torch::Tensor tr0, torch::Tensor su0, torch::Tensor sv0, torch::Tensor tr1,
+                                 torch::Tensor su1, torch::Tensor sv1, torch::Tensor x, c10::optional<torch::Tensor> y0) {
+  Grp g = grp_make(kind, tr0, su0, sv0, tr1, su1, sv1, x, y0);
+  auto ws = torch::empty({int64_t(grp_ws(g, int(x.size(0)))) + 16}, x.options().dtype(torch::kUInt8));
+  grp_call(g, ws.data_ptr(), cur());
+  if (kind == 0) return {g.ya, g.yb};
+  if (kind == 1) return {g.act};
+  if (kind == 2) return {g.y};
+  return {g.y, g.yb};
+}
+// bench_graph for group calls: graph of `calls` back-to-back calls over weight copies (trs0[i], trs1[i]), each behind
+// an ordinary kernel (exl3_rotate of x) when pred = 1 (2: that kernel alone)
+std::vector<double> group_graph(int kind, std::vector<torch::Tensor> trs0, torch::Tensor su0, torch::Tensor sv0,
+                                std::vector<torch::Tensor> trs1, torch::Tensor su1, torch::Tensor sv1, torch::Tensor x,
+                                int calls, int runs, int pred) {
+  std::vector<Grp> gs;
+  auto y0 = torch::zeros({x.size(0), sv0.numel()}, x.options().dtype(torch::kFloat32));
+  for (size_t i = 0; i < trs0.size(); i++)
+    gs.push_back(grp_make(kind, trs0[i], su0, sv0, kind < 2 ? trs1[i] : trs0[i], kind < 2 ? su1 : su0,
+                          kind < 2 ? sv1 : sv0, x, y0));
+  const int M = int(x.size(0));
+  auto ws = torch::empty({int64_t(grp_ws(gs[0], M)) + 16}, x.options().dtype(torch::kUInt8));
+  auto xh = torch::empty({M, gs[0].a.in}, x.options().dtype(torch::kHalf));
+  C10_CUDA_CHECK(cudaDeviceSynchronize());
+  cudaStream_t s;
+  C10_CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+  auto one = [&](int i) {
+    Grp& g = gs[i % gs.size()];
+    if (pred) hy4::exl3_rotate(g.a, reinterpret_cast<const bf16*>(x.data_ptr()), M, int(x.stride(0)),
+                               reinterpret_cast<half*>(xh.data_ptr()), s);
+    if (pred != 2) grp_call(g, ws.data_ptr(), s);
+  };
+  for (int i = 0; i < int(gs.size()); i++) one(i);
+  C10_CUDA_CHECK(cudaStreamSynchronize(s));
+  cudaGraph_t gr;
+  cudaGraphExec_t ge;
+  C10_CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+  for (int i = 0; i < calls; i++) one(i);
+  C10_CUDA_CHECK(cudaStreamEndCapture(s, &gr));
+  C10_CUDA_CHECK(cudaGraphInstantiate(&ge, gr, 0));
+  C10_CUDA_CHECK(cudaGraphLaunch(ge, s));
+  std::vector<double> out;
+  cudaEvent_t e0, e1;
+  C10_CUDA_CHECK(cudaEventCreate(&e0));
+  C10_CUDA_CHECK(cudaEventCreate(&e1));
+  for (int r = 0; r < runs; r++) {
+    C10_CUDA_CHECK(cudaEventRecord(e0, s));
+    C10_CUDA_CHECK(cudaGraphLaunch(ge, s));
+    C10_CUDA_CHECK(cudaEventRecord(e1, s));
+    C10_CUDA_CHECK(cudaEventSynchronize(e1));
+    float t = 0.f;
+    C10_CUDA_CHECK(cudaEventElapsedTime(&t, e0, e1));
+    out.push_back(t / calls);
+  }
+  C10_CUDA_CHECK(cudaEventDestroy(e0));
+  C10_CUDA_CHECK(cudaEventDestroy(e1));
+  C10_CUDA_CHECK(cudaGraphExecDestroy(ge));
+  C10_CUDA_CHECK(cudaGraphDestroy(gr));
+  C10_CUDA_CHECK(cudaStreamDestroy(s));
+  return out;
+}
+
 void set_patch(const std::string& name, bool on) { hy4::patch::set(name, on); }
 
 }  // namespace
@@ -206,5 +325,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
   mod.def("bench_chain", &bench_chain);
   mod.def("bench_graph", &bench_graph);
   mod.def("set_patch", &set_patch);
+  mod.def("group", &group, pybind11::arg("kind"), pybind11::arg("tr0"), pybind11::arg("su0"), pybind11::arg("sv0"),
+          pybind11::arg("tr1"), pybind11::arg("su1"), pybind11::arg("sv1"), pybind11::arg("x"),
+          pybind11::arg("y0") = pybind11::none());
+  mod.def("group_graph", &group_graph);
   mod.def("init", &hy4::exl3_init);
 }

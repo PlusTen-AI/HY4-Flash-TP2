@@ -18,20 +18,44 @@ cudaStream_t cur() { return c10::cuda::getCurrentCUDAStream().stream(); }
 template <class T>
 const T* P(const torch::Tensor& t) { return reinterpret_cast<const T*>(t.data_ptr()); }
 
-// gate / up / down: CPU int16 [512, 96, 96, 64] (the stored trellises) → (tgu, td) CPU int32 for rank r
+// gate / up / down: CPU int16 [512, 96, 96, 8·k2] (the stored trellises; 64 = K 4, 56 = K 3.5) → (tgu, td) CPU int32
+// for rank r
 std::vector<torch::Tensor> pack(int rank, torch::Tensor gate, torch::Tensor up, torch::Tensor down) {
   TORCH_CHECK(gate.is_contiguous() && up.is_contiguous() && down.is_contiguous() && gate.dtype() == torch::kInt16);
-  const int E = int(gate.size(0));
-  auto tgu = torch::empty({E, int64_t(hy4::kMoeTguWords)}, torch::kInt32);
-  auto td = torch::empty({E, int64_t(hy4::kMoeTdWords)}, torch::kInt32);
-  const size_t per = size_t(96) * 96 * 64;
+  const int E = int(gate.size(0)), k2 = int(gate.size(3)) / 8;
+  TORCH_CHECK(gate.size(3) % 8 == 0 && hy4::moe_k2_ok(k2) && up.sizes() == gate.sizes() && down.sizes() == gate.sizes());
+  const size_t ngu = hy4::moe_tgu_words(k2), nd = hy4::moe_td_words(k2);
+  auto tgu = torch::empty({E, int64_t(ngu)}, torch::kInt32);
+  auto td = torch::empty({E, int64_t(nd)}, torch::kInt32);
+  const size_t per = size_t(96) * 96 * 8 * k2;
   at::parallel_for(0, E, 1, [&](int64_t b, int64_t e) {
     for (int64_t i = b; i < e; ++i)
       hy4::moe_pack_expert(rank, P<int16_t>(gate) + i * per, P<int16_t>(up) + i * per, P<int16_t>(down) + i * per,
-                           reinterpret_cast<uint32_t*>(tgu.data_ptr()) + i * hy4::kMoeTguWords,
-                           reinterpret_cast<uint32_t*>(td.data_ptr()) + i * hy4::kMoeTdWords);
+                           reinterpret_cast<uint32_t*>(tgu.data_ptr()) + i * ngu,
+                           reinterpret_cast<uint32_t*>(td.data_ptr()) + i * nd, k2);
   });
   return {tgu, td};
+}
+
+// P480: a packed (tgu / td) CPU int32 tensor → pair-interleaved copy (moe_pair_interleave); set_il(True) for it
+torch::Tensor interleave(torch::Tensor t, int k2) {
+  TORCH_CHECK(!t.is_cuda() && t.dtype() == torch::kInt32 && hy4::moe_k2_ok(k2));
+  auto o = t.contiguous().clone();
+  const size_t pw = 2 * hy4::moe_tile_words(k2), n = size_t(o.numel()) / pw;
+  TORCH_CHECK(n * pw == size_t(o.numel()));
+  at::parallel_for(0, int64_t(n), 4096, [&](int64_t b, int64_t e) {
+    hy4::moe_pair_interleave(reinterpret_cast<uint32_t*>(o.data_ptr()) + b * pw, size_t(e - b), k2);
+  });
+  return o;
+}
+
+// packed tiles (any tgu / td slice, CUDA int32, moe_tile_words(k2) a tile) → fp16 [n, 16, 16] as the kernels decode
+torch::Tensor tile_dq(torch::Tensor tiles, int k2) {
+  TORCH_CHECK(tiles.is_cuda() && tiles.is_contiguous() && hy4::moe_k2_ok(k2));
+  const int n = int(tiles.numel() / hy4::moe_tile_words(k2));
+  auto out = torch::empty({n, 16, 16}, tiles.options().dtype(torch::kFloat16));
+  hy4::moe_tile_dequant(P<uint32_t>(tiles), n, k2, reinterpret_cast<half*>(out.data_ptr()), cur());
+  return out;
 }
 
 void set_layer(torch::Tensor router, torch::Tensor bias, torch::Tensor tgu, torch::Tensor td, torch::Tensor suh_gu,
@@ -46,6 +70,7 @@ void set_layer(torch::Tensor router, torch::Tensor bias, torch::Tensor tgu, torc
   g_w.svh_gu = P<half>(svh_gu);
   g_w.suh_d = P<half>(suh_d);
   g_w.svh_d = P<half>(svh_d);
+  g_w.k2 = tgu.numel() == int64_t(hy4::moe_tgu_words(7)) * tgu.size(0) ? 7 : 8;  // the tile format of pack()
 }
 
 void scratch(int max_rows) {
@@ -87,6 +112,9 @@ void poison() { hy4::moe_scratch_poison(g_s, cur()); }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("pack", &pack);
+  m.def("tile_dq", &tile_dq);
+  m.def("interleave", &interleave);
+  m.def("set_il", [](bool v) { g_w.il = v; });
   m.def("set_layer", &set_layer);
   m.def("scratch", &scratch);
   m.def("route", &route);

@@ -1,4 +1,4 @@
-// exl3.h — dense EXL3 linear (mul1 codebook, K 4 / 6 / 8 bits) for one rank's slice: docs/model.md "Linear layers".
+// exl3.h — dense EXL3 linear (mul1 codebook, integer K 4…8 bits) for one rank's slice: docs/model.md "Linear layers".
 //
 //   xh = fp16( H128(fp32(x) · fp32(suh)) · 0.088388347648 )      per 128-block of k (tools/ref/exl3_ref.py rotate_in)
 //   y  = H128( xh @ W' ) · 0.088388347648 · fp32(svh)              per 128-block of n, fp32
@@ -24,12 +24,17 @@
 // P185 exl3_nocl (M ≤ 16, S > 1, ws given): no cluster — each CTA stores its group's fp32 partial rows in ws, a finish
 // kernel (programmatic dependent) sums them v = G0, v += G1, … and runs the output transform: the same chain, same bits.
 // The fused path then writes ws too, so calls that may run concurrently need their own ws (or nullptr: the cluster).
-// P300 exl3_deep (with P185, M ≤ 8, K 8, ≤ 48 CTAs, ≤ 24 k tiles a group): the whole group in registers before the
+// P300 exl3_deep (with P185, M ≤ 8, K 7 / 8, ≤ 48 CTAs, ≤ 24 k tiles a group): the whole group in registers before the
 // wait. P301 exl3_fin: the finish kernel's S loads unrolled and its dependents let launch at once. Loads / launch
 // order only: same bits.
 //
 // P320 exl3_pf (M > 64, ws given): the tiled path as p320_pf.cuh — 64-row CTAs (2 an SM), the rotation in row slabs
 // each under the previous slab's GEMM (programmatic dependents, completion chained) — same chain, same bits.
+// P510 exl3_pf2 (M > 64, ws given; p510_pf2.cuh) — the prefill exception to the chain above (prefill rule 11-28): per
+// output 64-k pieces, each one MMA chain from +0, summed in order in fp32 — batch-invariant and deterministic within
+// prefill (any M > 64, any rows, any tiling) but not the decode bits.
+// P470 exl3_w2 (the P185 H8 path, M ≤ 8: K 5 / 7, K 8 not deep with ≥ 12 tiles a group; also inside P400 / P401's
+// calls): 4-warp CTAs, each warp two adjacent tiles as one load (p470_w2.cuh) — the same chains, same bits.
 // Requirements: in, out multiples of 128; x 16-byte aligned, ldx % 4 == 0; y contiguous [M, out]; trellis 16-byte
 // aligned; M ≤ 65535 · 16.
 #pragma once
@@ -55,10 +60,26 @@ void exl3_linear(const Exl3Mat& w, const float* x, int M, int ldx, bf16* y, cuda
 void exl3_linear_acc(const Exl3Mat& w, const bf16* x, int M, int ldx, float* y, cudaStream_t s, void* ws = nullptr);
 void exl3_linear_acc(const Exl3Mat& w, const float* x, int M, int ldx, float* y, cudaStream_t s, void* ws = nullptr);
 
+// P400 exl3_pair (K 8, split shapes, 1 ≤ M ≤ 16, ws, with P182 + P185): a and b read the same x (same in, same S) —
+// one fused launch over both matrices' CTAs and one finish launch, each output the base's bits (ws:
+// exl3_ws_bytes2). false: not taken (the patch off or the shapes outside), nothing launched — run the base calls.
+bool exl3_linear2(const Exl3Mat& a, const Exl3Mat& b, const bf16* x, int M, int ldx, bf16* ya, bf16* yb,
+                  cudaStream_t s, void* ws);
+size_t exl3_ws_bytes2(const Exl3Mat& a, const Exl3Mat& b, int M);
+// P401 exl3_epi (shapes as P400) — the next elementwise kernel in the finish, same bits as the base pair of calls:
+//   with P400: act = misc silu_mul(bf16(x @ gate), bf16(x @ up))         (gate.out == up.out)
+//   y = fp32(bf16(x @ w))                                                 (exl3_linear fp32 + misc f32_round_bf16)
+//   y += x @ w (fp32, stored), yb = bf16(y)                               (exl3_linear_acc + misc f32_to_bf16)
+bool exl3_linear2_silu(const Exl3Mat& gate, const Exl3Mat& up, const bf16* x, int M, int ldx, bf16* act,
+                       cudaStream_t s, void* ws);
+bool exl3_linear_round(const Exl3Mat& w, const bf16* x, int M, int ldx, float* y, cudaStream_t s, void* ws);
+bool exl3_linear_acc_bf16(const Exl3Mat& w, const bf16* x, int M, int ldx, float* y, bf16* yb, cudaStream_t s,
+                          void* ws);
+
 // The MMA operand xh [M, in] fp16 (row stride in), as every path computes it
 void exl3_rotate(const Exl3Mat& w, const bf16* x, int M, int ldx, half* xh, cudaStream_t s);
 void exl3_rotate(const Exl3Mat& w, const float* x, int M, int ldx, half* xh, cudaStream_t s);
-// W' [in, out] fp16 row-major (tests). how: 0 lane_frag (the GEMMs' decode), 1 state<K>, 2 dq4<K> (exl3_dq.cuh)
+// W' [in, out] fp16 row-major (tests). how: 0 lane_frag (the GEMMs' decode), 1 state<K>, 2 dq4<K> / dq2x2<7> (exl3_dq.cuh)
 void exl3_reconstruct(const Exl3Mat& w, half* wp, cudaStream_t s, int how = 0);
 
 // Shared-memory opt-ins for every kernel instantiation; call once before any graph capture (calls do it lazily too)

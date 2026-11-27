@@ -49,8 +49,10 @@ void ihc_pre(const IhcW& w, bf16* R, const bf16* y, const float* post_in, int T,
 void ihc_head(const IhcW& w, bf16* R, const bf16* y, const float* post_in, int T, float* ws, bf16* h, cudaStream_t s);
 // y = RMSNorm_zw(z) (written to y: rmsnorm(z, nullptr, zw, T, kHidden, kEps, y)), then ihc_pre(w, R, y, post_in, …);
 // P361 (T ≤ 64, with P360): one statistics launch does both (p360_ihc_dec.cuh) — the same bits.
+// P440 (T ≥ 65): one P241-style launch does both (p440_ihc_pfnorm.cuh); keep_y = false lets it skip storing y (the
+// caller reads y nowhere else; the other paths always write it — y must stay a valid buffer).
 void ihc_pre_norm(const IhcW& w, bf16* R, const bf16* z, const bf16* zw, bf16* y, const float* post_in, int T,
-                  float* ws, float* post_out, bf16* inp, cudaStream_t s);
+                  float* ws, float* post_out, bf16* inp, cudaStream_t s, bool keep_y = true);
 
 // out [T, n] = RMSNorm_w(bf16(a + b)) (b == nullptr: x = a); n % 8 == 0, n ≤ 8192. sum_out (optional) = bf16(a + b).
 void rmsnorm(const bf16* a, const bf16* b, const bf16* w, int T, int n, float eps, bf16* out, bf16* sum_out,

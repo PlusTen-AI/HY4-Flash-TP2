@@ -331,5 +331,41 @@ for T in (1, 6):
         line.append(f"{n} " + " → ".join(f"{x:.1f}" for x in t_))
     print(f"  T={T} (base → P360 → P360+361): " + " · ".join(line) + " µs (back-to-back)")
 use(())
+print("[ihc] 6. P440 ihc_pfnorm vs the defaults (rmsnorm + P241 pre) at T = 65 … 8192: bitwise (R', post, inp, y), ms")
+M.set_patch("ihc_onepass", True)
+same = True
+for T in (65, 66, 72, 100, 1000, 1024, 4096, 8192):
+    R, y, post = inputs(T, 200 + T)
+    z = (torch.randn(T, H, device=dev, generator=torch.Generator(device=dev).manual_seed(T)) * 3).bfloat16()
+    res = {}
+    for on in (False, True):
+        M.set_patch("ihc_pfnorm", on)
+        for hh_, nwt in ((hm, nw_a), (ha, nw_m)):
+            Re = R.clone()
+            pn, in_, yn = M.pre_norm(hh_, Re, z, nwt.to(dev), post)
+            res.setdefault(on, []).extend([bits(Re), pn.view(torch.int32), bits(in_), bits(yn)])
+    Rf = R.clone()  # P440 with keep_y = False: the same R' / post / inp, y not written
+    pf, if_, yf = M.pre_norm(hm, Rf, z, nw_a.to(dev), post, keep_y=False)
+    s_ = all(torch.equal(u, v) for u, v in zip(res[False], res[True]))
+    s2 = torch.equal(bits(Rf), res[False][0]) and torch.equal(pf.view(torch.int32), res[False][1]) and \
+        torch.equal(bits(if_), res[False][2]) and not bool(yf.any())
+    same &= s_ and s2
+    if not (s_ and s2):
+        print(f"  ihc_pfnorm T={T}: DIFFERENT in " + ", ".join(str(i) for i, (u, v) in enumerate(zip(res[False], res[True]))
+                                                         if not torch.equal(u, v)) + ("" if s2 else " · keep_y=False"))
+ok &= same
+print(f"  ihc_pfnorm: rmsnorm + pre(+post), T = 65, 66, 72, 100, 1000, 1024, 4096, 8192 "
+      f"{'bitwise identical to the defaults' if same else 'DIFFERENT'} (keep_y off too)")
+for T in (4096, 8192):
+    R, y, post = inputs(T, 3)
+    M.set_patch("ihc_pfnorm", False)
+    t0 = statistics.median(M.bench(0, ha, R, y, post, 20))
+    t5 = statistics.median(M.bench(5, ha, R, y, post, 20))
+    M.set_patch("ihc_pfnorm", True)
+    t5o = statistics.median(M.bench(5, ha, R, y, post, 20))
+    t6o = statistics.median(M.bench(6, ha, R, y, post, 20))
+    print(f"  T={T}: post + pre (P241) {t0:.3f} · norm + post + pre {t5:.3f} → P440 {t5o:.3f}"
+          f" (y not stored {t6o:.3f}) ms")
+M.set_patch("ihc_pfnorm", False)
 print("[ihc] " + ("PASS" if ok else "FAIL"))
 sys.exit(0 if ok else 1)

@@ -34,12 +34,13 @@ struct Smem {
 
 // grid: (row, head set, chunk) row-major, 256 threads (the base's grid). Writes the chunk partial to P.wsp
 // [(row · nhs + hs)][nch][kAttnSlab] (an empty chunk: m = −inf only).
-template <bool XP>
+template <bool XP, bool PDL = false>  // (PDL: P380 dec_pdl — launched as a programmatic dependent)
 __global__ void __launch_bounds__(kT, 1) k_dec(CoreP P) {
   extern __shared__ __align__(16) uint8_t smraw[];
   Smem& S = *reinterpret_cast<Smem*>(smraw);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   pdl_launch();  // the fold kernel may become resident; it waits for this grid's completion
+  if constexpr (PDL) pdl_wait();
   int b = blockIdx.x;
   const int c = b % P.nch;
   b /= P.nch;
@@ -220,10 +221,14 @@ inline bool run(const CoreP& P, int rs, bool exact_p, cudaStream_t s) {
     if (ok) {
       CUDA_CHECK(cudaFuncSetAttribute(k_dec<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
       CUDA_CHECK(cudaFuncSetAttribute(k_dec<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+      CUDA_CHECK(cudaFuncSetAttribute(k_dec<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+      CUDA_CHECK(cudaFuncSetAttribute(k_dec<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     }
   }
   if (!ok) return false;
-  if (exact_p) k_dec<true><<<rs * P.nch, kT, smem, s>>>(P);
+  if (p380::on(P.M))  // P380
+    p380::launch(exact_p ? k_dec<true, true> : k_dec<false, true>, dim3(rs * P.nch), dim3(kT), smem, s, P);
+  else if (exact_p) k_dec<true><<<rs * P.nch, kT, smem, s>>>(P);
   else k_dec<false><<<rs * P.nch, kT, smem, s>>>(P);
   CUDA_CHECK(cudaGetLastError());
   cudaLaunchConfig_t f = {};

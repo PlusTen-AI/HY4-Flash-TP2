@@ -266,6 +266,21 @@ __global__ void __launch_bounds__(256) k_cselg(const uint32_t* __restrict__ ck, 
   list_tail(o, K);
 }
 
+}  // namespace p330
+#include "kernels/indexpool/p421_idx_score.cuh"  // P421 idx_score3
+namespace p330 {
+
+// the score kernel of mode kMode: k_score2, or P421's k_score3 (same bits)
+template <int kMode>
+inline void score(dim3 grid, cudaStream_t s, const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, int r0,
+                  int nrows, IdxCache c, int st, float* L, uint32_t* Lk, int ldl, const uint64_t* T0, int* cnt,
+                  uint32_t* ck, int* cg, long cand_ld) {
+  if (patch::on(patch::idx_score3))
+    p421::k_score3<kMode><<<grid, 256, 0, s>>>(q8, wq, seqs, B, r0, nrows, c, st, L, Lk, ldl, T0, cnt, ck, cg, cand_ld);
+  else
+    k_score2<kMode><<<grid, 256, 0, s>>>(q8, wq, seqs, B, r0, nrows, c, st, L, Lk, ldl, T0, cnt, ck, cg, cand_ld);
+}
+
 inline int g_st = 0;    // tests: the sample stride (0: stride_for)
 inline int g_rows = 0;  // tests: at most this many rows a pass (0: what the workspace holds)
 inline int g_minn = 0;  // tests: the path from this many local groups (0: kMinN)
@@ -302,11 +317,11 @@ inline bool select(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B
   for (int r0 = 0; r0 < M; r0 += P) {
     const int rows = std::min(P, M - r0);
     const int ty = cdiv(rows, kCR) + B;
-    k_score2<1><<<dim3(cdiv(ns, kCG), ty), 256, 0, s>>>(q8, wq, seqs, B, r0, rows, c, p.st, nullptr, Lk, p.ldk,
-                                                         nullptr, nullptr, nullptr, nullptr, 0);
+    score<1>(dim3(cdiv(ns, kCG), ty), s, q8, wq, seqs, B, r0, rows, c, p.st, nullptr, Lk, p.ldk, nullptr, nullptr,
+             nullptr, nullptr, 0);
     k_t0g<<<rows, 256, 0, s>>>(Lk, p.ldk, seqs, B, r0, c, p.st, T0, cnt);
-    k_score2<2><<<dim3(cdiv(p.nmax, kCG), ty), 256, 0, s>>>(q8, wq, seqs, B, r0, rows, c, p.st, nullptr, nullptr, 0,
-                                                             T0, cnt, ck, cg, p.ldc);
+    score<2>(dim3(cdiv(p.nmax, kCG), ty), s, q8, wq, seqs, B, r0, rows, c, p.st, nullptr, nullptr, 0, T0, cnt, ck, cg,
+             p.ldc);
     k_cselg<<<rows, 256, 0, s>>>(ck, cg, p.ldc, cnt, seqs, B, r0, c, cand + (size_t)r0 * kIdxList);
   }
   return true;
@@ -337,20 +352,20 @@ inline void profile(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int 
     const int rows = std::min(P, M - r0);
     const int ty = cdiv(rows, kCR) + B;
     CUDA_CHECK(cudaEventRecord(e[0], s));
-    k_score2<1><<<dim3(cdiv(ns, kCG), ty), 256, 0, s>>>(q8, wq, seqs, B, r0, rows, c, p.st, nullptr, Lk, p.ldk,
-                                                         nullptr, nullptr, nullptr, nullptr, 0);
+    score<1>(dim3(cdiv(ns, kCG), ty), s, q8, wq, seqs, B, r0, rows, c, p.st, nullptr, Lk, p.ldk, nullptr, nullptr,
+             nullptr, nullptr, 0);
     CUDA_CHECK(cudaEventRecord(e[1], s));
     k_t0g<<<rows, 256, 0, s>>>(Lk, p.ldk, seqs, B, r0, c, p.st, T0, cnt);
     CUDA_CHECK(cudaEventRecord(e[2], s));
-    k_score2<2><<<dim3(cdiv(p.nmax, kCG), ty), 256, 0, s>>>(q8, wq, seqs, B, r0, rows, c, p.st, nullptr, nullptr, 0,
-                                                             T0, cnt, ck, cg, p.ldc);
+    score<2>(dim3(cdiv(p.nmax, kCG), ty), s, q8, wq, seqs, B, r0, rows, c, p.st, nullptr, nullptr, 0, T0, cnt, ck, cg,
+             p.ldc);
     CUDA_CHECK(cudaEventRecord(e[3], s));
     k_cselg<<<rows, 256, 0, s>>>(ck, cg, p.ldc, cnt, seqs, B, r0, c, cand + (size_t)r0 * kIdxList);
     CUDA_CHECK(cudaEventRecord(e[4], s));
     k_tmax<<<cdiv(rows, 256), 256, 0, s>>>(T0, rows);
     CUDA_CHECK(cudaEventRecord(e[4], s));
-    k_score2<2><<<dim3(cdiv(p.nmax, kCG), ty), 256, 0, s>>>(q8, wq, seqs, B, r0, rows, c, p.st, nullptr, nullptr, 0,
-                                                             T0, cnt, ck, cg, p.ldc);
+    score<2>(dim3(cdiv(p.nmax, kCG), ty), s, q8, wq, seqs, B, r0, rows, c, p.st, nullptr, nullptr, 0, T0, cnt, ck, cg,
+             p.ldc);
     CUDA_CHECK(cudaEventRecord(e[5], s));
     CUDA_CHECK(cudaEventSynchronize(e[5]));
     float t;

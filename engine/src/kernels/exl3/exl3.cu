@@ -226,7 +226,8 @@ __global__ void __launch_bounds__(256) reconstruct_kernel(const uint32_t* t, hal
 #pragma unroll
     for (int j = 0; j < 8; j += 4) {
       half2 d01, d23;
-      dq4<K>(tp, lane * 8 + j, d01, d23);
+      if constexpr (K == 7) dq2x2<K>(tp, lane * 8 + j, d01, d23);
+      else dq4<K>(tp, lane * 8 + j, d01, d23);
       v[j] = __low2half(d01), v[j + 1] = __high2half(d01), v[j + 2] = __low2half(d23), v[j + 3] = __high2half(d23);
     }
   }
@@ -243,12 +244,13 @@ __global__ void __launch_bounds__(256) reconstruct_kernel(const uint32_t* t, hal
 
 #include "kernels/exl3/exl3_tiled.cuh"  // tiled large-M kernel (tiled::launch), same chain
 #include "kernels/exl3/p320_pf.cuh"     // P320 exl3_pf (pf::run), same chain
+#include "kernels/exl3/p510_pf2.cuh"    // P510 exl3_pf2 (pf2::run), 64-k chains summed in fp32 (prefill rule)
 
 namespace hy4 {
 namespace {
 
 void check(const Exl3Mat& w) {
-  if (w.in % 128 || w.out % 128 || (w.K != 4 && w.K != 6 && w.K != 8))
+  if (w.in % 128 || w.out % 128 || w.K < 4 || w.K > 8)
     qlog::fail("exl3", "unsupported shape %d→%d K %d", w.in, w.out, w.K);
 }
 
@@ -262,6 +264,15 @@ size_t nocl_bytes(const Exl3Mat& w, int M) {
   const int S = exl3_split(w.in, w.out);
   return S > 1 && M <= kNoclRows ? size_t(S) * M * w.out * sizeof(float) : 0;
 }
+
+}  // namespace
+}  // namespace hy4
+
+#include "kernels/exl3/p400_pair.cuh"  // P400 exl3_pair, P401 exl3_epi (p400::), same chain
+#include "kernels/exl3/p470_w2.cuh"    // P470 exl3_w2 (w2::), same chain
+
+namespace hy4 {
+namespace {
 
 template <int K, class XT, int OUT>
 void launch_fused(const Exl3Mat& w, const XT* x, int M, int ldx, void* y, cudaStream_t st, void* ws) {
@@ -294,10 +305,12 @@ void launch_fused(const Exl3Mat& w, const XT* x, int M, int ldx, void* y, cudaSt
   cfg.numAttrs = na;
   if (nocl) {
     constexpr int PF = K == 8 ? kPf : 8, PF8 = 8, MB = kNoclCtas<K>;  // K 4 / 6: 8 tiles ahead (16 spill K 6)
-    // P300 exl3_deep: a K 8 grid of ≤ kDeepCtas CTAs (few columns: ≤ 1 an SM) keeps a whole group (≤ 24 tiles) in
+    // P300 exl3_deep: a K 7 / 8 grid of ≤ kDeepCtas CTAs (few columns: ≤ 1 an SM) keeps a whole group (≤ 24 tiles) in
     // registers, all requested before griddepcontrol.wait — loads only, same bits
-    const bool deep = h8 && K == 8 && T <= kDeepPf && int(cfg.gridDim.x) <= kDeepCtas && patch::on(patch::exl3_deep);
-    if (deep && pdl) CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, true, true, kDeepPf, true, 2>, a));
+    const bool deep = h8 && K >= 7 && T <= kDeepPf && int(cfg.gridDim.x) <= kDeepCtas && patch::on(patch::exl3_deep);
+    // P470 exl3_w2: two tiles a warp load (p470_w2.cuh), same chain
+    if (w2::fits<K>(T, M, w.out, deep) && patch::on(patch::exl3_w2)) w2::launch<K, XT>(cfg, a, deep, pdl);
+    else if (deep && pdl) CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, true, true, kDeepPf, true, 2>, a));
     else if (deep) CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, false, true, kDeepPf, true, 2>, a));
     else if (h8 && pdl) CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, true, true, PF8, true, MB>, a));
     else if (h8) CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, false, true, PF8, true, MB>, a));
@@ -336,6 +349,10 @@ void rotate(const Exl3Mat& w, const XT* x, int M, int ldx, half* xh, cudaStream_
 template <int K, class XT, int OUT>
 void run_k(const Exl3Mat& w, const XT* x, int M, int ldx, void* y, cudaStream_t st, void* ws) {
   if (ws && M > 4 * kExl3Fused) {
+    if (patch::on(patch::exl3_pf2) && pf2::takes(w)) {  // P510 (wide shapes): 64-k chains summed in fp32 (p510_pf2.cuh)
+      pf2::run<K, XT, OUT>(w, x, M, ldx, y, st, ws);
+      return;
+    }
     if (patch::on(patch::exl3_pf)) {  // P320: 64-row tiles, rotation slabs under the GEMM (p320_pf.cuh), same chain
       pf::run<K, XT, OUT>(w, x, M, ldx, y, st, ws);
       return;
@@ -352,7 +369,9 @@ void run(const Exl3Mat& w, const XT* x, int M, int ldx, void* y, cudaStream_t st
   check(w);
   if (M <= 0) return;
   if (w.K == 4) run_k<4, XT, OUT>(w, x, M, ldx, y, st, ws);
+  else if (w.K == 5) run_k<5, XT, OUT>(w, x, M, ldx, y, st, ws);
   else if (w.K == 6) run_k<6, XT, OUT>(w, x, M, ldx, y, st, ws);
+  else if (w.K == 7) run_k<7, XT, OUT>(w, x, M, ldx, y, st, ws);
   else run_k<8, XT, OUT>(w, x, M, ldx, y, st, ws);
 }
 
@@ -406,11 +425,69 @@ void exl3_reconstruct(const Exl3Mat& w, half* wp, cudaStream_t s, int how) {
   const int tiles = (w.in / 16) * (w.out / 16);
   const auto* t = reinterpret_cast<const uint32_t*>(w.trellis);
   if (w.K == 4) reconstruct_kernel<4><<<cdiv(tiles, 8), 256, 0, s>>>(t, wp, w.in, w.out, how);
+  else if (w.K == 5) reconstruct_kernel<5><<<cdiv(tiles, 8), 256, 0, s>>>(t, wp, w.in, w.out, how);
   else if (w.K == 6) reconstruct_kernel<6><<<cdiv(tiles, 8), 256, 0, s>>>(t, wp, w.in, w.out, how);
+  else if (w.K == 7) reconstruct_kernel<7><<<cdiv(tiles, 8), 256, 0, s>>>(t, wp, w.in, w.out, how);
   else reconstruct_kernel<8><<<cdiv(tiles, 8), 256, 0, s>>>(t, wp, w.in, w.out, how);
   CUDA_CHECK(cudaGetLastError());
 }
 
-void exl3_init() { tiled::init(), pf::init(); }
+size_t exl3_ws_bytes2(const Exl3Mat& a, const Exl3Mat& b, int M) {
+  return nocl_bytes(a, std::min(M, kNoclRows)) + nocl_bytes(b, std::min(M, kNoclRows));
+}
+
+// P400 / P401 (p400_pair.cuh): false = not taken, nothing launched
+bool exl3_linear2(const Exl3Mat& a, const Exl3Mat& b, const bf16* x, int M, int ldx, bf16* ya, bf16* yb,
+                  cudaStream_t s, void* ws) {
+  if (!patch::on(patch::exl3_pair) || !p400::fits(a, M, ws) || !p400::fits(b, M, ws) || a.in != b.in) return false;
+  const int S = exl3_split(a.in, a.out);
+  if (exl3_split(b.in, b.out) != S) return false;
+  check(a), check(b);
+  float* z0 = static_cast<float*>(ws);
+  float* z1 = z0 + size_t(S) * M * a.out;
+  if (w2::take(a, M, true) && w2::take(b, M, true))  // P470: its CTAs
+    w2::launch_pair<8>(p400::args(a, x, M, ldx, z0), p400::args(b, x, M, ldx, z1), M, s);
+  else p400::launch2(p400::args(a, x, M, ldx, z0), p400::args(b, x, M, ldx, z1), M, s);
+  p400::finish2<false>(p400::F2{z0, z1, a.svh, b.svh, ya, yb, M, a.out, b.out, a.out / 128}, S,
+                       a.out / 128 + b.out / 128, s);
+  return true;
+}
+bool exl3_linear2_silu(const Exl3Mat& gate, const Exl3Mat& up, const bf16* x, int M, int ldx, bf16* act,
+                       cudaStream_t s, void* ws) {
+  if (!patch::on(patch::exl3_pair) || !patch::on(patch::exl3_epi) || !p400::fits(gate, M, ws) ||
+      !p400::fits(up, M, ws) || gate.in != up.in || gate.out != up.out)
+    return false;
+  const int S = exl3_split(gate.in, gate.out);
+  check(gate), check(up);
+  float* z0 = static_cast<float*>(ws);
+  float* z1 = z0 + size_t(S) * M * gate.out;
+  if (w2::take(gate, M, true) && w2::take(up, M, true))  // P470: its CTAs
+    w2::launch_pair<8>(p400::args(gate, x, M, ldx, z0), p400::args(up, x, M, ldx, z1), M, s);
+  else p400::launch2(p400::args(gate, x, M, ldx, z0), p400::args(up, x, M, ldx, z1), M, s);
+  p400::finish2<true>(p400::F2{z0, z1, gate.svh, up.svh, act, nullptr, M, gate.out, up.out, gate.out / 128}, S,
+                      gate.out / 128, s);
+  return true;
+}
+bool exl3_linear_round(const Exl3Mat& w, const bf16* x, int M, int ldx, float* y, cudaStream_t s, void* ws) {
+  if (!patch::on(patch::exl3_epi) || !p400::fits(w, M, ws)) return false;
+  check(w);
+  const FArgs a = p400::args(w, x, M, ldx, static_cast<float*>(ws));
+  if (w2::take(w, M)) w2::launch1<8>(a, M, s);  // P470: its CTAs
+  else p400::launch1(a, M, s);
+  p400::finish1<0>(a, y, nullptr, s);
+  return true;
+}
+bool exl3_linear_acc_bf16(const Exl3Mat& w, const bf16* x, int M, int ldx, float* y, bf16* yb, cudaStream_t s,
+                          void* ws) {
+  if (!patch::on(patch::exl3_epi) || !p400::fits(w, M, ws)) return false;
+  check(w);
+  const FArgs a = p400::args(w, x, M, ldx, static_cast<float*>(ws));
+  if (w2::take(w, M)) w2::launch1<8>(a, M, s);  // P470: its CTAs
+  else p400::launch1(a, M, s);
+  p400::finish1<1>(a, y, yb, s);
+  return true;
+}
+
+void exl3_init() { tiled::init(), pf::init(), pf2::init(); }
 
 }  // namespace hy4

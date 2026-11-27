@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "core/log.h"
+#include "kernels/misc/p380_pdl.cuh"  // P380 dec_pdl
 #include "model/patches.h"
 
 namespace hy4 {
@@ -131,10 +132,12 @@ __global__ void k_wkvb_prep(const half* __restrict__ kvb, int H, bf16* uk_hi, bf
 }
 
 // ---- prep: q_a / kv_a norms, k_pe RoPE, cache rows. One CTA (128 threads) per row ------------------------------------
+template <bool PDL = false>  // (P380)
 __global__ void __launch_bounds__(128) k_prep(const bf16* __restrict__ cq, int ldcq, const bf16* __restrict__ wq,
                                               bf16* cqo, int ldo, const bf16* __restrict__ kv, int ldkv,
                                               const bf16* __restrict__ wkv, const AttnRow* __restrict__ rows,
                                               float theta, AttnCache c, bf16* krow) {
+  if constexpr (PDL) p380::enter();
   const int r = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
   __shared__ float red[2][4];
   const AttnRow rw = rows[r];
@@ -209,11 +212,12 @@ __global__ void __launch_bounds__(128) k_prep(const bf16* __restrict__ cq, int l
 // sums); the k order is the same for every MT, so a row's bits do not depend on M.
 // EPI 0 (W_UK): bf16 out; block y = N/64 is the q_pe RoPE of the CTA's rows (x + 192 → y + 512).
 // EPI 1 (W_UV): bf16(bf16(acc) · sigmoid(gate)), gate laid out like y.
-template <int MT, int EPI>
+template <int MT, int EPI, bool PDL = false>  // (P380)
 __global__ void __launch_bounds__(128) k_bmm(const bf16* __restrict__ x, long xm, long xh, const bf16* __restrict__ whi,
                                              const bf16* __restrict__ wlo, int N, int K, int M, bf16* y, long ym,
                                              long yh, const bf16* __restrict__ gate, long gm,
                                              const AttnRow* __restrict__ rows, float theta) {
+  if constexpr (PDL) p380::enter();
   const int h = blockIdx.x, m0 = blockIdx.z * MT, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   if (EPI == 0 && blockIdx.y == N / 64) {  // q_pe RoPE: MT rows × 32 pairs
     for (int i = tid; i < MT * 32; i += 128) {
@@ -636,8 +640,10 @@ __global__ void __launch_bounds__(kT, 1) k_core(CoreP P) {
 }
 
 // fold(pa, pb) + sink of one 16-head set: grid (M, 8) — heads 2y, 2y + 1 — 256 threads × 4 dims
+template <bool PDL = false>  // (P380)
 __global__ void __launch_bounds__(256) k_merge2(const float* __restrict__ pa, const float* __restrict__ pb,
                                                 const float* __restrict__ sink, bf16* o, float* o32) {
+  if constexpr (PDL) p380::enter();
   const int r = blockIdx.x, tid = threadIdx.x;
   __shared__ Fold fd[2][2];
   __shared__ float fin[2][2];
@@ -664,7 +670,9 @@ __global__ void __launch_bounds__(256) k_merge2(const float* __restrict__ pa, co
   if (o32) *reinterpret_cast<float4*>(o32 + i) = make_float4(v0, v1, v2, v3);
 }
 
+template <bool PDL = false>  // (P380)
 __global__ void k_ring_store(const bf16* __restrict__ krow, const AttnRow* __restrict__ rows, AttnCache c) {
+  if constexpr (PDL) p380::enter();
   const int r = blockIdx.x, i = threadIdx.x;  // 72 threads × 16 B
   const AttnRow rw = rows[r];
   if (rw.pos <= rw.pend - c.ring) return;
@@ -685,6 +693,7 @@ int smem_max() {
 #include "kernels/attn/p184_core_pf.cuh"  // P184 attn_core_pf
 #include "kernels/attn/p280_core_pf.cuh"  // P280 attn_pf2
 #include "kernels/attn/p290_core_dec.cuh"  // P290 attn_dec
+#include "kernels/attn/p520_core_pf.cuh"  // P520 attn_pf3
 #include "kernels/attn/p291_kvb12.cuh"  // P291 attn_kvb12
 
 }  // namespace
@@ -743,7 +752,9 @@ void attn_prep(const bf16* cq, int ldcq, const bf16* wq, bf16* cq_out, int ldo, 
                const bf16* wkv, const AttnRow* rows, int M, float theta, AttnCache c, bf16* krow, cudaStream_t s) {
   if (M <= 0) return;
   if (ldkv % 4 || (cq && ldcq % 8) || (cq_out && ldo % 8)) qlog::fail("attn", "prep: leading dims");
-  k_prep<<<M, 128, 0, s>>>(cq, ldcq, wq, cq_out, ldo, kv, ldkv, wkv, rows, theta, c, krow);
+  if (p380::on(M))  // P380
+    p380::launch(k_prep<true>, dim3(M), dim3(128), 0, s, cq, ldcq, wq, cq_out, ldo, kv, ldkv, wkv, rows, theta, c, krow);
+  else k_prep<false><<<M, 128, 0, s>>>(cq, ldcq, wq, cq_out, ldo, kv, ldkv, wkv, rows, theta, c, krow);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -759,6 +770,10 @@ void attn_q_absorb(const bf16* q, const AttnWkvb& w, const AttnRow* rows, int M,
     else
       p291::k_bmm12<64, 0, 3, 3><<<dim3(H, kKvLora / 64 + 1, 1), 128, 0, s>>>(q, xm, kQkDim, w.uk12, kKvLora, kNope, M, q576,
                                                                         ym, kKvRow, nullptr, 0, rows, theta);
+  } else if (p380::on(M)) {  // P380
+    auto k = M <= 16 ? k_bmm<16, 0, true> : k_bmm<64, 0, true>;
+    p380::launch(k, dim3(H, kKvLora / 64 + 1, 1), dim3(128), 0, s, q, xm, kQkDim, w.uk_hi, w.uk_lo, kKvLora, kNope, M,
+                 q576, ym, kKvRow, nullptr, 0, rows, theta);
   } else if (M <= 16)
     k_bmm<16, 0><<<dim3(H, kKvLora / 64 + 1, 1), 128, 0, s>>>(q, xm, kQkDim, w.uk_hi, w.uk_lo, kKvLora, kNope, M, q576,
                                                              ym, kKvRow, nullptr, 0, rows, theta);
@@ -803,7 +818,8 @@ void attn_core(const bf16* q576, int H, int h0, int nh, const float* sink, const
     if (patch::on(patch::attn_dec) && p290::run(P, rs, exact_p, s)) {
     } else if (exact_p) k_core<true, true><<<rs * P.nch, kT, smem, s>>>(P);
     else k_core<true, false><<<rs * P.nch, kT, smem, s>>>(P);
-  } else if (!(patch::on(patch::attn_pf2) && p280::run(P, rs, exact_p, s)) &&
+  } else if (!(M >= 65 && patch::on(patch::attn_pf3) && p520::run(P, rs, exact_p, s)) &&  // P520 (prefill rule)
+             !(patch::on(patch::attn_pf2) && p280::run(P, rs, exact_p, s)) &&
              !(patch::on(patch::attn_core_pf) && p184::run(P, rs, exact_p, s))) {
     if (exact_p) k_core<false, true><<<rs, kT, smem, s>>>(P);
     else k_core<false, false><<<rs, kT, smem, s>>>(P);
@@ -813,7 +829,8 @@ void attn_core(const bf16* q576, int H, int h0, int nh, const float* sink, const
 
 void attn_merge2(const float* pa, const float* pb, const float* sink, int M, bf16* o, float* o32, cudaStream_t s) {
   if (M <= 0) return;
-  k_merge2<<<dim3(M, 8), 256, 0, s>>>(pa, pb, sink, o, o32);
+  if (p380::on(M)) p380::launch(k_merge2<true>, dim3(M, 8), dim3(256), 0, s, pa, pb, sink, o, o32);
+  else k_merge2<false><<<dim3(M, 8), 256, 0, s>>>(pa, pb, sink, o, o32);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -821,7 +838,11 @@ void attn_out(const bf16* o, const AttnWkvb& w, const bf16* gate, int ldg, int M
   if (M <= 0) return;
   const int H = w.heads;
   const long xm = (long)H * kKvLora;
-  if (M <= 16)
+  if (p380::on(M)) {  // P380
+    auto k = M <= 16 ? k_bmm<16, 1, true> : k_bmm<64, 1, true>;
+    p380::launch(k, dim3(H, kVDim / 64, 1), dim3(128), 0, s, o, xm, kKvLora, w.uv_hi, w.uv_lo, kVDim, kKvLora, M, y,
+                 ldy, kVDim, gate, ldg, nullptr, 0.f);
+  } else if (M <= 16)
     k_bmm<16, 1><<<dim3(H, kVDim / 64, 1), 128, 0, s>>>(o, xm, kKvLora, w.uv_hi, w.uv_lo, kVDim, kKvLora, M, y, ldy,
                                                         kVDim, gate, ldg, nullptr, 0.f);
   else
@@ -832,7 +853,8 @@ void attn_out(const bf16* o, const AttnWkvb& w, const bf16* gate, int ldg, int M
 
 void attn_ring_store(const bf16* krow, const AttnRow* rows, int M, AttnCache c, cudaStream_t s) {
   if (M <= 0) return;
-  k_ring_store<<<M, kKvRow * 2 / 16, 0, s>>>(krow, rows, c);
+  if (p380::on(M)) p380::launch(k_ring_store<true>, dim3(M), dim3(kKvRow * 2 / 16), 0, s, krow, rows, c);
+  else k_ring_store<false><<<M, kKvRow * 2 / 16, 0, s>>>(krow, rows, c);
   CUDA_CHECK(cudaGetLastError());
 }
 

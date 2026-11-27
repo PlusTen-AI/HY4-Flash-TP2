@@ -32,8 +32,8 @@ ap.add_argument("--rank", type=int, required=True)
 ap.add_argument("--head-ip", required=True)
 ap.add_argument("--port", type=int, default=29611)
 ap.add_argument("--reserve", type=float, default=15.0)
-ap.add_argument("--ab", default="", help="a patch name: first, wall ms of each --rows width with it off / on, in two "
-                "alternating rounds (A B … A B …)")
+ap.add_argument("--ab", default="", help="a patch name (or a comma list, switched together): first, wall ms of each "
+                "--rows width with it off / on, in two alternating rounds (A B … A B …)")
 ap.add_argument("--ab-env", default="", help="VAR=v1/v2/…: the 'on' runs once per value of VAR")
 a = ap.parse_args()
 R0 = a.rank == 0
@@ -110,21 +110,25 @@ E.step(ids[P:P + 1], [P], [0], [0, 1], True)  # warm
 if a.ab:  # --ab: the patch off vs on (each value of --ab-env), wall only
     var, vals = a.ab_env.split("=", 1) if a.ab_env else ("", "")
     vals = vals.split("/") if var else [""]
-    was = E.patch_on(a.ab)
+    abp = a.ab.split(",")
+    was = [E.patch_on(p) for p in abp]
     for n in ROWS:
         res = collections.OrderedDict()
         for _ in range(2):
-            E.patch(a.ab, False)
+            for p in abp:
+                E.patch(p, False)
             res.setdefault("off", []).append(timed(verify(n), a.reps))
             for v in vals:
                 if var:
                     os.environ[var] = v
-                E.patch(a.ab, True)
+                for p in abp:
+                    E.patch(p, True)
                 res.setdefault(f"on {v}".strip(), []).append(timed(verify(n), a.reps))
         say(f"[ab] verify {n} row{'s' if n > 1 else ''} @ {P}, {a.ab} " +
             " · ".join(f"{k} {statistics.median(x):.2f} ({'/'.join(f'{y:.2f}' for y in x)})" for k, x in res.items()) +
             " ms")
-    E.patch(a.ab, was)
+    for p, w in zip(abp, was):
+        E.patch(p, w)
 for n in ROWS:
     w = timed(verify(n), a.reps)
     g = staged(verify(n), max(2, a.reps // 2))

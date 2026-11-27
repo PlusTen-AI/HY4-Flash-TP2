@@ -314,7 +314,7 @@ class Engine {
 
   // ---- step speed patches (model.cc; patches.def P201–P205) -------------------------------------------------------
   // the step's device work after the inputs are on the device (embed … the logits all-gather): eager or captured
-  void forward(int M, int B, int R, int max_pos);
+  void forward(int M, int B, int R, int max_pos, int L0 = 0, int L1 = kLayers);  // (P383: layers L0 … L1 − 1)
   void run_graph(int M, int B, int R, int max_pos);  // P201 (below)
   // P260 pf_lanes (model.cc): a one-sequence prefill step in lanes, its collectives asynchronous (P075 tickets)
   static constexpr int kPfMaxLanes = 8;
@@ -325,17 +325,20 @@ class Engine {
   // side streams: work of a decode / verify step (M ≤ 64: no EXL3 workspace) independent of the main chain on s_ —
   // s2_ the attention / shared-expert pieces, s3_ the early Engram work. side_fork(t): t waits for what s_ queued so
   // far; side_mark(t, k): event k at t's end; side_wait(k): s_ waits for event k (0 q576, 1 gate, 2 shared expert,
-  // 3 + e Engram layer e, 7 kv_a, 8 router); s4_ P206 / P207's short pieces. Each event is waited for before it is
-  // recorded again.
-  cudaStream_t s2_ = nullptr, s3_ = nullptr, s4_ = nullptr;
+  // 3 + e Engram layer e, 7 kv_a, 8 router, 9 P381's IndexPool proj + pool, 10 its SWA ring store); s4_ P206 / P207's
+  // short pieces, s6_ P381's. Each event is waited for before it is recorded again.
+  cudaStream_t s2_ = nullptr, s3_ = nullptr, s4_ = nullptr, s6_ = nullptr;
   void *xws2_ = nullptr, *xws4_ = nullptr;  // s2_'s / s4_'s EXL3 workspaces (xws_side_ bytes: M ≤ 64)
   size_t xws_side_ = 0;
-  cudaEvent_t ev_fork_ = nullptr, ev_side_[9] = {};
+  cudaEvent_t ev_fork_ = nullptr, ev_side_[11] = {};
   void side_fork(cudaStream_t t);
   void side_mark(cudaStream_t t, int k);
   void side_wait(int k);
   bool side_attn_ = false, side_ffn_ = false, eng_early_ = false;  // this step's P203 / P204 / P205
   bool side_route_ = false, side_kva_ = false;                      // P206 / P207
+  bool side_dec_ = false;                                           // P381 dec_side
+  bool eng_joined_ = false;  // P383: s3_'s Engram work joined at the end of the step graph's first part
+  int part_L1_ = kLayers;    // P383: the end of the part forward() makes (no P350 prefetch across a part's end)
   // P350 l2pf: paced L2 prefetches of the coming weights on s5_ in the collective windows (l2pf(): fork from s_ before
   // the collective; s_ joins s5_ once at the forward's end); l2pf_mb_ the window budgets (HY4_L2PF), pf_L_ the layer
   cudaStream_t s5_ = nullptr;
@@ -360,6 +363,7 @@ class Engine {
   struct GraphEnt {
     std::vector<long> key;
     cudaGraphExec_t exec = nullptr;
+    std::vector<cudaGraphExec_t> more;  // P383 graph_split: the step's later parts (launched after exec)
     long used = 0;
     bool made = false;  // false: seen once (ran eagerly)
   };

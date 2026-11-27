@@ -689,6 +689,21 @@ def p330_check(c, q8, wq, seqs, max_pos, label, ws_rows=None):
     ok &= same(f"P330 {label}: candidate lists vs base", out[1], out[0])
     ok &= same(f"P332 {label}: candidate lists vs base", out[2], out[0])
     ok &= same(f"P330 {label}: candidate lists at sample stride 32 vs base", out[3], out[0])
+    # P421 idx_score3: the same kernel's leaner epilogue — scores, and the three selection paths that use it
+    m.set_patch("idx_score3", True)
+    L2 = torch.full((M, ldl), float("nan"), device=dev)
+    m.score2_into(q8, wq, seqs, 0, M, max_pos, c["pool"], c["tail"], c["rank"], c["nrank"], L2)
+    ok &= same(f"P421 {label}: scores vs base", torch.nan_to_num(L2, nan=7.0), torch.nan_to_num(L0, nan=7.0))
+    for on, tag in ((True, "P330 + P421"), (2, "P332 + P421"), (3, "P330 + P421 at stride 32")):
+        m.set_patch("idx_pf_sel", on is True or on == 3)
+        m.set_patch("idx_score_pf", on == 2)
+        m.p330_st(32 if on == 3 else 0, 0, 2048)
+        cand = torch.full((M, 512, 2), -7, dtype=torch.int32, device=dev)
+        m.select(q8, wq, seqs, max_pos, c["pool"], c["tail"], c["rank"], c["nrank"], cand, ws)
+        ok &= same(f"{tag} {label}: candidate lists vs base", cand, out[0])
+    m.set_patch("idx_score3", False)
+    m.set_patch("idx_pf_sel", False)
+    m.set_patch("idx_score_pf", False)
     m.p330_st(0, 0, 0)
     return ok
 
