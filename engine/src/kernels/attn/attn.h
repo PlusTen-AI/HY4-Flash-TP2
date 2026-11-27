@@ -109,6 +109,9 @@ void attn_q_absorb(const bf16* q, const AttnWkvb& w, const AttnRow* rows, int M,
 // default). With bf16 P the rounding of p = e^(s − m) depends on each chunk's max m, so differently cut key sets (the
 // DSA split vs one rank) agree only to the bf16-P level (~1e-3 rel); exact_p brings that to fp32 order. 2× P·V MMAs.
 size_t attn_core_ws_bytes(int M, int nh, int ld);
+// The engine marks a decode / verify step (each sequence a few rows): attn_core then keeps the decode bits at any M (no
+// prefill-rule P520 at M ≥ 65). Unmarked, M ≥ 65 is a prefill chunk. Host state, read when a call is issued.
+void attn_dec_step(bool on);
 void attn_core(const bf16* q576, int H, int h0, int nh, const float* sink, const int* list, int ld, const bf16* krow,
                const AttnRow* rows, int M, AttnCache c, bf16* o, float* o32, float* part, void* ws, cudaStream_t s,
                bool exact_p = false);

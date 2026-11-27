@@ -32,6 +32,10 @@ namespace hy4 {
 void chk_stage(cudaStream_t s, const char* what, int line);  // model.cc
 void chk_begin(cudaStream_t s);
 int sync_mode();  // model.cc
+// P590 draft_bf16 (dfly_bf16.cc)
+void dfly_bf16_load(const std::vector<std::pair<const Exl3Mat*, std::string>>& mats, const std::string& model_dir,
+                    int rank);
+void dfly_bf16_scope(bool on);
 #define CHK(what) chk_stage(s_, what, 4096 + __LINE__)
 
 namespace {
@@ -365,6 +369,9 @@ void Engine::dfly_load_head() {
 void Engine::dfly_forward(const std::vector<SpecSeq*>& seqs) {
   Dfly& d = *dfl_;
   const int B = int(seqs.size()), M = kDflyBlock * B;
+  // a drafting is a decode-kind step (model.cc step()): decode-bit kernels at any B (drafts batch-invariant)
+  attn_dec_step(true);
+  exl3_dec_step(true);
   chk_begin(s_);
   // P250 prob_draft: the drafts of a sampling sequence are drawn from q with its own sampling (else: argmax)
   const bool pon = patch::on(patch::prob_draft);
@@ -430,7 +437,22 @@ void Engine::dfly_forward(const std::vector<SpecSeq*>& seqs) {
   // synchronize: those time s_ alone) — the 5 layers' key lists at the start; a layer's attention gate projection under
   // q_a … the core and its partial gather, kv_a beside q_a, MLP up beside gate; a correction's up beside its gate.
   // Same kernels on the same inputs (own EXL3 workspaces): same bits.
-  const bool side = patch::on(patch::draft_side) && !sync_mode();
+  // P590 draft_bf16: the linears' bf16 twins (dfly_bf16.cc's exl3_linear hook) — the base path below (no trellis reads)
+  const bool bf = patch::on(patch::draft_bf16);
+  if (bf) {
+    std::vector<std::pair<const Exl3Mat*, std::string>> m{{&d.eh, "mtp_fusion.eh_proj"},
+      {&d.hg, "hidden_correction.gate_proj"}, {&d.hu, "hidden_correction.up_proj"}, {&d.hd, "hidden_correction.down_proj"}};
+    for (int l = 0; l < kDflyLayers; l++) {
+      const DflyLayer& y = d.L[l];
+      const std::string p = std::to_string(l) + ".";
+      m.insert(m.end(), {{&y.a.qa, p + "self_attn.q_a_proj"}, {&y.a.kva, p + "self_attn.kv_a_proj_with_mqa"},
+                         {&y.a.qb, p + "self_attn.q_b_proj"}, {&y.a.gate, p + "self_attn.linear_gate"},
+                         {&y.a.o, p + "self_attn.o_proj"}, {&y.gate, p + "mlp.gate_proj"}, {&y.up, p + "mlp.up_proj"},
+                         {&y.down, p + "mlp.down_proj"}});
+    }
+    dfly_bf16_load(m, c_.model_dir, c_.rank);
+  }
+  const bool side = patch::on(patch::draft_side) && !sync_mode() && !bf;
   // P391 draft_rows (one sequence): its block / hidden rows read and written in place — no row gathers or row copies
   const bool rows1 = patch::on(patch::draft_rows) && B == 1;
   const bool qdir = rows1 && any && !sub && !subq;  // P391: a drawn sequence's rows gathered into its q rows
@@ -443,7 +465,7 @@ void Engine::dfly_forward(const std::vector<SpecSeq*>& seqs) {
   // gate / up (P395: their embedding half) + down, before its all-reduce the head's first wave, before a layer's MLP
   // all-reduce the next layer's q_a / kv_a / q_b (the last layer: P395's hidden half or the first correction).
   // HY4_DFLY_L2PF "c,h,a MiB[,GB/s]" (',' or ':'; default 12,4,6,230; read each drafting). Loads only: same bits.
-  const bool pf = patch::on(patch::draft_l2pf) && !sync_mode();
+  const bool pf = patch::on(patch::draft_l2pf) && !sync_mode() && !bf;
   double pfc[4] = {12, 4, 6, 230};
   if (pf) {
     const char* e = std::getenv("HY4_DFLY_L2PF");
@@ -458,7 +480,9 @@ void Engine::dfly_forward(const std::vector<SpecSeq*>& seqs) {
       }
     }
   }
-  const bool hpre = patch::on(patch::draft_hpre) && B <= 8 && dhead_groups_of(d.hg) % 2 == 0 &&
+  // (P532 draft_hpre16: also B > 8 — the step's embedding-half groups in launches of ≤ 8 rows)
+  const bool hpre = !bf && patch::on(patch::draft_hpre) && (B <= 8 || patch::on(patch::draft_hpre16)) &&
+                    dhead_groups_of(d.hg) % 2 == 0 &&
                     dhead_groups_of(d.hu) == dhead_groups_of(d.hg) && d.hg.in / dhead_groups_of(d.hg) <= 1536;
   auto fork = [&](cudaStream_t t) {  // t waits for what s_ queued so far
     CUDA_CHECK(cudaEventRecord(d.fe[0], s_));
@@ -632,7 +656,9 @@ void Engine::dfly_forward(const std::vector<SpecSeq*>& seqs) {
                                      cudaMemcpyDeviceToDevice, s_));
       }
       if (hpre) {  // P395: the embedding half's groups (gate and up in one launch), every group summed in order
-        dhead_groups(d.hg, &d.hu, d.z, B, 2 * kHidden, hh, 2 * hh, d.zgs, d.zus, B, 0, s_);
+        for (int r0 = 0; r0 < B; r0 += 8)  // (P532: 8 rows a launch, the kernel's limit)
+          dhead_groups(d.hg, &d.hu, d.z + size_t(r0) * 2 * kHidden, std::min(8, B - r0), 2 * kHidden, hh, 2 * hh, d.zgs,
+                       d.zus, B, r0, s_);
         dhead_gfinish(d.hg, &d.hu, d.zgp, d.zup, kDflyLayers * B, s * B, hh, d.zgs, d.zus, B, B, d.hgo, d.huo, s_);
       } else if (side) {  // P390: up beside gate
         fork(d.ss[0]);
@@ -685,6 +711,7 @@ void Engine::dfly_forward(const std::vector<SpecSeq*>& seqs) {
     }
     if (pf_out) join(d.ss[2], 4);  // (P396: the capture's prefetches end in s_)
   };
+  dfly_bf16_scope(bf);  // (P590: the hook while the drafting is queued / captured)
   if (gv && !sub && !sync_mode()) {  // P251: one graph per (B, P250 rows, patches); the first call of a key eagerly
     const char* pe = pf ? std::getenv("HY4_DFLY_L2PF") : nullptr;  // (P396's budgets are baked into the graph)
     const long pid = long(std::hash<std::string>{}(patch::active() + (pe ? pe : "")));
@@ -720,6 +747,7 @@ void Engine::dfly_forward(const std::vector<SpecSeq*>& seqs) {
   } else {
     work();
   }
+  dfly_bf16_scope(false);
   std::vector<int> dr(size_t(kDflyLayers) * B);
   std::vector<uint16_t> hh(d.cw.empty() ? 0 : size_t(kDflyLayers) * B * kHidden);
   CUDA_CHECK(cudaMemcpyAsync(dr.data(), d.drafts, dr.size() * 4, cudaMemcpyDeviceToHost, s_));

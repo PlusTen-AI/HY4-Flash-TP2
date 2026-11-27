@@ -2,6 +2,7 @@
 #include "kernels/attn/attn.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -695,6 +696,11 @@ int smem_max() {
 #include "kernels/attn/p290_core_dec.cuh"  // P290 attn_dec
 #include "kernels/attn/p520_core_pf.cuh"  // P520 attn_pf3
 #include "kernels/attn/p291_kvb12.cuh"  // P291 attn_kvb12
+#include "kernels/attn/p561_core_mrow.cuh"  // P561 attn_mrow
+
+bool g_dec_step = false;  // attn_dec_step
+// P561's workspace area: after the decode path's partials at the longest list
+constexpr size_t kMrowOff = kCtrBytes + (size_t)kDecCtas * kMaxCh * kAttnSlab * 4;
 
 }  // namespace
 
@@ -783,11 +789,16 @@ void attn_q_absorb(const bf16* q, const AttnWkvb& w, const AttnRow* rows, int M,
   CUDA_CHECK(cudaGetLastError());
 }
 
+void attn_dec_step(bool on) { g_dec_step = on; }
+
 size_t attn_core_ws_bytes(int M, int nh, int ld) {
   (void)M;
   const int nch = cdiv(ld > 0 ? ld : kWindow, kAttnChunk);
-  (void)nh;
-  return kCtrBytes + (size_t)kDecCtas * nch * kAttnSlab * 4;
+  const size_t b = kCtrBytes + (size_t)kDecCtas * nch * kAttnSlab * 4;
+  // P561's area at the longest list's offset — whatever the patch's state now: it may be switched on after the
+  // workspace was allocated (HY4_PATCHES-like toggles at run time), and its kernels write there unchecked
+  if (ld < kAttnMaxList) return b;
+  return kMrowOff + p561::ws_bytes(nh, ld);
 }
 
 void attn_core(const bf16* q576, int H, int h0, int nh, const float* sink, const int* list, int ld, const bf16* krow,
@@ -813,12 +824,15 @@ void attn_core(const bf16* q576, int H, int h0, int nh, const float* sink, const
     attr = true;
   }
   const int rs = M * P.nhs;
-  if (rs < kDecCtas) {
+  const bool dec = M <= 64 || g_dec_step;  // decode bits (M ≥ 65 outside a decode step: a prefill chunk)
+  if (dec && ws && patch::on(patch::attn_mrow) && M <= 128 &&  // P561
+      p561::run(P, exact_p, reinterpret_cast<float*>(static_cast<uint8_t*>(ws) + kMrowOff), s)) {
+  } else if (rs < kDecCtas) {
     if (!ws) qlog::fail("attn", "core: no workspace");
     if (patch::on(patch::attn_dec) && p290::run(P, rs, exact_p, s)) {
     } else if (exact_p) k_core<true, true><<<rs * P.nch, kT, smem, s>>>(P);
     else k_core<true, false><<<rs * P.nch, kT, smem, s>>>(P);
-  } else if (!(M >= 65 && patch::on(patch::attn_pf3) && p520::run(P, rs, exact_p, s)) &&  // P520 (prefill rule)
+  } else if (!(!dec && patch::on(patch::attn_pf3) && p520::run(P, rs, exact_p, s)) &&  // P520 (prefill rule)
              !(patch::on(patch::attn_pf2) && p280::run(P, rs, exact_p, s)) &&
              !(patch::on(patch::attn_core_pf) && p184::run(P, rs, exact_p, s))) {
     if (exact_p) k_core<false, true><<<rs, kT, smem, s>>>(P);

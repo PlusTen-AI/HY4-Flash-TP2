@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <mutex>
+#include <type_traits>
 
 #include "core/log.h"
 #include "kernels/exl3/exl3.h"
@@ -270,6 +271,8 @@ size_t nocl_bytes(const Exl3Mat& w, int M) {
 
 #include "kernels/exl3/p400_pair.cuh"  // P400 exl3_pair, P401 exl3_epi (p400::), same chain
 #include "kernels/exl3/p470_w2.cuh"    // P470 exl3_w2 (w2::), same chain
+#include "kernels/exl3/p540_mid.cuh"   // P540 exl3_mid (mid::), same chain
+#include "kernels/exl3/p543_fr.cuh"    // P543 / P544 (fr::): P540's mid kernel with the rotation in its prologue
 
 namespace hy4 {
 namespace {
@@ -346,9 +349,109 @@ void rotate(const Exl3Mat& w, const XT* x, int M, int ldx, half* xh, cudaStream_
   CUDA_CHECK(cudaGetLastError());
 }
 
+}  // namespace
+}  // namespace hy4
+
+#include "kernels/exl3/p545_tk.cuh"  // P545 (tk::): the tiled 128-row kernel split by k groups, partials + finish
+
+namespace hy4 {
+namespace {
+
+bool g_dec_step = false;  // exl3_dec_step: every call runs the decode chain's kernels (else M > 64: prefill kernels)
+int g_mid_force = 0;      // exl3_mid_variant (tests)
+
+// P540: the kernel of a decode-step call of 17 … 128 rows (shape and M only; every variant is the decode chain, so the
+// choice changes no bits): 1 mid (p540_mid.cuh: K-split CTAs, row blocks, partials + finish), 2 P320's 64-row
+// kernel, 3 the tiled 128-row kernel — the fastest of the three per shape class (test_exl3_mid.py --bench; only
+// out < 4096 may take 1: exl3_ws_bytes sizes its partials by that)
+int mid_variant(const Exl3Mat& w, int M) {
+  if (g_mid_force) return g_mid_force == 4 && !tk::fits(w) ? 1 : g_mid_force;
+  if (w.out >= 4096) return M > 4 * kExl3Fused && w.out >= 6144 ? 3 : 2;
+  if (w.out <= 1536 && M > 32 && patch::on(patch::exl3_mid_tk) && tk::fits(w)) return 4;  // P545
+  return M > 4 * kExl3Fused && w.out > 1536 ? 2 : 1;
+}
+// P543: the mid kernel's call with the rotation in its prologue (≤ 32 rows, outputs of ≤ 768 or 1536 columns:
+// measured faster there; slower above 32 rows and for q_a / o / dense down)
+bool use_fr(const Exl3Mat& w, int M) {
+  return patch::on(patch::exl3_mid_fr) && M <= 32 && (w.out <= 768 || w.out == 1536) &&
+         w.in / 16 / exl3_split(w.in, w.out) * 512 <= fr::kMaxSmem;
+}
+// P544: this call of a P400 / P401 entry point runs the mid kernel (17 … 128 rows of a decode-chain call, its shape)
+bool mid_ok(const Exl3Mat& w, int M, const void* ws) {
+  return ws && M > kNoclRows && M <= mid::kMaxRows && (M <= 4 * kExl3Fused || g_dec_step) &&
+         patch::on(patch::exl3_mid) && patch::on(patch::exl3_mid_pair) &&
+         (mid_variant(w, M) == 1 || mid_variant(w, M) == 4) &&
+         exl3_split(w.in, w.out) > 1;
+}
+template <class F>
+void by_k(int K, F f) {  // f(std::integral_constant<int, K>)
+  if (K == 4) f(std::integral_constant<int, 4>{});
+  else if (K == 5) f(std::integral_constant<int, 5>{});
+  else if (K == 6) f(std::integral_constant<int, 6>{});
+  else if (K == 7) f(std::integral_constant<int, 7>{});
+  else f(std::integral_constant<int, 8>{});
+}
+// P544 pair (ws: P543 the partials z0, z1; else xf0, xf1, z0, z1); z0 / z1 / S returned for the finish
+bool mid_pair(const Exl3Mat& a, const Exl3Mat& b, const bf16* x, int M, int ldx, void* ws, float*& z0, float*& z1,
+              int& S, cudaStream_t st) {
+  if (!mid_ok(a, M, ws) || !mid_ok(b, M, ws) || a.in != b.in || a.K != b.K ||
+      exl3_split(a.in, a.out) != exl3_split(b.in, b.out))
+    return false;
+  check(a), check(b);
+  S = exl3_split(a.in, a.out);
+  const int na = a.out / 128 * S, nb = b.out / 128 * S;
+  if (use_fr(a, M) && use_fr(b, M)) {
+    z0 = static_cast<float*>(ws), z1 = z0 + size_t(S) * M * a.out;
+    const fr::A1 a0 = fr::make(a, x, M, ldx, z0, nb), a1 = fr::make(b, x, M, ldx, z1, na);
+    by_k(a.K, [&](auto k) { fr::launch2<decltype(k)::value>(a0, a1, st); });
+    return true;
+  }
+  char* p = static_cast<char*>(ws);
+  uint32_t* f0 = reinterpret_cast<uint32_t*>(p);
+  uint32_t* f1 = reinterpret_cast<uint32_t*>(p + mid::xf_bytes(a, M));
+  z0 = reinterpret_cast<float*>(p + mid::xf_bytes(a, M) + mid::xf_bytes(b, M)), z1 = z0 + size_t(S) * M * a.out;
+  if (mid_variant(a, M) == 4 && mid_variant(b, M) == 4) {  // P545 pair: xh0, xh1, z0, z1
+    const tk::KArgs k0 = tk::prep(a, reinterpret_cast<half*>(f0), M, z0), k1 = tk::prep(b, reinterpret_cast<half*>(f1), M, z1);
+    by_k(a.K, [&](auto k) { tk::launch2<decltype(k)::value>(a, b, x, ldx, k0, k1, st); });
+    return true;
+  }
+  mid::RArgs r0, r1;
+  mid::MArgs m0, m1;
+  mid::prep(a, x, M, ldx, f0, z0, r0, m0, nb);
+  mid::prep(b, x, M, ldx, f1, z1, r1, m1, na);
+  by_k(a.K, [&](auto k) { mid::launch<decltype(k)::value, bf16>(r0, m0, &r1, &m1, st); });
+  return true;
+}
+// P544 single (the _round / _acc_bf16 entry points): the GEMM of a mid-kernel call, partials returned for fin1
+bool mid_one(const Exl3Mat& w, const bf16* x, int M, int ldx, void* ws, FArgs& f, cudaStream_t st) {
+  if (!mid_ok(w, M, ws)) return false;
+  check(w);
+  if (use_fr(w, M)) {
+    const fr::A1 a = fr::make(w, x, M, ldx, static_cast<float*>(ws));
+    by_k(w.K, [&](auto k) { fr::launch1<decltype(k)::value, bf16>(a, st); });
+    f = fr::fargs(a);
+    return true;
+  }
+  if (mid_variant(w, M) == 4) {  // P545
+    tk::KArgs a;
+    by_k(w.K, [&](auto k) { a = tk::run_gemm<decltype(k)::value, bf16>(w, x, M, ldx, st, ws); });
+    f = FArgs{};
+    f.svh = w.svh, f.M = M, f.out = w.out, f.S = a.S, f.z = a.z;
+    return true;
+  }
+  mid::RArgs r;
+  mid::MArgs a;
+  mid::prep(w, x, M, ldx, static_cast<uint32_t*>(ws),
+            reinterpret_cast<float*>(static_cast<char*>(ws) + mid::xf_bytes(w, M)), r, a);
+  by_k(w.K, [&](auto k) { mid::launch<decltype(k)::value, bf16>(r, a, nullptr, nullptr, st); });
+  f = FArgs{};
+  f.svh = w.svh, f.M = M, f.out = w.out, f.S = a.S, f.z = a.z;
+  return true;
+}
+
 template <int K, class XT, int OUT>
 void run_k(const Exl3Mat& w, const XT* x, int M, int ldx, void* y, cudaStream_t st, void* ws) {
-  if (ws && M > 4 * kExl3Fused) {
+  if (ws && M > 4 * kExl3Fused && !g_dec_step) {
     if (patch::on(patch::exl3_pf2) && pf2::takes(w)) {  // P510 (wide shapes): 64-k chains summed in fp32 (p510_pf2.cuh)
       pf2::run<K, XT, OUT>(w, x, M, ldx, y, st, ws);
       return;
@@ -359,6 +462,24 @@ void run_k(const Exl3Mat& w, const XT* x, int M, int ldx, void* y, cudaStream_t 
     }
     rotate(w, x, M, ldx, static_cast<half*>(ws), st);
     tiled::launch<K, OUT>(w, static_cast<const half*>(ws), M, y, st);
+  } else if (ws && mid::fits(w, M) && patch::on(patch::exl3_mid)) {  // P540 (17 … 128 rows), same chain
+    const int v = mid_variant(w, M);
+    if (v == 4 && tk::fits(w)) {  // P545
+      tk::run<K, XT, OUT>(w, x, M, ldx, y, st, ws);
+    } else if (v == 2) {
+      pf::run<K, XT, OUT>(w, x, M, ldx, y, st, ws);
+    } else if (v == 3) {
+      rotate(w, x, M, ldx, static_cast<half*>(ws), st);
+      tiled::launch<K, OUT>(w, static_cast<const half*>(ws), M, y, st);
+    } else {
+      const fr::A1 a = use_fr(w, M) ? fr::make(w, x, M, ldx, static_cast<float*>(ws)) : fr::A1{};
+      if (a.mtc) {  // P543
+        fr::launch1<K, XT>(a, st);
+        fr::finish<OUT>(a, y, st);
+      } else {
+        mid::run<K, XT, OUT>(w, x, M, ldx, y, st, ws);
+      }
+    }
   } else {
     launch_fused<K, XT, OUT>(w, x, M, ldx, y, st, ws);
   }
@@ -389,8 +510,15 @@ int exl3_split(int in, int out) {
 
 size_t exl3_ws_bytes(const Exl3Mat& w, int M) {
   const size_t tiled = M > 4 * kExl3Fused ? size_t(M) * w.in * sizeof(half) : 0;
-  return std::max(tiled, nocl_bytes(w, std::min(M, kNoclRows)));  // P185's partials at any M ≤ this M
+  // P185's partials at any M ≤ this M; P540's A fragments (M ≤ 128)
+  // (P540's partials only for shapes its table may give the mid kernel (out < 4096) or P545 (out ≤ 8192))
+  return std::max({tiled, nocl_bytes(w, std::min(M, kNoclRows)), mid::ws_bytes(w, M, w.out <= 8192 || g_mid_force)});
 }
+
+void exl3_dec_step(bool on) { g_dec_step = on; }
+void exl3_mid_variant(int v) { g_mid_force = v; }
+static Exl3Hook g_hook = nullptr;  // (P590)
+void exl3_set_hook(Exl3Hook h) { g_hook = h; }
 
 void exl3_linear(const Exl3Mat& w, const bf16* x, int M, int ldx, float* y, cudaStream_t s, void* ws) {
   run<bf16, kF32>(w, x, M, ldx, y, s, ws);
@@ -399,6 +527,7 @@ void exl3_linear(const Exl3Mat& w, const float* x, int M, int ldx, float* y, cud
   run<float, kF32>(w, x, M, ldx, y, s, ws);
 }
 void exl3_linear(const Exl3Mat& w, const bf16* x, int M, int ldx, bf16* y, cudaStream_t s, void* ws) {
+  if (g_hook && g_hook(w, x, M, ldx, y, s)) return;  // (P590 draft_bf16: a bf16 twin)
   run<bf16, kBF16>(w, x, M, ldx, y, s, ws);
 }
 void exl3_linear(const Exl3Mat& w, const float* x, int M, int ldx, bf16* y, cudaStream_t s, void* ws) {
@@ -433,12 +562,23 @@ void exl3_reconstruct(const Exl3Mat& w, half* wp, cudaStream_t s, int how) {
 }
 
 size_t exl3_ws_bytes2(const Exl3Mat& a, const Exl3Mat& b, int M) {
-  return nocl_bytes(a, std::min(M, kNoclRows)) + nocl_bytes(b, std::min(M, kNoclRows));
+  const int m = std::min(M, mid::kMaxRows);  // P544's pair partials at 17 … 128 rows
+  const size_t pair = M > kNoclRows ? mid::xf_bytes(a, m) + mid::xf_bytes(b, m) +
+                                          size_t(exl3_split(a.in, a.out)) * m * (a.out + b.out) * sizeof(float)
+                                    : 0;
+  return std::max(pair, nocl_bytes(a, std::min(M, kNoclRows)) + nocl_bytes(b, std::min(M, kNoclRows)));
 }
 
 // P400 / P401 (p400_pair.cuh): false = not taken, nothing launched
 bool exl3_linear2(const Exl3Mat& a, const Exl3Mat& b, const bf16* x, int M, int ldx, bf16* ya, bf16* yb,
                   cudaStream_t s, void* ws) {
+  float *q0, *q1;
+  int S0;
+  if (mid_pair(a, b, x, M, ldx, ws, q0, q1, S0, s)) {  // P544
+    p400::finish2<false>(p400::F2{q0, q1, a.svh, b.svh, ya, yb, M, a.out, b.out, a.out / 128}, S0,
+                         a.out / 128 + b.out / 128, s);
+    return true;
+  }
   if (!patch::on(patch::exl3_pair) || !p400::fits(a, M, ws) || !p400::fits(b, M, ws) || a.in != b.in) return false;
   const int S = exl3_split(a.in, a.out);
   if (exl3_split(b.in, b.out) != S) return false;
@@ -454,6 +594,13 @@ bool exl3_linear2(const Exl3Mat& a, const Exl3Mat& b, const bf16* x, int M, int 
 }
 bool exl3_linear2_silu(const Exl3Mat& gate, const Exl3Mat& up, const bf16* x, int M, int ldx, bf16* act,
                        cudaStream_t s, void* ws) {
+  float *q0, *q1;
+  int S0;
+  if (gate.out == up.out && mid_pair(gate, up, x, M, ldx, ws, q0, q1, S0, s)) {  // P544
+    p400::finish2<true>(p400::F2{q0, q1, gate.svh, up.svh, act, nullptr, M, gate.out, up.out, gate.out / 128}, S0,
+                        gate.out / 128, s);
+    return true;
+  }
   if (!patch::on(patch::exl3_pair) || !patch::on(patch::exl3_epi) || !p400::fits(gate, M, ws) ||
       !p400::fits(up, M, ws) || gate.in != up.in || gate.out != up.out)
     return false;
@@ -469,6 +616,11 @@ bool exl3_linear2_silu(const Exl3Mat& gate, const Exl3Mat& up, const bf16* x, in
   return true;
 }
 bool exl3_linear_round(const Exl3Mat& w, const bf16* x, int M, int ldx, float* y, cudaStream_t s, void* ws) {
+  FArgs f;
+  if (mid_one(w, x, M, ldx, ws, f, s)) {  // P544
+    p400::finish1<0>(f, y, nullptr, s);
+    return true;
+  }
   if (!patch::on(patch::exl3_epi) || !p400::fits(w, M, ws)) return false;
   check(w);
   const FArgs a = p400::args(w, x, M, ldx, static_cast<float*>(ws));
@@ -479,6 +631,11 @@ bool exl3_linear_round(const Exl3Mat& w, const bf16* x, int M, int ldx, float* y
 }
 bool exl3_linear_acc_bf16(const Exl3Mat& w, const bf16* x, int M, int ldx, float* y, bf16* yb, cudaStream_t s,
                           void* ws) {
+  FArgs f;
+  if (mid_one(w, x, M, ldx, ws, f, s)) {  // P544
+    p400::finish1<1>(f, y, yb, s);
+    return true;
+  }
   if (!patch::on(patch::exl3_epi) || !p400::fits(w, M, ws)) return false;
   check(w);
   const FArgs a = p400::args(w, x, M, ldx, static_cast<float*>(ws));
@@ -488,6 +645,6 @@ bool exl3_linear_acc_bf16(const Exl3Mat& w, const bf16* x, int M, int ldx, float
   return true;
 }
 
-void exl3_init() { tiled::init(), pf::init(), pf2::init(); }
+void exl3_init() { tiled::init(), pf::init(), pf2::init(), fr::init(); }
 
 }  // namespace hy4

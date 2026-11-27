@@ -13,15 +13,16 @@ worker_addr = ["10.0.0.2"]
 # link_port = 29650
 
 [paths]
-# Required. The downloaded checkpoint folder, the same path on both nodes.
-weights = "/home/user/models/ERNIE-5.5-Flash/ERNIE-5.5-Flash-Preview"
+# Required. The checkpoint folder, the same path on both nodes (./start.sh download [4.0|3.5|3.0] fills it).
+weights = "/home/user/models/Hy4-flash/Hy4-flash-EXL3-4bpw"
+# draft_head = ""                  # the DFly draft head file (empty: <weights>/../Hy4-flash-draft-head-EXL3/…k4.safetensors)
 
 # ---- Often changed: uncomment what you need (the values shown are the defaults) ----
 
 # [server]
 # port = 8888                       # HTTP port
 # api_key = ""                      # clients send "Authorization: Bearer <key>" for /v1/* (/health, /metrics stay open)
-# served_name = "baidu/ERNIE-5.5-Flash"   # the model name in the API
+# served_name = "tencent/Hy4-flash"   # the model name in the API
 # slots = 4                         # requests served at the same time
 # context = 1048576                 # tokens a request at most (prompt + output)
 # max_tokens = 131072               # reply tokens of a request that sends no max_tokens (0 = all the room left)
@@ -33,7 +34,7 @@ weights = "/home/user/models/ERNIE-5.5-Flash/ERNIE-5.5-Flash-Preview"
 # copy = true                       # copy drafts when a reply repeats text of its history (file rewrites, echoed code)
 
 # [thinking]
-# budget_low = 0                    # thinking-token budget per effort level (0 = none); a request's thinking_budget wins
-# budget_medium = 0
+# budget_low = 2048                 # thinking-token budget per effort level (0 = none); a request's thinking_budget wins
+# budget_medium = 8192
 # budget_high = 0
 # loop_guard = true                 # close a looping thinking once per reply

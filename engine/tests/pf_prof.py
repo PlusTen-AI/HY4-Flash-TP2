@@ -9,7 +9,8 @@ chunk at that position (rewound to it before every call, so its pages are there 
           group (layer kind / sublayer / collectives). Synchronizing every stage adds ~tens of µs a stage (~700 stages
           a chunk), so the parts sum above the wall time; wall − Σ(compute parts) bounds what overlap could hide.
 --variants off,2,4,4s (P260 pf_lanes A / B in one run): per shape the wall ms of each variant — off = the patch off,
-n = on with HY4_PF_LANES=n, ns = that + P261 pf_sp, +name / -name = that one patch on / off (the rest as loaded) — and the last row's logits compared bitwise with the first variant's; staged parts for the
+n = on with HY4_PF_LANES=n, ns = that + P261 pf_sp, +name / -name = that one patch on / off; the variants of a shape add up, each shape (and the fill
+chunks) from the loaded state — and the last row's logits compared bitwise with the first variant's; staged parts for the
 first variant only. --md <file>: also the tables as markdown. Rank 0 prints."""
 import argparse
 import collections
@@ -74,6 +75,20 @@ VAR = [v for v in a.variants.split(",") if v]
 
 PF_NEW = ["pf_lanes", "pf_sp", "moe_pf_gu", "moe_route_pf", "attn_pf2", "exl3_pf", "idx_pf_sel", "idx_proj_pf",
           "idx_score_pf"]  # session3's prefill patches
+
+
+# the loaded state (defaults / HY4_PATCHES, HY4_PF_LANES) of all the variants touch: every shape's variants start from
+# it and the fill chunks run with it (variants are cumulative within a shape only)
+LOADED = {x: E.patch_on(x) for x in ["pf_lanes", "pf_sp"] + PF_NEW + [v[1:] for v in VAR if v[0] in "+-"]}
+LANES_ENV = os.environ.get("HY4_PF_LANES")
+
+
+def loaded():
+    for x, on in LOADED.items():
+        E.patch(x, on)
+    os.environ.pop("HY4_PF_LANES", None)
+    if LANES_ENV is not None:
+        os.environ["HY4_PF_LANES"] = LANES_ENV
 
 
 def variant(v):  # off · n (P260, n lanes) · ns (P260 + P261 pf_sp) · old / new (session3's prefill patches off / on)
@@ -152,6 +167,8 @@ E.reset(0)
 hist, cold = 0, []
 results = []
 for P in AT:
+    if VAR:
+        loaded()  # (the fill chunks too)
     while hist < P:  # fresh chunks: new rows, new pages
         n = min(a.fill_rows, P - hist)
         cold.append((hist, n, wall(lambda: chunk(hist, n))))
@@ -164,6 +181,7 @@ for P in AT:
             chunk(P, N)
         if VAR:
             ws, ref = [], None
+            loaded()
             for v in VAR:
                 variant(v)
                 rewind(P)
@@ -175,6 +193,7 @@ for P in AT:
             say(f"[pf] {N} rows @ {P}: " + " · ".join(f"{v} {w:.1f} ms ({N / w * 1e3:.0f} tok/s, {sm})"
                                                        for v, w, sm in ws))
             md.append(f"| {P // 1024}K | {N} | " + " | ".join(f"{w:.0f} ({sm})" for v, w, sm in ws) + " |")
+            loaded()
             variant(VAR[0])
             if not a.staged:
                 continue

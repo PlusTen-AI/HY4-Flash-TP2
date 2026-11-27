@@ -53,7 +53,18 @@ holds verifies the tokens that followed that text there instead (engine spec_cop
 drawn as plain decoding draws it) — under the same caps; rounds shared by several requests are the rounds above. A
 copy that goes on makes no DFly drafts; the next DFly round drafts from the copy's verify row (spec_draft).
 /metrics' speculative counters (vLLM's names) are counted here: sequence-rounds that verified ≥ 1 draft, verified
-drafts (DFly's and copies), accepted ones; the rounds of the warm-up (before the scheduler) are not in them.
+drafts (DFly's and copies), accepted ones (emitted − 1); the rounds of the warm-up (before the scheduler) are not in
+them. What a DFly round verifies is the engine's choice (P250 prob_draft: a sampling sequence's drawn drafts all; P253
+draft_gate: cut where Π σ(conf) falls below the gate), so the verified drafts are the engine's own count (spec_stats'
+`verified` around the call) and the per-sequence split (for num_drafts) is the engine's rule redone here (_nver).
+Round cost on this thread (the GPU idles meanwhile; engine/tests/sched_round.py measures it at B = 4 / 8 / 16): one
+spec_round for all decoding sequences, per sequence the caps (an incremental loop guard: O(periods) a token, not a
+scan of its 256-token tail), the round's tokens into the replies. Tokens for the HTTP thread (Req.push) are held
+until just before the next long engine call (_flush), whose GIL release lets the HTTP thread do its token work while
+the GPU runs instead of between two rounds; the switch interval (GIL_SWITCH_S) bounds what a GIL handover can still
+take from this thread. While other requests decode, a prompt's chunk can be read in pieces of server.decode_chunk
+rows (each ≥ MIN_PIECE rows, inside the chunk the base reads — past the decode path's rows the prefill kernels give a
+row the same bits for any chunk size, the 11-28 rule), so the running replies wait one piece, not a whole chunk.
 
 Engine calls (the binding, engine/tests/bind/engine.cpp; through link.Mirror on rank 0 so rank 1 replays them —
 positional arguments only; `peek` = rank 0's engine itself for reads that change nothing):
@@ -77,13 +88,22 @@ positional arguments only; `peek` = rank 0's engine itself for reads that change
   kvguard: peek.kv_on / kv_total / kv_need / kv_held / kv_free, mem_free()."""
 import collections
 import math
+import os
 import queue
+import struct
+import sys
+import threading
 import time
 
 import qlog
 from copy_draft import MIN_COPY, Copier
 
 LOOP_SPAN, LOOP_PERIOD = 256, 8  # loop guard: the last 256 thinking tokens repeat a pattern of ≤ 8 tokens
+GIL_SWITCH_S = 0.0005  # Python's switch interval while the scheduler runs (default 5 ms: a GIL handover to the HTTP
+                       # thread could hold the next round back that long)
+PUSH_DELAY_S = 0.0002  # the pusher starts this long after a wake-up: the engine call has released the GIL by then
+MIN_PIECE = 512        # server.decode_chunk: a prompt piece has at least this many rows (well above the decode-path
+                       # rows, ≤ 128, so a piece runs the prefill kernels as the whole chunk does)
 
 
 # P230 verify_cost: confidence-logit bin width of the calibration, the labels the head's own σ(conf) (or, without the
@@ -228,6 +248,9 @@ class Req:
         # closed the thinking (if it did)
         self.thinking, self.budget, self.n_think, self.forced = False, None, 0, None
         self.tail = collections.deque(maxlen=LOOP_SPAN)
+        # runs[p]: how many thinking tokens in a row (ending at the newest) equal the one p before them — looping() /
+        # loop_room() from these are the module functions over the tail, without scanning it
+        self.runs = [0] * (LOOP_PERIOD + 1)
         # tool_choice required / named: force = the tokens to put right after </think> (thinking on),
         # prefix_out = the same tokens already appended to the prompt, emitted first (thinking off), stop_tok = end
         # the reply after this token (named, or parallel_tool_calls false)
@@ -237,16 +260,63 @@ class Req:
         self.reuse = "reset"
         self.error = None  # why the server refused it (sent to the client)
         self.cp, self.cp_nodraft = None, False  # P168: copy state (copy_draft.State); a copy went on: no DFly drafts
+        self.cend = None  # server.decode_chunk: the end of the prompt chunk being read in pieces
 
     @property
     def penalised(self):
         return self.pen != (1.0, 0.0, 0.0)
+
+    def think_tok(self, t):
+        """a thinking token into the loop guard's tail"""
+        tail, runs, n = self.tail, self.runs, len(self.tail)
+        for p in range(1, LOOP_PERIOD + 1):
+            runs[p] = runs[p] + 1 if p <= n and tail[-p] == t else 0
+        tail.append(t)
+
+    def looping(self):
+        """= looping(self.tail): the last LOOP_SPAN tokens are periodic with a period p ≤ LOOP_PERIOD (their
+        LOOP_SPAN − p pairs p apart all equal)"""
+        if len(self.tail) < LOOP_SPAN:
+            return False
+        r = self.runs
+        return any(r[p] >= LOOP_SPAN - p for p in range(1, LOOP_PERIOD + 1))
+
+    def loop_room(self):
+        """= loop_room(self.tail): the longest periodic suffix of the tail is p + runs[p] for its period p"""
+        n, r = len(self.tail), self.runs
+        return max(1, LOOP_SPAN - max(min(n, p + r[p]) for p in range(1, LOOP_PERIOD + 1)))
 
 
 class Slot:
     def __init__(self, i):
         self.i, self.hist, self.req, self.used = i, [], None, 0.0  # hist: the tokens the caches hold
         self.ck = {}  # P146: engine entry → (history position, pool chunks) of the slot's checkpoints
+
+
+def _f32(x):
+    """x rounded to float32 (past its range: ±inf)"""
+    try:
+        return struct.unpack("f", struct.pack("f", x))[0]
+    except OverflowError:
+        return math.copysign(math.inf, x)
+
+
+def _gate_k(conf, k, gate):
+    """P253: how many of the first k drafts the engine verifies — while Π_{j≤s} σ(conf_j) ≥ gate in float32 (dfly.cc
+    spec_round: pr *= 1.f / (1.f + std::exp(-conf)); compared in double, redone in float32 when close)"""
+    pr, g = 1.0, 0
+    for c in conf[:k]:
+        e = -c
+        pr *= 1.0 / (1.0 + math.exp(e)) if e < 700.0 else 0.0
+        if abs(pr - gate) <= 1e-5 * gate:  # near the gate: the engine's float32 chain exactly
+            q = 1.0
+            for cc in conf[:g + 1]:
+                q = _f32(q * _f32(1.0 / _f32(1.0 + _f32(math.exp(min(-cc, 700.0))))))
+            pr = q
+        if pr < gate:
+            break
+        g += 1
+    return g
 
 
 def _lcp(a, b):
@@ -266,8 +336,13 @@ class Scheduler:
 
     def __init__(self, eng, eos, slots, ctx, chunk, think_end=None, loop_guard=True, block=0, kv=None,
                  checkpoints=8, checkpoint_every=8192, prefill_marks=False, copy=False, copy_rows=64, copy_match=8,
-                 vcost=None):
+                 vcost=None, decode_chunk=0):
         self.eng, self.eos, self.ctx, self.chunk = eng, set(eos), ctx, chunk
+        # server.decode_chunk: prompt rows a prefill step reads while other requests decode (0: the whole chunk)
+        self.dchunk = max(MIN_PIECE, decode_chunk) if 0 < decode_chunk < chunk else 0
+        # (request, tokens, finish) for the HTTP thread, in order; pushed by the pusher thread while a long engine call
+        # runs (_flush), or here when the loop waits / returns
+        self._out, self._ev, self._lk, self._pusher = collections.deque(), threading.Event(), threading.Lock(), None
         self.kv = kv  # kvguard.KvGuard: pool admission and the memory watch (None: neither)
         self.think_end, self.loop_guard = think_end, loop_guard
         self.block = block  # DFly2: draft tokens per round (0 = plain decoding; the engine's dfly_init has run)
@@ -283,6 +358,19 @@ class Scheduler:
         self.marks = prefill_marks  # server.prefill_marks: each prefill chunk waited for, its end time kept
         if self.ck_n:
             self.eng.ckpt_init(self.ck_n)
+        # what a DFly round verifies (the engine's rule, for num_drafts): P250 prob_draft — a sampling sequence's
+        # drawn drafts all, the cap cutting the emitted tokens only; P253 draft_gate — up to where Π σ(conf) < the gate
+        # (the engine's HY4_DFLY_GATE, float32); the verified total is the engine's own count (spec_stats)
+        po = getattr(self.peek, "patch_on", lambda n: False)
+        self.pdraw = bool(block and po("prob_draft"))
+        self.gate = None
+        if block and po("draft_gate"):
+            try:
+                self.gate = _f32(float(os.environ.get("HY4_DFLY_GATE") or 0.25))
+            except ValueError:  # (the engine's atof: 0)
+                self.gate = 0.0
+        self.vstats = getattr(self.peek, "spec_stats", None)
+        self.vmiss = 0  # rounds whose verified drafts by _nver ≠ the engine's count (should stay 0)
         self.inbox = queue.Queue()
         self.waiting, self.running = [], []
         # running totals (also read by /metrics from the HTTP thread: plain int updates, no lock needed); drafts /
@@ -435,9 +523,20 @@ class Scheduler:
                 [r.seed for r in rs], ctrs, [r.pen[0] for r in rs], [r.pen[1] for r in rs], [r.pen[2] for r in rs])
 
     def _prefill_chunk(self, r):
+        """The next chunk of r's prompt: chunks of server.chunk rows from where it starts reading; with
+        server.decode_chunk, while other requests decode, a piece of one (MIN_PIECE ≤ rows, the chunk's rest ≥
+        MIN_PIECE) — checkpoints only at a chunk's end, so the same steps' worth as reading it whole"""
         s, P = r.slot, r.prompt
-        c0, c1 = r.pf, min(len(P), r.pf + self.chunk)
+        c0 = r.pf
+        if r.cend is None or r.cend <= c0:
+            r.cend = min(len(P), c0 + self.chunk)
+        c1 = r.cend
+        if self.dchunk and c1 - c0 > self.dchunk and any(x.state in ("decode", "inject") for x in self.running):
+            c1 = c0 + self.dchunk
+            if r.cend - c1 < MIN_PIECE:
+                c1 = r.cend
         n = c1 - c0
+        self._flush()
         if c1 < len(P):
             self.eng.fill(P[c0:c1], list(range(c0, c1)), [s.i], [0, n])
             if self.marks:  # this chunk finished (rank 0's GPU only; the steps are in lockstep), then its time
@@ -447,7 +546,7 @@ class Scheduler:
             r.pf = c1
             if self.copy:
                 self._copy_sync(s)
-            if self.ck_n and c1 - max((p for p, _ in s.ck.values()), default=0) >= self.ck_every:
+            if self.ck_n and c1 == r.cend and c1 - max((p for p, _ in s.ck.values()), default=0) >= self.ck_every:
                 self._ck_take(s)  # P146: every checkpoint_every prefill tokens
             return
         if self.block:  # DFly: a plain step (its logits row gathered), the first token and the first drafts from it
@@ -477,6 +576,7 @@ class Scheduler:
             x[2] += 1e3 * (t0 - self._prev[1])
             x[3] += 1
         pos = [len(r.slot.hist) for r in rs]
+        self._flush()
         toks = self.eng.run([r.last for r in rs], pos, [r.slot.i for r in rs], list(range(B + 1)),
                             *self._args(rs, [p + 1 for p in pos]))
         x = self.rstats.setdefault(B, [0, 0.0, 0.0, 0])
@@ -494,9 +594,9 @@ class Scheduler:
                 r.thinking = False
             else:
                 r.n_think += 1
-                r.tail.append(t)
+                r.think_tok(t)
                 why = ("budget" if r.budget is not None and r.n_think >= r.budget else
-                       "loop" if self.loop_guard and looping(r.tail) else None)
+                       "loop" if self.loop_guard and r.looping() else None)
                 if why and t not in self.eos:
                     t, r.thinking, r.forced = self.think_end, False, why
         return t
@@ -544,12 +644,20 @@ class Scheduler:
             if r.budget is not None:
                 cap = min(cap, max(1, r.budget - r.n_think))
             if self.loop_guard:
-                cap = min(cap, loop_room(r.tail))
+                cap = min(cap, r.loop_room())
         end = self.think_end if r.force and r.thinking else None
         for i, d in enumerate(drafts[:cap - 1]):
             if d in self.eos or d == r.stop_tok or d == end:
                 return i + 1
         return cap
+
+    def _nver(self, r, drafts, cap, conf):
+        """drafts the engine verifies for r this round (dfly.cc spec_round's rule): min(drafts, cap − 1) — P250: all of
+        a sampling sequence's drawn drafts —, then P253's gate on their confidences"""
+        k = len(drafts) if self.pdraw and r.temp > 0 else min(len(drafts), cap - 1)
+        if self.gate is not None and k > 0 and len(conf) >= k:
+            k = _gate_k(conf, k, self.gate)
+        return k
 
     def _count(self, verified, toks):
         """/metrics' speculative counters for one sequence's round (verified drafts, its emitted tokens: the accepted
@@ -577,25 +685,37 @@ class Scheduler:
                 r.cp_nodraft = False
             if nd:
                 self.eng.spec_draft([r.slot.i for r in nd])
-        ds = [list(self.peek.spec_drafts(r.slot.i)) for r in rs]
+        peek = self.peek
+        ds = [list(peek.spec_drafts(r.slot.i)) for r in rs]
         caps = [self._cap(r, d) for r, d in zip(rs, ds)]
         vc = self.vc
+        cf = [list(peek.spec_conf(r.slot.i)) for r in rs] if vc or self.gate is not None else None
         if vc:  # P230: the round's verify lengths (cap k + 1: k drafts, at most k + 1 tokens — what verifying k emits)
-            cf = [list(self.peek.spec_conf(r.slot.i)) for r in rs]
             ns = [min(len(d), c - 1) for d, c in zip(ds, caps)]
             ks = vc.lengths([(n, vc.est(f, n)) for n, f in zip(ns, cf)])
             caps = [min(c, k + 1) for c, k in zip(caps, ks)]
+        nv = [self._nver(r, d, c, cf[i] if cf else ()) for i, (r, d, c) in enumerate(zip(rs, ds, caps))]
+        v0 = self.vstats(False)["verified"] if self.vstats else None
+        self._flush()
         outs = self.eng.spec_round([r.slot.i for r in rs], True, caps)
         x = self.rstats.setdefault(B, [0, 0.0, 0.0, 0])
         x[0] += 1
         x[1] += 1e3 * (time.perf_counter() - t0)
         self._prev = (B, t0)
+        if v0 is not None:  # the engine's own count of the drafts it verified (P250 / P253 choose them)
+            dv = int(self.vstats(False)["verified"] - v0)
+            if dv != sum(nv):
+                self.vmiss += 1
+                if self.vmiss == 1:
+                    qlog.warn("spec", f"verified drafts: the engine {dv}, the server's rule {sum(nv)} (counted as the "
+                                      "engine's; num_drafts may be off)")
+            self.stats["draft_tokens"] += dv - sum(nv)  # (_count adds the per-sequence ones below)
         if vc:
             vc.tick()
             for d, c, f, toks in zip(ds, caps, cf, outs):
                 vc.learn(f, d, min(len(d), c - 1), toks)
-        for r, d, c, toks in zip(rs, ds, caps, outs):
-            self._count(min(len(d), c - 1), toks)
+        for r, k, toks in zip(rs, nv, outs):
+            self._count(k, toks)
             r.slot.hist.append(r.last)
             r.slot.hist += toks[:-1]
             self._take(r, toks)
@@ -627,6 +747,7 @@ class Scheduler:
         # follow: the source's token after the copy — when the model's next token is it too, the copy goes on (the
         # engine makes no DFly drafts); not at the cap (the server may end the reply or change that token there)
         follow = prop[k] if k + 1 < cap else -1
+        self._flush()
         toks = self.eng.spec_copy(r.slot.i, prop[:k], cap, follow, True)
         go = follow >= 0 and len(toks) == k + 1 and toks[-1] == follow
         r.cp_nodraft = go
@@ -647,6 +768,7 @@ class Scheduler:
         DFly: [last] + T in one step, whose last row gives the token after T and the drafts (as a prompt's last chunk)."""
         s, T = r.slot, r.inj
         p = len(s.hist)
+        self._flush()
         if self.block:
             ids = [r.last] + T
             if r.penalised:  # a spec sequence's last token is counted with its round: here, with the forced ones
@@ -687,9 +809,55 @@ class Scheduler:
             if r.n_out >= r.max_tokens:
                 fin = "length"
                 break
-        r.push(out, fin)
+        self._push(r, out, fin)
         if fin:
             self._finish(r, fin)
+
+    def _push(self, r, toks, fin):
+        """tokens / the finish for r's HTTP side, pushed (in order) by the next _flush"""
+        self._out.append((r, toks, fin))
+
+    def _flush(self, now=False):
+        """The held pushes out: right before a long engine call the pusher thread is woken — it pushes while the
+        engine runs (GIL released), so neither its pushes (each wakes the HTTP loop: a GIL release) nor the HTTP
+        thread's token work fall between two rounds; now (the loop waits / returns, or no pusher): here."""
+        if not self._out:
+            return
+        if now or self._pusher is None:
+            with self._lk:
+                self._drain()
+        else:
+            self._ev.set()
+
+    def _drain(self):
+        out = self._out
+        while out:
+            r, t, f = out.popleft()
+            try:
+                r.push(t, f)
+            except Exception as e:  # (the HTTP loop is gone: shutting down)
+                qlog.warn("req", f"#{r.id}: tokens not delivered ({e})", key="push")
+
+    def _pushes(self):
+        """the pusher thread"""
+        while True:
+            self._ev.wait()
+            self._ev.clear()
+            if self._pusher is None:
+                return
+            time.sleep(PUSH_DELAY_S)
+            with self._lk:
+                self._drain()
+
+    def _pusher_on(self, on):
+        if on and self._pusher is None:
+            self._pusher = threading.Thread(target=self._pushes, daemon=True, name="push")
+            self._pusher.start()
+        elif not on and self._pusher is not None:
+            t, self._pusher = self._pusher, None
+            self._ev.set()
+            t.join()
+            self._flush(True)
 
     def _finish(self, r, why):
         r.state = "done"
@@ -718,11 +886,24 @@ class Scheduler:
     # ---- loop ------------------------------------------------------------------------------------------------
     def run(self):
         """The engine loop. Returns after drain() once no request is left (or the deadline cut them)."""
+        sys.setswitchinterval(GIL_SWITCH_S)
+        self._pusher_on(True)
+        try:
+            self._loop()
+        finally:
+            self._pusher_on(False)
+
+    def _loop(self):
         while True:
             try:
-                block = not (self.waiting or self.running or self.draining)
+                # idle (nothing runs — requests waiting for memory too): wait for a request, the memory watch's
+                # next read or a drain; else take what came without waiting
+                block = not (self.running or self.draining)
+                if block:
+                    self._flush(True)
                 while True:  # (kvguard: idle, the loop still wakes for the memory watch)
-                    r = self.inbox.get(block=block, timeout=self.kv.poll_s if block and self.kv is not None else None)
+                    r = self.inbox.get(block=block, timeout=self.kv.poll_s if block and self.kv is not None else
+                                       (0.05 if block and self.waiting else None))
                     if r is not None:  # None: a wake-up (drain)
                         self.waiting.append(r)
                     block = False
@@ -737,9 +918,9 @@ class Scheduler:
                 if r in self.waiting:
                     self.waiting.remove(r)
                     r.state = "done"
-                    r.push([], "abort")
+                    self._push(r, [], "abort")
                 else:
-                    r.push([], "abort")
+                    self._push(r, [], "abort")
                     self._finish(r, "abort")
             if self.draining and not (self.waiting or self.running):
                 return

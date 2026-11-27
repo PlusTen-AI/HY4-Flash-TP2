@@ -350,6 +350,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("reset", &reset, nogil());
   m.def("history", [](int s) { return g_e->history(s); });
   m.def("set_history", [](int s, int n) { g_sq.erase(s), g_e->set_history(s, n); });
+  m.def("test_verify", [](bool v) { g_e->test_verify(v); });  // tests: step() as a verify step (step kind)
   m.def("engram_init", []() { g_e->engram_init(); }, nogil());
   m.def("dfly_init", []() { g_e->dfly_init(); }, nogil());
   // P146 prefix_ckpt (model.h): a restored or copied slot's speculative sequence starts again (spec_begin)

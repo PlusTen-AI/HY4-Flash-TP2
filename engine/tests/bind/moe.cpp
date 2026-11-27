@@ -18,7 +18,7 @@ cudaStream_t cur() { return c10::cuda::getCurrentCUDAStream().stream(); }
 template <class T>
 const T* P(const torch::Tensor& t) { return reinterpret_cast<const T*>(t.data_ptr()); }
 
-// gate / up / down: CPU int16 [512, 96, 96, 8·k2] (the stored trellises; 64 = K 4, 56 = K 3.5) → (tgu, td) CPU int32
+// gate / up / down: CPU int16 [512, 96, 96, 8·k2] (the stored trellises; 64 = K 4, 56 = K 3.5, 48 = K 3) → (tgu, td) CPU int32
 // for rank r
 std::vector<torch::Tensor> pack(int rank, torch::Tensor gate, torch::Tensor up, torch::Tensor down) {
   TORCH_CHECK(gate.is_contiguous() && up.is_contiguous() && down.is_contiguous() && gate.dtype() == torch::kInt16);
@@ -58,6 +58,22 @@ torch::Tensor tile_dq(torch::Tensor tiles, int k2) {
   return out;
 }
 
+// P550: an interleaved packed tgu / td CPU int32 tensor [E, words] → quad copy (moe_quad_pack, `rows` k tile rows an expert)
+torch::Tensor quad(torch::Tensor t, int k2, int rows) {
+  TORCH_CHECK(!t.is_cuda() && t.dtype() == torch::kInt32 && hy4::moe_k2_ok(k2) && t.dim() == 2);
+  auto o = t.contiguous().clone();
+  at::parallel_for(0, o.size(0), 1, [&](int64_t b, int64_t e) {
+    for (int64_t i = b; i < e; ++i) hy4::moe_quad_pack(reinterpret_cast<uint32_t*>(o.data_ptr()) + i * o.size(1), rows, k2);
+  });
+  return o;
+}
+// swap the layer's expert tensors (same k2): P480 pairs / P550 quads
+void set_w(torch::Tensor tgu, torch::Tensor td, bool il, bool q) {
+  TORCH_CHECK(tgu.is_cuda() && td.is_cuda() && tgu.is_contiguous() && td.is_contiguous());
+  g_keep.push_back(tgu), g_keep.push_back(td);
+  g_w.tgu = P<uint32_t>(tgu), g_w.td = P<uint32_t>(td), g_w.il = il, g_w.quad = q;
+}
+
 void set_layer(torch::Tensor router, torch::Tensor bias, torch::Tensor tgu, torch::Tensor td, torch::Tensor suh_gu,
                torch::Tensor svh_gu, torch::Tensor suh_d, torch::Tensor svh_d) {
   g_keep = {router, bias, tgu, td, suh_gu, svh_gu, suh_d, svh_d};
@@ -70,7 +86,8 @@ void set_layer(torch::Tensor router, torch::Tensor bias, torch::Tensor tgu, torc
   g_w.svh_gu = P<half>(svh_gu);
   g_w.suh_d = P<half>(suh_d);
   g_w.svh_d = P<half>(svh_d);
-  g_w.k2 = tgu.numel() == int64_t(hy4::moe_tgu_words(7)) * tgu.size(0) ? 7 : 8;  // the tile format of pack()
+  g_w.k2 = int(tgu.numel() / tgu.size(0) / int64_t(hy4::moe_tgu_words(1)));  // the tile format of pack() (8 / 7 / 6)
+  TORCH_CHECK(hy4::moe_k2_ok(g_w.k2));
 }
 
 void scratch(int max_rows) {
@@ -115,6 +132,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("tile_dq", &tile_dq);
   m.def("interleave", &interleave);
   m.def("set_il", [](bool v) { g_w.il = v; });
+  m.def("quad", &quad);
+  m.def("set_w", &set_w);
   m.def("set_layer", &set_layer);
   m.def("scratch", &scratch);
   m.def("route", &route);

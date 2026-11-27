@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""test_moe_k35.py — kernels/moe routed experts at K 3.5 (Tile<7>, sc_3.50bpw: trellis [96, 96, 56]) on one layer:
+"""test_moe_k35.py — kernels/moe routed experts at K 3.5 (Tile<7>, sc_3.50bpw: trellis [96, 96, 56]) or K 3 (Tile<6>,
+sc_3.00bpw: [96, 96, 48]; --model …-3.0bpw, or --synth --synth-w 48) on one layer:
   tiles  every packed tile of sampled experts (both ranks, gate / up / down slots) decoded as the kernels do
          (moe_tile_dequant) vs tools/ref/exl3_ref.py wprime of the stored trellis slice: bitwise
   ref    rank 0 / 1 partials (T = 64) vs a torch reference on exl3_ref-dequantized experts (test_moe section 2)
@@ -8,7 +9,7 @@
   time   the experts call, K 3.5 vs the same layer at K 4 (--model4): decode T = 1 / 6 as a CUDA graph replay, prefill
          T = 4096 one call (L2 flushed before each, median), real routing ids (reference dumps' 'route'), GB/s of the
          distinct experts' rank slices (+ TFLOPS at 4096)
---synth: random 56-wide trellises with the K 4 layer's scales (before the 3.5 download); a partial download is fine
+--synth: random --synth-w (56 / 48) wide trellises with the K 4 layer's scales (before the 3.5 download); a partial download is fine
 (complete shards are used).
   tools/agent.sh k35 python3 engine/tests/test_moe_k35.py --model /models/Hy4-flash-EXL3-3.5bpw
 Timed (--part time): build first without the lock (--part tiles), then tools/agent.sh k35 --gpu … --no-build."""
@@ -33,9 +34,10 @@ ap.add_argument("--model", default="/models/Hy4-flash-EXL3-3.5bpw")
 ap.add_argument("--model4", default="/models/Hy4-flash-EXL3-4bpw")
 ap.add_argument("--layer", type=int, default=5)
 ap.add_argument("--synth", action="store_true")
+ap.add_argument("--synth-w", type=int, default=56, help="--synth: trellis width (56 K 3.5, 48 K 3)")
 ap.add_argument("--part", default="tiles,ref,bits,time")
 ap.add_argument("--reps", type=int, default=15)
-ap.add_argument("--sets", default="K3.5,K4", help="time: weight sets, measured in turns")
+ap.add_argument("--sets", default="new,K4", help="time: weight sets, measured in turns (new = this --model / --synth)")
 ap.add_argument("--rounds", type=int, default=2, help="time: turns over the sets")
 ap.add_argument("--tpatch", default="", help="time: also with these patches on (comma separated)")
 ap.add_argument("--prof", action="store_true", help="time: µs per kernel (torch profiler) at T = 1 / 6 / 4096")
@@ -98,7 +100,7 @@ def layer(C, synth=False):
             X[mat, k] = torch.stack([C.get(f"{pre}mlp.experts.{e}.{mat}_proj.{k}") for e in range(E)]).contiguous()
         if synth:
             g = torch.Generator().manual_seed({"gate": 1, "up": 2, "down": 3}[mat])
-            X[mat, "trellis"] = torch.randint(-32768, 32768, (E, 96, 96, 56), dtype=torch.int32, generator=g).to(torch.int16)
+            X[mat, "trellis"] = torch.randint(-32768, 32768, (E, 96, 96, a.synth_w), dtype=torch.int32, generator=g).to(torch.int16)
     return C.get(pre + "mlp.gate.weight").to(dev).contiguous(), C.get(pre + "mlp.gate.e_score_correction_bias").to(dev), X
 
 
@@ -113,6 +115,8 @@ def rank_weights(router, bias, X, r):
 
 router, bias, X = layer(C4 if a.synth else C35, a.synth)
 K = exl3_ref.tile_k(X["gate", "trellis"].shape[-1])
+K2 = X["gate", "trellis"].shape[-1] // 8
+KN = f"K{K:g}"
 print(f"[k35] layer {a.layer}: experts {tuple(X['gate', 'trellis'].shape)} (K {K}, "
       f"{'synthetic trellis, K 4 scales' if a.synth else a.model})", flush=True)
 RW = [rank_weights(router, bias, X, 0), rank_weights(router, bias, X, 1)]
@@ -126,8 +130,8 @@ if "tiles" in parts:
     for r in (0, 1):
         tgu, td = RW[r][2], RW[r][3]
         for e in (0, 1, 7, 100, 255, 300, 511):
-            dg = m.tile_dq(tgu[e].contiguous(), 7).view(96, 48, 2, 16, 16)  # [kt][nt][gate, up]
-            dd = m.tile_dq(td[e].contiguous(), 7).view(48, 96, 16, 16)
+            dg = m.tile_dq(tgu[e].contiguous(), K2).view(96, 48, 2, 16, 16)  # [kt][nt][gate, up]
+            dd = m.tile_dq(td[e].contiguous(), K2).view(48, 96, 16, 16)
             for j, mat in enumerate(("gate", "up")):
                 wp = exl3_ref.wprime(X[mat, "trellis"][e][:, 48 * r:48 * r + 48].to(dev), lut)
                 got = dg[:, :, j].permute(0, 2, 1, 3).reshape(1536, 768)
@@ -226,10 +230,10 @@ if "time" in parts:
     rid = torch.cat(rr).to(dev).contiguous()
     NR = rid.shape[0]
     flush = torch.ones(64 << 20, dtype=torch.float32, device=dev)
-    sets = {"K3.5": RW[0]}
+    sets = {"new": (K2, RW[0])}
     if "K4" in a.sets.split(","):
         r4, b4, X4 = layer(C4)
-        sets["K4"] = rank_weights(r4, b4, X4, 0)
+        sets["K4"] = (8, rank_weights(r4, b4, X4, 0))
         del X4
     del X
 
@@ -305,8 +309,8 @@ if "time" in parts:
                 m.set_patch(p_, True)
             tag = "+".join(st) or "defaults"
             for name in names:
-                m.set_layer(*sets[name])
-                k2 = 7 if name == "K3.5" else 8
+                k2, rw_ = sets[name]
+                m.set_layer(*rw_)
                 out = []
                 for T in (1, 6):
                     t, u = timed_graph(T, a.reps)
@@ -316,7 +320,7 @@ if "time" in parts:
                 mb = u * slice_bytes(k2) / 1e6
                 fl = 2 * 4096 * TOPK * (2 * LAT * IR + IR * LAT)
                 out.append(f"T=4096 {t:.3f} ms ({fl / t / 1e9:.1f} TFLOPS, {u} experts {mb:.0f} MB → {mb / t:.0f} GB/s)")
-                print(f"[k35] time r{rd} {tag} {name}: " + " · ".join(out), flush=True)
+                print(f"[k35] time r{rd} {tag} {KN if name == 'new' else name}: " + " · ".join(out), flush=True)
                 if a.prof and rd == 0:
                     for T in (1, 6, 4096):
                         print(f"[k35]   prof {tag} {name} T={T} (µs): {prof(T)}", flush=True)

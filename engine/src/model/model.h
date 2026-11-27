@@ -108,6 +108,7 @@ class Engine {
   void reset(int slot);  // history 0 (P125: the slot's chunks go back)
   int history(int slot) const { return hist_.at(slot); }
   void set_history(int slot, int n);  // test hook: the caller vouches for the caches (and the token history)
+  void test_verify(bool v) { verify_ = v; }  // test hook: the next step()s are verify-kind (decode bits at any M)
   // Gate taps: rows (of the next steps, step-local indices) whose states are kept (device): resid [42][n][4][3072]
   // (after each layer), attn / ffn [42][n][3072] (sublayer outputs after their post norm), route [42][n][16] (expert
   // ids, slot order; layer 0 unset), engram [4][n][4][3072] (residual after the Engram update of layers 1, 11, 21,

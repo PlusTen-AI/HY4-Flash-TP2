@@ -1,5 +1,6 @@
 // moe_tile.cuh — routed-expert weight tiles by bitrate (included by moe.cu inside its anonymous namespace, after dec4).
-// Tile<K2>, K2 = 2·K of the stored trellises (MoeW::k2): 8 = K 4 (32 uint32 a 16×16 tile), 7 = K 3.5 (28 uint32).
+// Tile<K2>, K2 = 2·K of the stored trellises (MoeW::k2): 8 = K 4 (32 uint32 a 16×16 tile), 7 = K 3.5 (28 uint32),
+// 6 = K 3 (24 uint32).
 // Every expert kernel is a template on K2 and differs only here: lane L loads word word(L) of each tile (one coalesced
 // 32-bit load a tile), dec() turns the warp's words into lane L's two mma.m16n8k16 B fragments (exl3_dq.cuh lane_frag
 // order: positions 8L … 8L+7, b0 = columns 0–7, b1 = columns 8–15). The MMA chains and epilogues are the same code for
@@ -62,13 +63,29 @@ struct Tile<7> : HalfK<3> {  // K 3.5: 28 words, lanes 28–31 load words 0–3 
   static constexpr int kG = 8;  // decode kernels: k tiles a lane loads ahead (loads only; layer 5 T = 6: 4 / 6 / 8 →
                                 // 607 / 594 / 577 µs, T = 1 150 µs at all three)
 };
-static_assert(Tile<7>::kW == moe_tile_words(7) && Tile<8>::kW == moe_tile_words(8), "moe.h tile sizes");
+template <>
+struct Tile<6> {  // K 3 (sc_3.00bpw): 24 words, lanes 24–31 load words 0–7 again (same sectors) and use the others';
+                  // lane L's windows (37 bits from bit 24L + 3 − 16) lie in words w, w + 1 (exl3_dq.cuh lane_start<3>)
+  static constexpr int kW = 24;
+  static constexpr int kG = 8;  // decode kernels: k tiles a lane loads ahead (as K 3.5)
+  __device__ static __forceinline__ int word(int lane) { return lane < kW ? lane : lane - kW; }
+  __device__ static __forceinline__ void dec(uint32_t w, int lane, uint32_t (&b0)[2], uint32_t (&b1)[2]) {
+    int wd, off;
+    exl3::lane_start<3>(lane, wd, off);
+    const uint32_t ww[2] = {__shfl_sync(0xffffffffu, w, wd), __shfl_sync(0xffffffffu, w, wd + 1 == kW ? 0 : wd + 1)};
+    exl3::lane_frag<3>(ww, lane, b0, b1);
+  }
+};
+static_assert(exl3::lane_words<3>() == 2, "K 3 windows in two words");
+static_assert(Tile<6>::kW == moe_tile_words(6) && Tile<7>::kW == moe_tile_words(7) && Tile<8>::kW == moe_tile_words(8),
+              "moe.h tile sizes");
 
 // ---- tile pairs, P480 moe_pair_ld ---------------------------------------------------------------------------------
 // The expert kernels read tiles in pairs: (gate, up) of a column tile from tgu, (2j, 2j + 1) from td — 2 kW words back
 // to back (moe.h). With MoeW::il (P480, set at load) each pair is word-interleaved (moe_pair_interleave: word i of tile
 // m at 2i + m), so lane L's two words — word(L) of both tiles — are one 8-byte load: a warp's request is the whole
-// pair, 256 B (K 4) / 224 B (K 3.5) aligned to 32 B, not two of 128 / 112 B (K 3.5's mostly straddling a 128 B line).
+// pair, 256 B (K 4) / 224 B (K 3.5) / 192 B (K 3) aligned to 32 B, not two of 128 / 112 / 96 B (K 3.5's mostly straddling
+// a 128 B line).
 // The same words reach dec(): same bits. p = the pair's first word.
 __device__ __forceinline__ uint2 ldw2(const uint32_t* p) {  // weight stream: read once, no L1 allocation
   uint2 v;

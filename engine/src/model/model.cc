@@ -56,6 +56,7 @@ constexpr size_t kRowB = size_t(kKvRow) * 2;
 constexpr int kSlab = kAttnSlab;
 constexpr int kVh = kVocabHalf;
 constexpr int kDflyLayerIdx[kDflyLayers] = {25, 29, 33, 37, 41};
+constexpr int kDecRowsMax = 128;  // P530 conc_rows: decode / verify steps take the decode path up to this many rows
 int dfly_k(int L) {
   for (int k = 0; k < kDflyLayers; k++)
     if (kDflyLayerIdx[k] == L) return k;
@@ -249,12 +250,12 @@ void Engine::load_attn(AttnW& a, const std::string& p, bool dsa, bool indexer) {
 
 // every routed expert's rank-r half, packed as moe.h MoeW describes (gate / up out-split slices [96][48][8·k2] int16,
 // down in-split slices [48][96][8·k2]: tile (kt, nt) of a slice = tile (kt, 48r + nt) / (48r + kt, nt) of the stored
-// one). k2 = 2·K from the trellis width (64 int16 a tile: K 4, 56: K 3.5), the same for all 512 × 3 of the layer.
+// one). k2 = 2·K from the trellis width (64 int16 a tile: K 4, 56: K 3.5, 48: K 3), the same for all 512 × 3 of the layer.
 void Engine::load_experts(FfnW& f, const std::string& p) {
   const auto sh0 = w_->local_shape(p + "mlp.experts.0.gate_proj.trellis");
   const int k2 = sh0.size() == 3 && sh0[2] % 8 == 0 ? int(sh0[2] / 8) : 0;
   if (!moe_k2_ok(k2) || w_->local_shape(p + "mlp.experts.0.down_proj.trellis").back() != sh0[2])
-    qlog::fail("load", "%smlp.experts: trellis width %lld (K %.1f) — the expert kernels take K 4 and K 3.5", p.c_str(),
+    qlog::fail("load", "%smlp.experts: trellis width %lld (K %.1f) — the expert kernels take K 4, 3.5 and 3", p.c_str(),
                sh0.empty() ? 0LL : (long long)sh0.back(), sh0.empty() ? 0.0 : sh0.back() / 16.0);
   const size_t kTW = moe_tile_words(k2), kTgu = moe_tgu_words(k2), kTd = moe_td_words(k2);
   const size_t kTrB = size_t(96) * 48 * kTW * 4;  // one slice's bytes (gate, up, down alike)
@@ -286,6 +287,8 @@ void Engine::load_experts(FfnW& f, const std::string& p) {
   // gate / up slices → tgu [e][96 kt][48 nt][2][kTW words]; P480: then every tile pair (tgu: gate | up, td: 2j | 2j + 1)
   // word-interleaved for the kernels' 8-byte loads (moe_pair_interleave)
   const bool il = patch::on(patch::moe_pair_ld);
+  // P550: then the pairs as quads (moe_quad_pack) — K 3.5 / K 3 experts only (K 4's 256 B pairs read at the full rate)
+  const bool quad = il && k2 != 8 && patch::on(patch::moe_quad_ld);
   auto pack = [&](int e0, int e1) {
     for (int e = e0; e < e1; e++)
       for (int kt = 0; kt < 96; kt++)
@@ -299,6 +302,7 @@ void Engine::load_experts(FfnW& f, const std::string& p) {
       for (int e = e0; e < e1; e++) {
         moe_pair_interleave(tgu.data() + size_t(e) * kTgu, kTgu / (2 * kTW), k2);
         moe_pair_interleave(td.data() + size_t(e) * kTd, kTd / (2 * kTW), k2);
+        if (quad) moe_quad_pack(tgu.data() + size_t(e) * kTgu, 96, k2), moe_quad_pack(td.data() + size_t(e) * kTd, 48, k2);
       }
   };
   const int nth = load_threads();
@@ -314,6 +318,7 @@ void Engine::load_experts(FfnW& f, const std::string& p) {
   f.moe.td = static_cast<const uint32_t*>(upv(td.data(), td.size() * 4));
   f.moe.k2 = k2;
   f.moe.il = il;
+  f.moe.quad = quad;
   f.moe.suh_gu = static_cast<const half*>(upv(suh_gu.data(), suh_gu.size() * 2));
   f.moe.svh_gu = static_cast<const half*>(upv(svh_gu.data(), svh_gu.size() * 2));
   f.moe.suh_d = static_cast<const half*>(upv(suh_d.data(), suh_d.size() * 2));
@@ -355,10 +360,11 @@ void Engine::load_layer(int i) {
                            &f.lup})
     if (m->trellis) {
       xws_bytes_ = std::max(xws_bytes_, exl3_ws_bytes(*m, c_.max_rows));
-      xws_side_ = std::max(xws_side_, exl3_ws_bytes(*m, std::min(c_.logit_rows, 4 * kExl3Fused)));
+      xws_side_ = std::max(xws_side_, exl3_ws_bytes(*m, std::min(c_.logit_rows, kDecRowsMax)));  // (P530: ≤ 128)
     }
-  if (l.a.qa.trellis && f.gate.trellis) {  // P400 pairs (q_a + kv_a, shared gate + up): both partials in one ws
-    const size_t p = std::max(exl3_ws_bytes2(l.a.qa, l.a.kva, kExl3Fused), exl3_ws_bytes2(f.gate, f.up, kExl3Fused));
+  if (l.a.qa.trellis && f.gate.trellis) {  // P400 / P544 pairs (q_a + kv_a, shared gate + up): both partials in one ws
+    const int pr = std::min(c_.logit_rows, kDecRowsMax);  // (P544: up to 128 rows)
+    const size_t p = std::max(exl3_ws_bytes2(l.a.qa, l.a.kva, pr), exl3_ws_bytes2(f.gate, f.up, pr));
     xws_bytes_ = std::max(xws_bytes_, p), xws_side_ = std::max(xws_side_, p);
   }
 }
@@ -1242,6 +1248,7 @@ void Engine::forward(int M, int B, int R, int max_pos, int L0, int L1) {
 // rounded up to a bucket of kGraphBucket positions — one capture per shape and bucket.
 namespace {
 constexpr int kGraphs = 32, kGraphBucket = 2048;
+constexpr int kGraphsBig = 256;  // P531 graph_cache
 // P383 graph_split: the step graph in parts cut before these layers (HY4_GRAPH_SPLIT "a,b,…", read each step: tests
 // switch it in-process). cudaGraphLaunch of the whole ~2000-node step costs ~1.2 ms of host time before its first
 // kernel starts (measured, torch.profiler); in parts only the first (≈100 nodes) is exposed, the later launches run
@@ -1271,7 +1278,7 @@ void Engine::run_graph(int M, int B, int R, int max_pos) {
   for (int L : cuts) key.push_back(L);
   auto it = std::find_if(graphs_.begin(), graphs_.end(), [&](const GraphEnt& g) { return g.key == key; });
   if (it == graphs_.end()) {  // first time: eagerly (one-time setups of the kernels happen outside a capture)
-    if (int(graphs_.size()) >= kGraphs) {
+    if (int(graphs_.size()) >= (patch::on(patch::graph_cache) ? kGraphsBig : kGraphs)) {
       auto lru = std::min_element(graphs_.begin(), graphs_.end(),
                                   [](const GraphEnt& a, const GraphEnt& b) { return a.used < b.used; });
       if (lru->exec) CUDA_CHECK(cudaGraphExecDestroy(lru->exec));  // (a launch in flight completes first)
@@ -1625,7 +1632,12 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   n_st_ = int(st.size());
   const size_t nt = taps_.size();
   // speed patches for decode / verify steps (M ≤ 64: the EXL3 linears need no workspace, so streams can share it)
-  const bool small = M <= std::min(c_.logit_rows, 4 * kExl3Fused) && !g_sync;
+  // (P530 conc_rows: decode / verify steps — by step kind, never a prefill chunk — up to min(logit_rows, 128) rows;
+  // the side streams' workspaces are sized for that many. Steps of ≤ 64 rows as before, whatever their kind)
+  const bool dec_kind = verify_ || M == B;  // a verify (spec_round / spec_copy) or one row a sequence
+  const bool small = (M <= std::min(c_.logit_rows, 4 * kExl3Fused) ||
+                      (patch::on(patch::conc_rows) && dec_kind && M <= std::min(c_.logit_rows, kDecRowsMax))) &&
+                     !g_sync;
   side_attn_ = small && patch::on(patch::attn_side);
   side_ffn_ = small && patch::on(patch::shared_side);
   eng_early_ = small && patch::on(patch::engram_early);
@@ -1686,6 +1698,12 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
     for (const Up& u : up)
       if (u.n) CUDA_CHECK(cudaMemcpyAsync(u.d, u.h, u.n, cudaMemcpyHostToDevice, s_));
   }
+  // Step kind → the kernels' numerics class (11-28 rule: by kind, never by M): a decode / verify step keeps the decode
+  // bits at any M (attn_core without P520, EXL3 without P320 / P510); a prefill chunk takes the prefill-rule
+  // kernels from 65 rows as before. Host state read at launch (a captured graph keeps it: only decode-kind steps are
+  // captured, and their key holds M).
+  attn_dec_step(dec_kind);
+  exl3_dec_step(dec_kind);
   chk_begin(s_);
   chk_layer(-1);
   if (!lsq.empty())

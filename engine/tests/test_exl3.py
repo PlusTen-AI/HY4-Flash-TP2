@@ -126,14 +126,30 @@ def gates():
             print(f"  {tag} M={M} ({'tiled' if ws else 'fused'}): max rel {rel:.2e} · bf16 {'ok' if eb else 'DIFF'} · "
                   f"acc {'ok' if ea else 'DIFF'} · fp32 x {'ok' if ef else 'DIFF'}")
 
-    print("[exl3] 4. batch invariance (bitwise vs the rows at M = 8192, tiled)")
+    # P510 exl3_pf2 (prefill rule 11-28: its own accumulation order on in, out ≥ 3072, M > 64) is not the decode chain:
+    # on those shapes the decode-chain rows are compared with M = 8192 under P510 off, and P510's own rows (4096) with
+    # its M = 8192 (prefill batch invariance; its error level vs fp64: test_exl3_pf.py --exact)
+    print("[exl3] 4. batch invariance (bitwise vs the rows at M = 8192, tiled; P510 shapes: chain rows vs P510 off)")
     for tag in ("dense_gate(K6)", "dense_down(K6)", "q_b_swa(K8)"):
         tr, su, sv = W[tag]
+        p510 = su.numel() >= 3072 and sv.numel() >= 3072 and m.get_patch("exl3_pf2")
         x = torch.randn(8192, su.numel(), device="cuda").bfloat16()
+        if p510:
+            m.set_patch("exl3_pf2", False)
         full = m.linear(tr, su, sv, x, 0, True)
+        if p510:
+            m.set_patch("exl3_pf2", True)
+            pf2 = m.linear(tr, su, sv, x, 0, True)
         res = []
         for M, ws in ((1, True), (6, True), (64, True), (4096, True), (4096, False)):
+            if p510 and M == 4096 and ws:
+                e = same(m.linear(tr, su, sv, x[:M].contiguous(), 0, ws), pf2[:M])
+                ok &= e
+                res.append(f"4096(P510 vs P510) {'=' if e else 'DIFF'}")
+                m.set_patch("exl3_pf2", False)
             e = same(m.linear(tr, su, sv, x[:M].contiguous(), 0, ws), full[:M])
+            if p510 and M == 4096 and ws:
+                m.set_patch("exl3_pf2", True)
             ok &= e
             res.append(f"{M}{'' if ws else '(fused)'} {'=' if e else 'DIFF'}")
         print(f"  {tag} S={m.split(su.numel(), sv.numel())}: " + " · ".join(res))

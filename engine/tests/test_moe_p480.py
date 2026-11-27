@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """test_moe_p480.py — P480 moe_pair_ld (kernels/moe: tile pairs word-interleaved at load, one 8-byte load a lane) on one
-layer, K 4 (sc_4.00bpw) and K 3.5 (sc_3.50bpw), rank 0:
+layer, K 4 (sc_4.00bpw), K 3.5 (sc_3.50bpw) and K 3 (K3: sc_3.00bpw; K3s: random 48-wide trellises with the K 4
+layer's scales), rank 0:
   bits  yl with the interleaved packing vs the base packing, bitwise: T = 1 … 4096, real + random routing, decode base /
         P410, prefill P270 (default) / base / P271; intermediates poisoned
   time  the experts call base packing → P480: decode T = 1 / 4 / 6 (CUDA graph replay), prefill T = 4096 (one call),
@@ -22,6 +23,7 @@ import ext  # noqa: E402
 ap = argparse.ArgumentParser()
 ap.add_argument("--model4", default="/models/Hy4-flash-EXL3-4bpw")
 ap.add_argument("--model35", default="/models/Hy4-flash-EXL3-3.5bpw")
+ap.add_argument("--model30", default="/models/Hy4-flash-EXL3-3.0bpw")
 ap.add_argument("--layer", type=int, default=5)
 ap.add_argument("--part", default="bits,time")
 ap.add_argument("--sets", default="K4,K3.5")
@@ -44,7 +46,7 @@ from safetensors import safe_open  # noqa: E402
 pre = f"model.layers.{a.layer}."
 
 
-def layer(d):
+def layer(d, synth_w=0):
     idx = json.load(open(os.path.join(d, "model.safetensors.index.json")))["weight_map"]
     fh = {}
 
@@ -56,6 +58,9 @@ def layer(d):
 
     X = {(mat, k): torch.stack([get(f"{pre}mlp.experts.{e}.{mat}_proj.{k}") for e in range(E)]).contiguous()
          for mat in ("gate", "up", "down") for k in ("trellis", "suh", "svh")}
+    for j, mat in enumerate(("gate", "up", "down") if synth_w else ()):
+        g_ = torch.Generator().manual_seed(j + 1)
+        X[mat, "trellis"] = torch.randint(-32768, 32768, (E, 96, 96, synth_w), dtype=torch.int32, generator=g_).to(torch.int16)
     k2 = X["gate", "trellis"].shape[-1] // 8
     tgu, td = m.pack(0, X["gate", "trellis"], X["up", "trellis"], X["down", "trellis"])
     sl = slice(0, IR)
@@ -70,7 +75,7 @@ def layer(d):
 
 SETS = {}
 for name in a.sets.split(","):
-    SETS[name] = layer(a.model4 if name == "K4" else a.model35)
+    SETS[name] = layer({"K4": a.model4, "K3.5": a.model35, "K3": a.model30, "K3s": a.model4}[name], 48 if name == "K3s" else 0)
     print(f"[p480] {name}: layer {a.layer} packed (k2 {SETS[name][0]}), base + interleaved", flush=True)
 
 

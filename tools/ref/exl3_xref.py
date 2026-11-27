@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """exl3_xref.py — exl3_ref.wprime (integer K 1…8) against ExLlamaV3's own dequant (ext.reconstruct, dev @ 2d79ab5, MIT,
 built into the project cache), bitwise: random trellis tiles at every K, then (--model) every EXL3 linear of the listed
-kinds in a checkpoint (whole tensors; half-integer K skipped — kernels/moe's).
+kinds in a checkpoint (whole tensors; half-integer K skipped — kernels/moe's; --experts N adds routed experts).
 
   tools/agent.sh <name> env PYTHONPATH=/work/cache/exl3src:/work/cache/exl3stub TORCH_EXTENSIONS_DIR=/work/cache/exl3build \
     TORCH_CUDA_ARCH_LIST=12.1 python3 tools/ref/exl3_xref.py [--model /models/Hy4-flash-EXL3-3.5bpw]"""
@@ -18,6 +18,7 @@ import exl3_ref as R  # noqa: E402
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", default="")
 ap.add_argument("--layers", default="0,1,2,41", help="decoder layers whose linears are checked")
+ap.add_argument("--experts", type=int, default=0, help="also routed experts 0 … N−1 of those layers (integer K: sc_3.00bpw K 3)")
 a = ap.parse_args()
 from exllamav3.ext import exllamav3_ext as ext  # noqa: E402
 
@@ -58,7 +59,9 @@ if a.model:
             if os.path.getsize(sh) >= 8 + n + end:
                 idx.update({k: os.path.basename(sh) for k in hd if k != "__metadata__"})
     layers = {f"model.layers.{i}." for i in a.layers.split(",")}
-    keys = sorted(k[:-8] for k in idx if k.endswith(".trellis") and ".experts." not in k and "engram" not in k
+    exp = {f".experts.{e}." for e in range(a.experts)}
+    keys = sorted(k[:-8] for k in idx if k.endswith(".trellis") and (".experts." not in k or any(x in k for x in exp))
+                  and "engram" not in k
                   and "embed_tokens" not in k and (k.startswith("lm_head") or any(k.startswith(p) for p in layers)
                                                    or k.startswith("model.dfly_layers.") or k.startswith("model.mtp")))
     byk = {}
@@ -77,7 +80,7 @@ if a.model:
         byk.setdefault(K, []).append(bad)
         if bad:
             print(f"[xref] {key}: K {K} {list(tr.shape)} mismatches {bad}")
-    print(f"[xref] {a.model} ({len(keys)} linears, layers {a.layers} + lm_head + drafter): " + " · ".join(
+    print(f"[xref] {a.model} ({len(keys)} linears, layers {a.layers} + lm_head + drafter + {a.experts} experts a layer): " + " · ".join(
         f"K{k} {len(v)} tensors {'skipped (half-integer)' if k % 1 else f'mismatches {sum(v)}'}"
         for k, v in sorted(byk.items())))
 print(f"[xref] {'all identical' if ok else 'DIFFERENT'}")

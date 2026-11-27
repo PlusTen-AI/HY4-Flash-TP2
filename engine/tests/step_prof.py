@@ -7,7 +7,17 @@ the block's 5 layers + 5 corrections / lm_heads) at the end of the prompt:
   wall    median ms of --reps calls (synchronized at each end, nothing in between)
   parts   the same with every stage synchronized and timed (model.cc / dfly.cc chk, sync mode 2): ms per call of each
           stage. Synchronizing every stage adds ~tens of µs a stage, so the parts sum above the wall time.
-Also each node's MemFree after load / Engram / DFly (memory). Rank 0 prints."""
+Also each node's MemFree after load / Engram / DFly (memory). Rank 0 prints.
+
+--seqs 1,4,8,16 (concurrency, conc): max(seqs) slots (logit_rows = 6 · slots, the server's rule), each slot prefilled
+to --ctx with its own filler (doc_long rotated) + code_think, then DFly rounds (spec_round, sampled at the serving
+default T 0.9, P250 drawn drafts + P253 gate as configured) over the first B slots for each B:
+  rounds  --reps rounds after 6 warm ones per variant (--variants "name=+p,-q;…", HY4_PATCHES-like toggles on top
+          of the defaults): round wall ms (host), the phases (spec_stats: verify / accept / commit / draft), verify
+          rows and emitted tokens per round → tokens/s = B · tokens per round ÷ round ms
+  parts   3 rounds with every stage synchronized (sync mode 2), ms a round per stage: verify (model.cc lines) and
+          drafting (dfly.cc lines) apart, grouped (EXL3 linears, MoE experts, attention / indexer, collectives, iHC /
+          Engram / norms, head)."""
 import argparse
 import collections
 import json
@@ -34,6 +44,11 @@ ap.add_argument("--port", type=int, default=29611)
 ap.add_argument("--reserve", type=float, default=15.0)
 ap.add_argument("--ab", default="", help="a patch name (or a comma list, switched together): first, wall ms of each "
                 "--rows width with it off / on, in two alternating rounds (A B … A B …)")
+ap.add_argument("--seqs", default="", help="concurrency profile: B values (e.g. 1,4,8,16); the other modes are skipped")
+ap.add_argument("--variants", default="base=", help="--seqs: 'name=+patch,-patch;…' (each on top of the defaults)")
+ap.add_argument("--conc-ab", action="store_true", help="--seqs: A/B walls only (drafting variants, fixed-shape "
+                "verify-kind steps P530 off / on, a mixed-shape verify sequence P531 off / on) instead of the rounds")
+ap.add_argument("--staged-variant", default="", help="--seqs: also the staged parts under this variant at the largest B")
 ap.add_argument("--ab-env", default="", help="VAR=v1/v2/…: the 'on' runs once per value of VAR")
 a = ap.parse_args()
 R0 = a.rank == 0
@@ -45,6 +60,10 @@ def say(*x):
 
 
 ROWS = [int(x) for x in a.rows.split(",")]
+if a.seqs:
+    import conc_prof  # noqa: E402
+    conc_prof.main(a, say)
+    sys.exit(0)
 E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
 E.init(a.model, a.table, a.rank, a.head_ip, 1, a.ctx + 64, 4096, 64, a.port)
 m0 = E.mem_free()

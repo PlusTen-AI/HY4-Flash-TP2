@@ -575,9 +575,13 @@ void dhead_groups(const Exl3Mat& w, const Exl3Mat* w2, const bf16* x, int M, int
                {w.suh, w2 ? w2->suh : nullptr}, {z, z2}, x, ldx, M, w.in, w.out, S, g0, g1 - g0, zM, zr,
                w.out / 128 * (g1 - g0)};
   const bool deep = T <= 48;  // the whole group in flight (registers: ≤ 48 tiles)
+  // every integer K of the checkpoints: the hidden correction is K 6 (sc_4.00bpw) / K 5 (sc_3.50bpw, sc_3.00bpw)
   if (w.K == 4) deep ? grp::launch<4, 48>(a, T, s) : grp::launch<4, 16>(a, T, s);
+  else if (w.K == 5) deep ? grp::launch<5, 48>(a, T, s) : grp::launch<5, 16>(a, T, s);
   else if (w.K == 6) deep ? grp::launch<6, 48>(a, T, s) : grp::launch<6, 16>(a, T, s);
-  else deep ? grp::launch<8, 48>(a, T, s) : grp::launch<8, 16>(a, T, s);
+  else if (w.K == 7) deep ? grp::launch<7, 48>(a, T, s) : grp::launch<7, 16>(a, T, s);
+  else if (w.K == 8) deep ? grp::launch<8, 48>(a, T, s) : grp::launch<8, 16>(a, T, s);
+  else qlog::fail("dhead", "groups: K %d", w.K);
 }
 
 void dhead_gfinish(const Exl3Mat& w, const Exl3Mat* w2, const float* za, const float* za2, int Ma, int ra, int ga,

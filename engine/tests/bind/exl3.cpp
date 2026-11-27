@@ -312,6 +312,9 @@ std::vector<double> group_graph(int kind, std::vector<torch::Tensor> trs0, torch
 }
 
 void set_patch(const std::string& name, bool on) { hy4::patch::set(name, on); }
+bool get_patch(const std::string& name) { return hy4::patch::on(name); }
+void set_dec_step(bool on) { hy4::exl3_dec_step(on); }
+void mid_variant(int v) { hy4::exl3_mid_variant(v); }
 
 }  // namespace
 
@@ -325,6 +328,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
   mod.def("bench_chain", &bench_chain);
   mod.def("bench_graph", &bench_graph);
   mod.def("set_patch", &set_patch);
+  mod.def("get_patch", &get_patch);
+  mod.def("set_dec_step", &set_dec_step);
+  mod.def("mid_variant", &mid_variant);
   mod.def("group", &group, pybind11::arg("kind"), pybind11::arg("tr0"), pybind11::arg("su0"), pybind11::arg("sv0"),
           pybind11::arg("tr1"), pybind11::arg("su1"), pybind11::arg("sv1"), pybind11::arg("x"),
           pybind11::arg("y0") = pybind11::none());

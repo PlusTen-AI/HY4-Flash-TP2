@@ -6,8 +6,11 @@ Stdlib only (Python >= 3.11 on the host). ./start.sh and ./stop.sh call it.
                                         /health answers
   restart                               stop, then start
   check                                 everything start needs, one line each (nothing is changed)
-  download                              the checkpoint from Hugging Face (paths.weights_repo @ weights_revision) into
-                                        paths.weights on the head, then copied to the worker (HF_TOKEN used if set)
+  download [4.0|3.5|3.0] [--dry-run]    the checkpoint from Hugging Face into paths.weights on the head (4.0 = paths.
+                                        weights_repo @ weights_revision; 3.5 / 3.0: the other EXL3 branches) and the DFly
+                                        draft head into paths.draft_head, both copied to the worker (HF_TOKEN used if
+                                        set); the Engram file is hardlinked from a sibling checkpoint folder that has it;
+                                        --dry-run: what it would do, nothing fetched or changed
   stop                                  both ranks down; their logs are kept in <work>/results/serve/ for 7 days
   status                                containers and /health
   logs [N]                              rank 0's last N screen lines
@@ -38,6 +41,17 @@ PASS_ENV = ("HY4_RDMA_INIT", "HY4_RDMA_TIMEOUT_S", "HY4_SYNC", "CUDA_LAUNCH_BLOC
 SYNC_EXCLUDE = (".git", ".claude", ".venv", "__pycache__", ".DS_Store", "results/raw", "build")
 SCREEN = r"^(.\[36m)?\[[^]]+\]"  # the `[tag] line` screen lines in a container log
 KEEP_DAYS = 7  # a run's saved logs (rank<R>-<time>.log, timing-<time>.log) are removed after this many days
+# ./start.sh download <bpw>: the EXL3 branches of turboderp/Hy4-flash-exl3 (pinned commits) and their size in GiB
+VARIANTS = {"4.0": ("sc_4.00bpw", "f4b66a88b4d8937fec21ad695f6baa405105ee12", 138),
+            "3.5": ("sc_3.50bpw", "9e0b1ad8ec0cc46faf2c3aa200d8cdbf9958f854", 129),
+            "3.0": ("sc_3.00bpw", "62e2c722f8b490b34ea6abc59c97e8b4aa615067", 120)}
+# the same file (LFS oid) in every branch: the Engram tables (60 GiB), hardlinked when a sibling folder has it
+SHARED = {"ngram_embedding.safetensors": (64680645120, "879a78da57fffaf3b2f87aba44eb69859d84adfea1d4f75ae51b97fc8a8e0f10")}
+# patches.draft_head's file: an EXL3 K4 copy of tencent/Hy4-flash's lm_head (drafts only); repo, commit, file, size, sha256
+DRAFT_HEAD = ("0xBakeer/TandemLLM-Hy4-flash-DFly2-B6-EXL3-3.0", "67e4c39f2db91f3d48f3b3c3e0036b6b3d52819e",
+              "draft-head-lm_head-k4.safetensors", 185846172,
+              "0ddd28753a707ed427559ec4b488a1b23d3a8dc6026090594276faf5892405e6")
+PARTIAL = ".hy4-download"  # in a checkpoint folder while ./start.sh download fills it (a rerun resumes there)
 
 
 def q(s):
@@ -202,14 +216,17 @@ class Ctl:
 
     def draft_head(self, rank):
         """P254's draft head file on this node, or '' (missing → the patch off, said once)."""
-        p = self.S["paths"]
-        f = p.get("draft_head") or os.path.join(os.path.dirname(p["weights"]), "Hy4-flash-draft-head-EXL3",
-                                                "draft-head-lm_head-k4.safetensors")
+        f = self.draft_head_path()
         if self.sh(rank, f"test -f {q(f)}").returncode == 0:
             return f
         if rank == 0:
             qlog.warn("start", f"draft head {f} not found — patches.draft_head off (drafts read the checkpoint's head)")
         return ""
+
+    def draft_head_path(self):
+        p = self.S["paths"]
+        return p.get("draft_head") or os.path.join(os.path.dirname(p["weights"].rstrip("/")), "Hy4-flash-draft-head-EXL3",
+                                                   DRAFT_HEAD[2])
 
     def state(self, rank, name):
         """'' (none) | running | exited (+ code)"""
@@ -421,32 +438,88 @@ class Ctl:
             qlog.ok("check", "all good — the server is running" if any(running.values()) else "ready to start")
         return 1 if bad else 0
 
-    def download(self, only=None):
-        """only: a file pattern (e.g. config.json) — fetch just that, to try the whole path (revision lookup, download,
-        copy to the worker, comparison) without the 154 GiB."""
+    def link_shared(self, rank, w, dry=False):
+        """SHARED files (the Engram tables, the same in every branch) into checkpoint folder w on that node: kept when
+        w has the file at its size, else hardlinked from a sibling folder (<w>/../*) whose copy has the size and the
+        sha256 (read with O_DIRECT, ~1 min for 60 GiB). → {name: 'have' | 'link <source>' | '' (not found)}; dry: no
+        hashing, no link ('candidate <source>')."""
+        out = {}
+        parent = os.path.dirname(w.rstrip("/"))
+        for name, (size, oid) in SHARED.items():
+            act = "echo \"candidate $f\"" if dry else (
+                f"s=$(dd if=\"$f\" iflag=direct bs=16M status=none | sha256sum | cut -c1-64); "
+                f"[ \"$s\" = {oid} ] && mkdir -p {q(w)} && ln \"$f\" {q(w + '/' + name)} && echo \"link $f\"")
+            r = self.sh(rank, f"if [ \"$(stat -c %s {q(w + '/' + name)} 2>/dev/null)\" = {size} ]; then echo have; else "
+                              f"for d in {q(parent)}/*/; do f=\"$d\"{q(name)}; [ \"${{d%/}}\" != {q(w.rstrip('/'))} ] && "
+                              f"[ \"$(stat -c %s \"$f\" 2>/dev/null)\" = {size} ] || continue; {act} && break; done; fi")
+            out[name] = (r.stdout.strip().splitlines() or [""])[-1]
+        return out
+
+    def download(self, only=None, bpw=None, dry=False):
+        """The checkpoint into paths.weights (bpw: one of VARIANTS, else paths.weights_repo @ weights_revision) and the
+        draft head into paths.draft_head, on the head and then the worker. only: a file pattern (e.g. config.json) —
+        fetch just that, to try the whole path (revision lookup, download, copy to the worker, comparison) without the
+        ~138 GiB. dry: say what would be done; nothing is fetched, linked or copied."""
         p = self.S["paths"]
-        w, repo, rev = p["weights"], p["weights_repo"], p["weights_revision"]
+        w, repo, rev = p["weights"].rstrip("/"), p["weights_repo"], p["weights_revision"]
+        if bpw:
+            repo, rev = "turboderp/Hy4-flash-exl3", VARIANTS[bpw][1]
+        known = next((k for k, v in VARIANTS.items() if repo == "turboderp/Hy4-flash-exl3" and v[1].startswith(rev)), None)
+        what = f"{repo} @ {rev[:7]}" + (f" ({VARIANTS[known][0]}, ~{VARIANTS[known][2]} GiB)" if known else "")
         if not w:
             qlog.fail("download", "set paths.weights in serve.local.toml (where the checkpoint goes, same path on both nodes)")
-        if only or not os.path.isfile(os.path.join(w, "config.json")):
-            if os.path.exists(w) and os.listdir(w):
+        has = os.path.isfile(os.path.join(w, "config.json")) and not os.path.exists(os.path.join(w, PARTIAL))
+        src = os.path.join(w, "SOURCE")
+        if has and bpw and os.path.isfile(src) and rev[:7] not in open(src).read():
+            qlog.fail("download", f"{w} holds another checkpoint ({open(src).read().strip()[:120]}) — set paths.weights to "
+                                  f"a folder for the {bpw} weights")
+        if dry:
+            qlog.info("download", f"dry run · nothing is fetched or changed · {what}")
+            for r in (0, 1):
+                st = self.sh(r, f"if [ -f {q(w)}/{PARTIAL} ]; then echo partial; elif [ -f {q(w)}/config.json ]; then "
+                                f"echo checkpoint; elif [ -z \"$(ls -A {q(w)} 2>/dev/null)\" ]; then echo empty; else echo "
+                                f"not-empty; fi", timeout=20)
+                if st.returncode:
+                    qlog.warn("download", f"{self.node(r)}: not reachable ({st.stderr.strip()[-120:]})")
+                    continue
+                sh = self.link_shared(r, w, dry=True) if known else {}
+                qlog.info("download", f"{self.node(r)}: {w} · {st.stdout.strip()}" + "".join(
+                    f" · {n}: {v or 'downloaded (no sibling folder has it)'}" for n, v in sh.items()))
+                f = self.draft_head_path()
+                ok = self.sh(r, f"echo $(sha256sum < {q(f)} 2>/dev/null | cut -c1-64)").stdout.strip() == DRAFT_HEAD[4]
+                qlog.info("download", f"{self.node(r)}: draft head {f} · " + ("present" if ok else
+                                      f"would fetch from {DRAFT_HEAD[0]} @ {DRAFT_HEAD[1][:7]}"))
+            return
+        linked = {}
+        if only or not has:
+            if os.path.exists(w) and os.listdir(w) and not os.path.exists(os.path.join(w, PARTIAL)):
                 qlog.fail("download", f"{w} exists, is not empty and has no config.json — choose an empty folder")
             self.build_image((0,))
             os.makedirs(w, exist_ok=True)
+            open(os.path.join(w, PARTIAL), "w").close()
+            if known and not only:
+                qlog.info("download", f"{self.host}: looking for {', '.join(SHARED)} in {os.path.dirname(w)}/*/")
+                linked = {n: v for n, v in self.link_shared(0, w).items() if v}
+                for n, v in linked.items():
+                    qlog.ok("download", f"{self.host}: {n} · {'already here' if v == 'have' else v + ' (hardlink, same sha256)'}")
+            skip = [*linked, PARTIAL]
             code = ("import shutil, sys\n"
                     "from huggingface_hub import HfApi, snapshot_download\n"
                     f"repo, pre = {repo!r}, {rev!r}\n"
-                    "rev = next((c.commit_id for c in HfApi().list_repo_commits(repo) if c.commit_id.startswith(pre)), None)\n"
+                    "api = HfApi()\n"
+                    "rev = pre if len(pre) == 40 else next((c.commit_id for b in api.list_repo_refs(repo).branches\n"
+                    "    for c in api.list_repo_commits(repo, revision=b.name) if c.commit_id.startswith(pre)), None)\n"
                     "if not rev: sys.exit(f'no commit {pre} in {repo}')\n"
                     "print('revision', rev, flush=True)\n"
-                    f"snapshot_download(repo, revision=rev, local_dir='/m', allow_patterns={[only] if only else None!r})\n"
+                    f"snapshot_download(repo, revision=rev, local_dir='/m', allow_patterns={[only] if only else None!r}, "
+                    f"ignore_patterns={skip!r})\n"
                     "shutil.rmtree('/m/.cache', ignore_errors=True)\n")
             log = f"{self.work[0]}/results/setup/download-{time.strftime('%Y%m%d-%H%M%S')}.log"
             os.makedirs(os.path.dirname(log), exist_ok=True)
             a = ["docker", "run", "--rm", "--label", LABEL, "--user", self.ids(0), "-e", "HOME=/tmp", "-e", "HF_HOME=/tmp/hf",
                  "-v", f"{w}:/m"] + (["-e", "HF_TOKEN"] if os.environ.get("HF_TOKEN") else []) + \
                 [self.tag, "python3", "-c", code]
-            qlog.info("download", f"{repo} @ {rev} → {w} ({only or '~154 GiB'}) · log {log}")
+            qlog.info("download", f"{what} → {w}" + (f" ({only})" if only else " (the rest)" if linked else "") + f" · log {log}")
             with open(log, "w") as f:
                 pr = subprocess.Popen(a, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
             t0, shown = time.time(), time.time()
@@ -457,24 +530,36 @@ class Ctl:
                     got = sum(os.path.getsize(os.path.join(d, x)) for d, _, fs in os.walk(w) for x in fs) / 2**30
                     qlog.info("download", f"{got:.1f} GiB · {time.time() - t0:.0f} s")
             if pr.returncode:
-                qlog.fail("download", f"failed · {log}")
+                qlog.fail("download", f"failed · {log} (run it again to resume)")
+            if not only:
+                with open(src, "w") as f:
+                    f.write(f"{repo} @ {rev}" + (f" ({VARIANTS[known][0]})" if known else "") +
+                            "".join(f"; {n} hardlinked from {v[5:]}" for n, v in linked.items() if v.startswith("link")) + "\n")
+                os.remove(os.path.join(w, PARTIAL))
             qlog.ok("download", f"{self.host}: done · {time.time() - t0:.0f} s")
         else:
             qlog.info("download", f"{self.host}: {w} already has a checkpoint")
         if only:  # a trial: copy what came, compare checksums, done
             self.sh(1, f"mkdir -p {q(w)}")
-            r = subprocess.run(["rsync", "-a", "-e", "ssh -o BatchMode=yes", w + "/", f"{self.worker}:{w}/"],
-                               stdin=subprocess.DEVNULL, capture_output=True, text=True)
-            sums = {k: self.sh(k, f"cd {q(w)} && find . -type f | sort | xargs md5sum").stdout.strip() for k in (0, 1)}
+            r = subprocess.run(["rsync", "-a", f"--exclude=/{PARTIAL}", "-e", "ssh -o BatchMode=yes", w + "/",
+                                f"{self.worker}:{w}/"], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            sums = {k: self.sh(k, f"cd {q(w)} && find . -type f ! -name {PARTIAL} | sort | xargs md5sum").stdout.strip()
+                    for k in (0, 1)}
             if r.returncode or not sums[0] or sums[0] != sums[1]:
                 qlog.fail("download", f"trial copy / comparison failed: {r.stderr.strip()[-200:]} · {sums}")
             qlog.ok("download", f"trial ok · {len(sums[0].splitlines())} file(s) on both nodes · "
                                 f"{' · '.join(x.split()[1] + ' ' + x.split()[0][:8] for x in sums[0].splitlines())}")
             return
         if self.weights_id(1) != self.weights_id(0):
+            ex = []
+            if known:  # the worker's own sibling folders first: a shared file found there is not sent over the cable
+                for n, v in self.link_shared(1, w).items():
+                    if v:
+                        ex.append(f"--exclude=/{n}")
+                        qlog.ok("download", f"{self.worker}: {n} · {'already there' if v == 'have' else v + ' (hardlink)'}")
             qlog.info("download", f"copying to {self.worker}:{w}")
             self.sh(1, f"mkdir -p {q(w)}")
-            r = subprocess.run(["rsync", "-a", "-e", "ssh -o BatchMode=yes", w + "/", f"{self.worker}:{w}/"],
+            r = subprocess.run(["rsync", "-a", *ex, "-e", "ssh -o BatchMode=yes", w + "/", f"{self.worker}:{w}/"],
                                stdin=subprocess.DEVNULL, capture_output=True, text=True)
             if r.returncode:
                 qlog.fail("download", f"copy to {self.worker} failed: {r.stderr.strip()[-200:]}")
@@ -482,6 +567,49 @@ class Ctl:
         if not ids[0] or ids[0] != ids[1]:
             qlog.fail("download", f"the nodes differ: {self.host} {ids[0]} · {self.worker} {ids[1]}")
         qlog.ok("download", f"checkpoint on both nodes · {ids[0].split()[2]} shards · {int(ids[0].split()[3]) / 2**30:.0f} GiB")
+        self.download_draft_head()
+
+    def download_draft_head(self):
+        """DRAFT_HEAD's file at paths.draft_head on both nodes (with the source repo's LICENSE and NOTICE beside it when
+        that folder has none), checked by sha256."""
+        repo, rev, name, size, oid = DRAFT_HEAD
+        f = self.draft_head_path()
+        d = os.path.dirname(f)
+
+        def good(r):
+            return self.sh(r, f"echo $(sha256sum < {q(f)} 2>/dev/null | cut -c1-64)").stdout.strip() == oid
+        if not good(0):
+            qlog.info("download", f"draft head {repo} @ {rev[:7]} {name} ({size / 2**20:.0f} MiB) → {f}")
+            os.makedirs(d, exist_ok=True)
+            code = ("import os, shutil\n"
+                    "from huggingface_hub import snapshot_download\n"
+                    f"snapshot_download({repo!r}, revision={rev!r}, local_dir='/d/.hy4-dl', "
+                    f"allow_patterns=[{name!r}, 'LICENSE', 'NOTICE'])\n"
+                    f"os.replace('/d/.hy4-dl/{name}', '/d/' + {os.path.basename(f)!r})\n"
+                    "for x in ('LICENSE', 'NOTICE'):\n"
+                    "    if os.path.exists('/d/.hy4-dl/' + x) and not os.path.exists('/d/' + x):\n"
+                    "        os.replace('/d/.hy4-dl/' + x, '/d/' + x)\n"
+                    "shutil.rmtree('/d/.hy4-dl')\n")
+            a = ["docker", "run", "--rm", "--label", LABEL, "--user", self.ids(0), "-e", "HOME=/tmp", "-e", "HF_HOME=/tmp/hf",
+                 "-v", f"{d}:/d"] + (["-e", "HF_TOKEN"] if os.environ.get("HF_TOKEN") else []) + \
+                [self.tag, "python3", "-c", code]
+            r = subprocess.run(a, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            if r.returncode or not good(0):
+                qlog.fail("download", f"draft head: {'download failed: ' + (r.stderr or r.stdout).strip()[-200:] if r.returncode else 'sha256 differs from ' + oid[:12]}")
+            if not os.path.exists(os.path.join(d, "SOURCE")):
+                with open(os.path.join(d, "SOURCE"), "w") as s:
+                    s.write(f"{repo} @ {rev} — {name} only (EXL3 K4 copy of tencent/Hy4-flash's lm_head)\n")
+        if not good(1):
+            self.sh(1, f"mkdir -p {q(d)}")
+            side = [os.path.join(d, x) for x in ("LICENSE", "NOTICE", "SOURCE") if os.path.exists(os.path.join(d, x))]
+            r = subprocess.run(["rsync", "-a", "-e", "ssh -o BatchMode=yes", f, f"{self.worker}:{d}/"],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            if side and not r.returncode:  # the notes beside it only where that folder has none
+                subprocess.run(["rsync", "-a", "--ignore-existing", "-e", "ssh -o BatchMode=yes", *side, f"{self.worker}:{d}/"],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            if r.returncode or not good(1):
+                qlog.fail("download", f"draft head copy to {self.worker} failed: {(r.stderr or 'sha256 differs').strip()[-200:]}")
+        qlog.ok("download", f"draft head on both nodes · {f} · sha256 {oid[:12]}")
 
     # ---- commands ------------------------------------------------------------------------------------------------
     def start(self):
@@ -697,7 +825,13 @@ def main(argv):
     elif cmd == "check":
         return c.check()
     elif cmd == "download":
-        c.download(rest[rest.index("--only") + 1] if "--only" in rest else None)
+        bpw = [x for x in rest[1:] if x in VARIANTS]
+        bad = [x for x in rest[1:] if not x.startswith("--") and x not in VARIANTS and
+               not (rest.index(x) > 0 and rest[rest.index(x) - 1] == "--only")]
+        if bad:
+            qlog.fail("download", f"unknown weights {bad[0]!r}: one of {', '.join(VARIANTS)} (EXL3 bits a weight)")
+        c.download(rest[rest.index("--only") + 1] if "--only" in rest else None, bpw[0] if bpw else None,
+                   "--dry-run" in rest)
     elif cmd == "status":
         c.status()
     elif cmd == "logs":

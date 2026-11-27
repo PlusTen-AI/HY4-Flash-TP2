@@ -27,6 +27,8 @@ Segments (each prints one line; the last line says PASS or FAIL):
   multi    4 slots, 7 requests arriving by rounds (thinking budget, sampled, penalised, a 3-chunk prompt, tool forcing,
            budget 0, thinking off with forced call tokens on the prompt's end), EOS drafts now and then: each = its plain
            decoding alone; B = 1 … 4 rounds seen
+  pieces   server.decode_chunk: a long prompt arriving while another request decodes is read in pieces (≥ MIN_PIECE
+           rows, inside the base's chunks, a round between two); both = plain's
   ctxend   a reply that runs to the context's end (max_tokens = context − prompt, as the HTTP front sets it): no row at
            the context, the drafts stop near it, tokens = plain's
   metrics  every segment: the scheduler's vLLM counters (num_drafts / num_draft_tokens / num_accepted_tokens) = the
@@ -293,7 +295,8 @@ class FakeEngine:
         pass
 
     def patch_on(self, name):
-        return True
+        # (P250 prob_draft's / P253 draft_gate's verify rules are not modelled: every draft up to the cap is verified)
+        return name not in ("prob_draft", "draft_gate")
 
     def close(self):
         pass
@@ -728,6 +731,45 @@ def seg_multi():
           f"{eng.n['zero']} (want {want_zero}) · missed {eng.n['missed']} · {mline(s)}")
 
 
+def seg_pieces():
+    """server.decode_chunk: a 9000-token prompt (chunks of 4096) arriving while another request decodes is read in
+    pieces of 1024 inside the chunks (each ≥ MIN_PIECE, the chunk's rest too) with rounds between; alone, whole chunks.
+    Both requests' tokens = plain decoding's; the prompt's rows are the same chunks' worth either way."""
+    from scheduler import MIN_PIECE
+    descs = [R(rand_toks(600, 61), 300), R(rand_toks(9000, 62), 40)]
+    refs = [plain(d, CTX, chunk=4096) for d in descs]
+    out = {}
+    for dc in (0, 1024):
+        eng = FakeEngine(4, CTX, accept=lambda s, p, n: mix(p, 9) % 6)
+        s = make_sched(eng, 5, chunk=4096)
+        s.dchunk = dc
+        got = [{"toks": [], "fin": None} for _ in descs]
+        reqs = [d.req(o, str(i)) for i, (d, o) in enumerate(zip(descs, got))]
+        s.inbox = Feed(s, list(zip([0, 3], reqs)))
+        calls = []
+        for name in ("fill", "step"):
+            f = getattr(eng, name)
+
+            def rec(ids, pos, slot, ss, *x, f=f):
+                if slot == [1]:
+                    calls.append((pos[0], pos[-1] + 1, eng.n["rounds"]))
+                return f(ids, pos, slot, ss, *x)
+            setattr(eng, name, rec)
+        s.run()
+        out[dc] = ([(o["toks"], o["fin"]) for o in got], calls, metrics_ok(s, eng))
+    base, cut = out[0][1], out[1024][1]
+    whole = [(a, b) for a, b, _ in base] == [(0, 4096), (4096, 8192), (8192, 9000)]
+    inside = all(any(a0 <= a < b <= b0 for a0, b0, _ in base) for a, b, _ in cut)
+    sizes = all(b - a >= MIN_PIECE for a, b, _ in cut)
+    joined = [a for a, _, _ in cut[1:]] == [b for _, b, _ in cut[:-1]] and cut[0][0] == 0 and cut[-1][1] == 9000
+    between = sum(1 for x, y in zip(cut, cut[1:]) if y[2] > x[2])
+    same = out[0][0] == refs and out[1024][0] == refs
+    check("pieces", whole and inside and sizes and joined and between >= len(cut) - 3 and same and out[1024][2],
+          f"9000-token prompt beside a decoding one: chunks {[(a, b) for a, b, _ in base]} → pieces "
+          f"{[(a, b) for a, b, _ in cut]} (inside the chunks {inside}, ≥ {MIN_PIECE} rows {sizes}, a round between "
+          f"{between}/{len(cut) - 1}) · tokens = plain {same}")
+
+
 def seg_ctxend():
     ctx = 1200
     P = rand_toks(1000, 51)
@@ -795,7 +837,7 @@ def quiet():
 def main():
     global VCOST
     quiet()
-    runs = [(False, f) for f in (seg_accept, seg_forced, seg_copy, seg_multi, seg_ctxend)]
+    runs = [(False, f) for f in (seg_accept, seg_forced, seg_copy, seg_multi, seg_pieces, seg_ctxend)]
     runs += [(True, f) for f in (seg_accept, seg_forced, seg_copy, seg_multi, seg_ctxend)] + [(False, seg_vcost)]
     for on, fn in runs:
         if on != VCOST:

@@ -374,7 +374,9 @@ __global__ void __launch_bounds__(128) k_query(const bf16* __restrict__ qi, cons
 // w, w + 8; else warp w has rows 4w … 4w+3, every n-tile).
 // One score: d_h = q8_h · k8 over 4 m16n8k32 MMAs (k fed as 32t + 8kk + i, the same map for A and B); per lane the
 // pair (h, h + 8): w_h·relu(d_h) + w_{h+8}·relu(d_{h+8}), then xor 4, 8, 16 (head bits 0, 1, 2); × s_g.
-template <bool PDL = false>  // (P380)
+// R8 (P562 idx_mdec): a tile of 5 … 8 rows (a verify block) as two 4-row halves × 4 warps each (n-tiles w & 3 + 4i),
+// not 2 busy warps of 8 — the same per-(row, group) code: same bits.
+template <bool PDL = false, bool R8 = false>  // (P380)
 __global__ void __launch_bounds__(256) k_score(const uint8_t* __restrict__ q8, const float* __restrict__ wq,
                                                const IdxSeq* __restrict__ seqs, int B, int r0, int nrows, IdxCache c,
                                                float* __restrict__ L, int ldl) {
@@ -412,6 +414,7 @@ __global__ void __launch_bounds__(256) k_score(const uint8_t* __restrict__ q8, c
   const int w = tid >> 5, lane = tid & 31, g8 = lane >> 2, t4 = lane & 3;
   int ra, rn, ntb, nts;
   if (tn <= 4) ra = 0, rn = tn, ntb = w, nts = 8;
+  else if (R8 && tn <= 8) ra = 4 * (w >> 2), rn = min(4, tn - ra), ntb = w & 3, nts = 4;
   else ra = 4 * w, rn = min(4, tn - 4 * w), ntb = 0, nts = 1;
   if (rn <= 0) return;
   uint32_t A[4][16];
@@ -727,9 +730,11 @@ void idx_score(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, in
                IdxCache c, float* L, int ldl, cudaStream_t s) {
   const int ul = idx_local_groups(max_pos / 4, c.rank, c.nrank);
   if (rows <= 0 || ul <= 0) return;
+  const bool r8 = patch::on(patch::idx_mdec);  // P562
   if (p380::on(rows))  // P380
-    p380::launch(k_score<true>, dim3(cdiv(ul, kSC), cdiv(rows, kTR) + B), dim3(256), 0, s, q8, wq, seqs, B, r0, rows, c,
-                 L, ldl);
+    p380::launch(r8 ? k_score<true, true> : k_score<true>, dim3(cdiv(ul, kSC), cdiv(rows, kTR) + B), dim3(256), 0, s, q8,
+                 wq, seqs, B, r0, rows, c, L, ldl);
+  else if (r8) k_score<false, true><<<dim3(cdiv(ul, kSC), cdiv(rows, kTR) + B), 256, 0, s>>>(q8, wq, seqs, B, r0, rows, c, L, ldl);
   else k_score<<<dim3(cdiv(ul, kSC), cdiv(rows, kTR) + B), 256, 0, s>>>(q8, wq, seqs, B, r0, rows, c, L, ldl);
 }
 

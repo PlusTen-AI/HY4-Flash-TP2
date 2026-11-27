@@ -64,15 +64,18 @@ torch::Tensor q_absorb(torch::Tensor q, torch::Tensor uk_hi, torch::Tensor uk_lo
 }
 
 torch::Tensor g_ws;
+constexpr int64_t kCanary = int64_t(1) << 20;  // bytes past the workspace, 0xA5: an overflow shows there
+size_t g_ws_n = 0;
 // mode 0: o bf16 [M, nh, 512] · 1: o and o32 · 2: part fp32 [nh/16, M, slab]
 std::vector<torch::Tensor> core(torch::Tensor q576, int h0, int nh, torch::Tensor sink, torch::Tensor list,
                                 torch::Tensor krow, torch::Tensor rows, torch::Tensor cache, int ring, int split,
                                 int rank, int mode, bool exact_p) {
   const int M = int(rows.size(0)), H = int(q576.size(1));
   const int ld = list.numel() ? int(list.size(1)) : 0;
-  if (!g_ws.defined()) {
-    const size_t n = hy4::attn_core_ws_bytes(64, 64, hy4::kAttnMaxList);
-    g_ws = torch::zeros({int64_t(n)}, q576.options().dtype(torch::kUInt8));
+  if (!g_ws.defined()) {  // the engine's way (model.cc aws_): sized once, with the patches as they are now
+    g_ws_n = hy4::attn_core_ws_bytes(64, 64, hy4::kAttnMaxList);
+    g_ws = torch::zeros({int64_t(g_ws_n) + kCanary}, q576.options().dtype(torch::kUInt8));
+    g_ws.narrow(0, int64_t(g_ws_n), kCanary).fill_(0xA5);
   }
   auto fo = q576.options().dtype(torch::kFloat32);
   torch::Tensor o, o32, part;
@@ -142,6 +145,10 @@ void pool_free() {
 }
 
 void set_patch(const std::string& n, bool on) { hy4::patch::set(n, on); }
+int64_t ws_bytes(int M, int nh, int ld) { return int64_t(hy4::attn_core_ws_bytes(M, nh, ld)); }
+// true: nothing written past core's workspace since it was allocated
+bool ws_intact() { return !g_ws.defined() || bool(g_ws.narrow(0, int64_t(g_ws_n), kCanary).eq(0xA5).all().item<bool>()); }
+void dec_step(bool on) { hy4::attn_dec_step(on); }
 
 // L2 flush by reading 256 MB (clean: a write flush leaves dirty lines whose write-back lands in the timed call)
 torch::Tensor g_flush, g_sink;
@@ -186,6 +193,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ring_store", &ring_store);
   m.def("flush", &flush);
   m.def("set_patch", &set_patch);
+  m.def("ws_bytes", &ws_bytes);
+  m.def("ws_intact", &ws_intact);
+  m.def("dec_step", &dec_step);
   m.def("big_cache", &big_cache);
   m.def("pool_free", &pool_free);
   m.def("wkvb_pack12", &wkvb_pack12);

@@ -18,7 +18,7 @@ import ext  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--log", default="/tmp/build-attn.log")
-ap.add_argument("--patches", default="attn_dec,attn_kvb12", help="comma list of patch names to compare with the base")
+ap.add_argument("--patches", default="attn_dec,attn_kvb12,attn_mrow", help="comma list of patch names to compare with the base")
 ap.add_argument("--no-time", action="store_true")
 ap.add_argument("--model", default="", help="checkpoint dir: also the kv_b 12-bit fit (section 3)")
 a = ap.parse_args()
@@ -28,9 +28,11 @@ dev = "cuda"
 BF, F32, I32 = torch.bfloat16, torch.float32, torch.int32
 DSA_T, SWA_T, RING = 1e7, 1e4, 520
 E = torch.empty(0, device=dev)
+m.dec_step(True)  # decode / verify rows at any M (M ≥ 65: never the prefill-rule P520)
 gen = torch.Generator().manual_seed(7)
 torch.manual_seed(7)
 PATCHES = [p for p in a.patches.split(",") if p]
+ROWS128 = ("attn_mrow",)  # patches also checked at M = 65 … 128 (decode / verify steps up to 128 rows)
 
 
 def say(tag, msg):
@@ -139,7 +141,7 @@ def kvb_rand():
 def calls(name, M, ctx, xp):
     """closures returning lists of output tensors on fixed inputs (made here once)"""
     out = []
-    if name == "attn_dec":
+    if name in ("attn_dec", "attn_mrow"):
         li, rw = mixed_lists(M, ctx)
         q = q_rand(M, 32, 0.15)
         out.append(lambda: core(q, 0, 32, SINK, li, E, rw, caches[ctx], 0, 2, 0, 2, xp=xp))  # DSA partial (engine)
@@ -185,7 +187,7 @@ def calls(name, M, ctx, xp):
 
 for name in PATCHES:
     res, good, n = [], True, 0
-    for M in (1, 2, 3, 5, 6, 7, 11, 16, 17, 23, 24, 40, 64):
+    for M in (1, 2, 3, 5, 6, 7, 11, 16, 17, 23, 24, 40, 64) + ((65, 96, 127, 128) if name in ROWS128 else ()):
         for ctx in CTXS:
             for xp in (False, True):
                 if xp and (ctx != 8192 or M not in (1, 6, 23)):

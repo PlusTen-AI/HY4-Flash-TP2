@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <vector>
 
 #include "core/log.h"
 #include "kernels/exl3/exl3_dq.cuh"
@@ -62,7 +63,7 @@ __device__ __forceinline__ void dec4(uint32_t w, int lane, uint32_t (&b0)[2], ui
   const uint32_t ww[2] = {__shfl_sync(0xffffffffu, w, (lane + 31) & 31), w};
   exl3::lane_frag<4>(ww, lane, b0, b1);
 }
-#include "kernels/moe/moe_tile.cuh"  // Tile<K2>: the expert kernels' tile format (K 4: dec4, K 3.5)
+#include "kernels/moe/moe_tile.cuh"  // Tile<K2>: the expert kernels' tile format (K 4: dec4, K 3.5, K 3)
 
 // Unnormalized WHT of 128 fp32 values, lane l holds 4l..4l+3: strides 1, 2 in-lane, then 4 … 64 (xor 1 … 16);
 // lower index gets lo + hi, upper lo − hi (tools/ref/exl3_ref.py fwht order)
@@ -828,6 +829,7 @@ namespace {
 #include "kernels/moe/p271_moe_pf_dn.cuh"
 #include "kernels/moe/p272_moe_route_pf.cuh"
 #include "kernels/moe/p410_moe_dec_q.cuh"
+#include "kernels/moe/p550_moe_quad_ld.cuh"
 }  // namespace
 
 // ---- host -----------------------------------------------------------------------------------------------------
@@ -845,6 +847,8 @@ struct MoeScratch {
   int* cnt = nullptr;          // P271: [T][6] combine tickets (0 between calls)
   float* dq_s = nullptr;       // P410: gate/up [2][512][768] + down [512][1536] fp32 sums
   p410::Ctr* dq_c = nullptr;   // P410: counters (0 between calls)
+  float* q_s = nullptr;        // P550: P410's sums at ≤ 128 rows
+  p550::Ctr* q_c = nullptr;    // P550: counters (0 between calls)
 };
 
 MoeScratch* moe_scratch(int max_rows) {
@@ -866,15 +870,22 @@ MoeScratch* moe_scratch(int max_rows) {
   CUDA_CHECK(cudaMalloc(&s->dq_s, size_t(p410::kPMax) * (2 * kMoeInterR + kLatent) * 4));
   CUDA_CHECK(cudaMalloc(&s->dq_c, sizeof(p410::Ctr)));
   CUDA_CHECK(cudaMemset(s->dq_c, 0, sizeof(p410::Ctr)));  // P410's counters are 0 between calls
+  CUDA_CHECK(cudaMalloc(&s->q_s, size_t(std::min(max_rows, p550::kTMax)) * kTopK * (2 * kMoeInterR + kLatent) * 4));
+  CUDA_CHECK(cudaMalloc(&s->q_c, sizeof(p550::Ctr)));
+  CUDA_CHECK(cudaMemset(s->q_c, 0, sizeof(p550::Ctr)));
   static bool attr = false;
   if (!attr) {
-    for (auto f : {k_gu_pf<8, false>, k_gu_pf<7, false>, k_gu_pf<8, true>, k_gu_pf<7, true>})
+    for (auto f : {k_gu_pf<8, false>, k_gu_pf<7, false>, k_gu_pf<6, false>, k_gu_pf<8, true>, k_gu_pf<7, true>,
+                   k_gu_pf<6, true>})
       CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, kPfSmemGU));
-    for (auto f : {k_dn_pf<8, false>, k_dn_pf<7, false>, k_dn_pf<8, true>, k_dn_pf<7, true>})
+    for (auto f : {k_dn_pf<8, false>, k_dn_pf<7, false>, k_dn_pf<6, false>, k_dn_pf<8, true>, k_dn_pf<7, true>,
+                   k_dn_pf<6, true>})
       CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, kPfSmemD));
-    for (auto f : {p270::k_gu<8, false>, p270::k_gu<7, false>, p270::k_gu<8, true>, p270::k_gu<7, true>})
+    for (auto f : {p270::k_gu<8, false>, p270::k_gu<7, false>, p270::k_gu<6, false>, p270::k_gu<8, true>,
+                   p270::k_gu<7, true>, p270::k_gu<6, true>})
       CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, p270::kSmem));
     CUDA_CHECK(cudaFuncSetAttribute(p272::kern(), cudaFuncAttributeMaxDynamicSharedMemorySize, p272::kC::SMEM));
+    p550::attrs();
     attr = true;
   }
   return s;
@@ -884,7 +895,7 @@ void moe_scratch_free(MoeScratch* s) {
   if (!s) return;
   cudaFree(s->logits), cudaFree(s->hist), cudaFree(s->members), cudaFree(s->items), cudaFree(s->info);
   cudaFree(s->xh), cudaFree(s->xd), cudaFree(s->o), cudaFree(s->ticket), cudaFree(s->cnt);
-  cudaFree(s->dq_s), cudaFree(s->dq_c);
+  cudaFree(s->dq_s), cudaFree(s->dq_c), cudaFree(s->q_s), cudaFree(s->q_c);
   delete s;
 }
 
@@ -923,9 +934,23 @@ void moe_pair_interleave(uint32_t* buf, size_t pairs, int k2) {
   }
 }
 
+void moe_quad_pack(uint32_t* buf, size_t rows, int k2) {
+  if (!moe_k2_ok(k2) || rows % 2) qlog::fail("moe", "quad_pack: bitrate K %d/2, %zu k tile rows", k2, rows);
+  const size_t w = moe_tile_words(k2), row = 48 * 2 * w;  // words a k tile row (48 interleaved pairs)
+  std::vector<uint32_t> t(2 * row);
+  for (size_t r = 0; r < rows / 2; ++r) {
+    uint32_t* q = buf + r * 2 * row;
+    for (size_t j = 0; j < 48; ++j)
+      for (size_t kl = 0; kl < 2; ++kl)
+        for (size_t i = 0; i < w; ++i)
+          for (size_t m = 0; m < 2; ++m) t[j * 4 * w + 4 * i + 2 * kl + m] = q[kl * row + j * 2 * w + 2 * i + m];
+    std::memcpy(q, t.data(), 2 * row * 4);
+  }
+}
+
 void moe_tile_dequant(const uint32_t* tiles, int n, int k2, half* out, cudaStream_t s) {
   if (!moe_k2_ok(k2)) qlog::fail("moe", "tile_dequant: bitrate K %d/2 not supported", k2);
-  (k2 == 7 ? k_tile_dq<7> : k_tile_dq<8>)<<<cdiv(n, 8), 256, 0, s>>>(tiles, n, out);
+  (k2 == 6 ? k_tile_dq<6> : k2 == 7 ? k_tile_dq<7> : k_tile_dq<8>)<<<cdiv(n, 8), 256, 0, s>>>(tiles, n, out);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -956,13 +981,22 @@ void moe_experts(const MoeW& W, MoeScratch* sc, const bf16* xl, const int* ids, 
   const bool dec = T <= kDecMax;
   const int R = dec ? kRowsDec : kRowsPf;
   const int items = std::min(P, P / R + std::min(P, kExperts));  // ≥ Σ_e ⌈count_e / R⌉
+  if (W.quad && T <= p550::kTMax) {  // P550: P410's queue on quads at every T ≤ 128 (T = 1 too)
+    if (!moe_k2_ok(W.k2)) qlog::fail("moe", "experts: bitrate K %d/2 not supported", W.k2);
+    const p550::Args A{ExpArgs{W, sc->items, sc->info, sc->members, xl, sc->xh, sc->xd, sc->o, w, P}, ids, sc->hist,
+                       sc->items, sc->info, sc->members, sc->xh, sc->q_s, sc->q_s + size_t(2) * P * kMoeInterR,
+                       sc->q_c, yl, T};
+    (W.k2 == 6 ? p550::run_dec<6> : W.k2 == 7 ? p550::run_dec<7> : p550::run_dec<8>)(A, s);
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
   if (dec && T >= p410::kTMin && patch::on(kP410)) {  // plan, then one persistent queue kernel (rotation … combine)
     if (!moe_k2_ok(W.k2)) qlog::fail("moe", "experts: bitrate K %d/2 not supported", W.k2);
     const p410::Args A{ExpArgs{W, sc->items, sc->info, sc->members, xl, sc->xh, sc->xd, sc->o, w, P}, ids, sc->hist,
                        sc->items, sc->info, sc->members, sc->xh, sc->dq_s, sc->dq_s + size_t(2) * P * kMoeInterR,
                        sc->dq_c, yl, T};
-    (W.il ? (W.k2 == 7 ? p410::run<7, true> : p410::run<8, true>)
-          : (W.k2 == 7 ? p410::run<7, false> : p410::run<8, false>))(A, s);
+    (W.il ? (W.k2 == 6 ? p410::run<6, true> : W.k2 == 7 ? p410::run<7, true> : p410::run<8, true>)
+          : (W.k2 == 6 ? p410::run<6, false> : W.k2 == 7 ? p410::run<7, false> : p410::run<8, false>))(A, s);
     CUDA_CHECK(cudaGetLastError());
     return;
   }
@@ -975,8 +1009,17 @@ void moe_experts(const MoeW& W, MoeScratch* sc, const bf16* xl, const int* ids, 
   }
   ExpArgs a{W, sc->items, sc->info, sc->members, xl, sc->xh, sc->xd, sc->o, w, P};
   if (!moe_k2_ok(W.k2)) qlog::fail("moe", "experts: bitrate K %d/2 not supported", W.k2);
-  const bool k35 = W.k2 == 7;  // K 3.5 experts: the same kernels on Tile<7>; W.il (P480): on interleaved pairs
-#define MOE_TILE_K(k) (W.il ? (k35 ? k<7, true> : k<8, true>) : (k35 ? k<7, false> : k<8, false>))
+  // K 3.5 / K 3 experts: the same kernels on Tile<7> / Tile<6>; W.il (P480): on interleaved pairs
+  const int k2 = W.k2;
+#define MOE_TILE_K(k)                                                       \
+  (W.il ? (k2 == 6 ? k<6, true> : k2 == 7 ? k<7, true> : k<8, true>)        \
+        : (k2 == 6 ? k<6, false> : k2 == 7 ? k<7, false> : k<8, false>))
+  if (W.quad) {  // P550 (T > 128): P270's gate/up and k_dn_pf on quads, then k_comb (P270 / P271 switches not read)
+    (k2 == 6 ? p550::run_pf<6> : k2 == 7 ? p550::run_pf<7> : p550::run_pf<8>)(a, items, s);
+    k_comb<<<T, kLatent / 4, 0, s>>>(sc->o, ids, yl);
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
   const bool on270 = !dec && patch::on(kP270);
   if (!on270) k_rot<<<P, 256, 0, s>>>(xl, ids, P, W.suh_gu, sc->xh);
   if (dec) {

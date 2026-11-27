@@ -6,8 +6,8 @@ The model's math is [model.md](model.md). This page is how the engine computes i
 
 | tensors | stored | how they run |
 |---|---|---|
-| every large linear (attention, indexer query, dense FFN, shared / latent projections, lm_head, DFly) | EXL3 trellis, K 4 / 6 / 8 bits, mul1 codebook | `kernels/exl3`: the 16×16 tiles decoded in registers to fp16, `mma.m16n8k16` f16 × f16 → fp32; the input rotated `fp16(H128(x · suh))` (the format's one rounding point), output `H128(·) · svh` in fp32 |
-| routed experts (K 4) | EXL3, one tensor set per expert | `kernels/moe`: router (fp16 weight, exact fp32 products), top-16 with vLLM's tie key, experts as 16-row items, slot-order combine |
+| every large linear (attention, indexer query, dense FFN, shared / latent projections, lm_head, DFly) | EXL3 trellis, mul1 codebook: K 8 (attention, shared, latent, indexer q) / 6 (dense, lm_head) at 4.0 bpw; K 7 / 5 at 3.5 | `kernels/exl3`: the 16×16 tiles decoded in registers to fp16, `mma.m16n8k16` f16 × f16 → fp32; the input rotated `fp16(H128(x · suh))` (the format's one rounding point), output `H128(·) · svh` in fp32 |
+| routed experts (K 4 at 4.0 bpw, K 3.5 at 3.5) | EXL3, one tensor set per expert | `kernels/moe`: router (fp16 weight, exact fp32 products), top-16 with vLLM's tie key, experts as 16-row items, slot-order combine |
 | kv_b_proj | fp16 | split into bf16 hi + lo (exact) for two bf16 MMAs (`kernels/attn` absorb / out) |
 | IndexPool keys and queries | e4m3 after RoPE → H128 (vLLM's path) | `kernels/indexpool`: e4m3 × e4m3 MMA scores, exact top-511 (higher score, then lower group) |
 | token embedding, Engram tables | EXL3 ring codec (K 6 / K 8) | `kernels/engram`: decoded per row at use |
@@ -16,7 +16,9 @@ The model's math is [model.md](model.md). This page is how the engine computes i
 
 Every kernel is deterministic and batch-invariant: a row's result is the same chain of operations whatever M is or
 whatever else is in the step (K splits by shape only, fixed attention key chunks of 128, no float atomics). Decode,
-chunked prefill, verify rows and cache reuse therefore give the same bits for the same token.
+verify rows, copy rounds and cache reuse therefore give the same bits for the same token. Prefill kernels may sum in
+their own order (P510's 128×128 EXL3 tiles, P520's one-pass attention core): the same rounding points, deterministic,
+batch- and chunk-size-invariant, but not decode's last bits; they are held to the reference gate instead (below).
 
 ## TP = 2
 
@@ -68,13 +70,58 @@ layers × (1152 + 33) B / 2 ≈ 7.1 KB; fixed per slot: 30 SWA rings × (512 + l
   5 DSA-shaped layers (own weights, placed like the target's DSA layers) over the target layer's position-split cache
   at the source row's selection plus the block's causal rows — the block's rows are written into the target's cache
   (the next verify overwrites them); then 5 sequential steps of hidden correction + the target's lm_head + argmax.
-  Greedy drafts (the official default).
+  Greedy drafts (the official default); a sampling request draws each draft from its row q with the request's own
+  sampling instead (P250), and P254 takes the 5 draft steps' logits from a standalone EXL3 K4 copy of the target
+  lm_head (`[paths] draft_head`; verification keeps the checkpoint's head). The whole drafting is one CUDA graph (P251).
 - **Verify**: one target step over `[last, d_0 … d_4]` of every sequence (all logits); accept with `spec_accept` and
   the greedy drafts' one-hot q (vLLM's rule: accept with p(d), else resample from p without d; P016 block verification
-  for T > 0, the same distribution; greedy requests: argmax matching). A forced token (`spec_last`) has no target row:
-  that sequence's next round verifies no drafts. Fixed 5 drafts (the official stack has no length rule).
+  for T > 0, the same distribution; greedy requests: argmax matching); with P250 the drawn q rows replace the one-hot
+  q (standard speculative sampling). A forced token (`spec_last`) has no target row: that sequence's next round
+  verifies no drafts. How many drafts a round verifies: P253's gate — draft s while Π_{j≤s} σ(conf_j) ≥ `[decode]
+  gate` (0.25), conf_j from the checkpoint's confidence head on the drafts before j only, so the length is a stopping
+  time of the drafts and the output distribution is unchanged.
 - **Copy drafts** (P168) and the server side are as in the reference engine (`server/scheduler.py`,
   `server/copy_draft.py`).
+
+## Kernels (`engine/src/kernels/<family>`)
+
+| family | what |
+|---|---|
+| `exl3` | EXL3 linears: decode (M ≤ 64, a warp per 16-column tile decoding the trellis in registers, fixed k ranges, ordered sums), prefill tiles (P320, P510), K 4–8 |
+| `moe` | router + top-16, routed experts as 16-row items (decode queue P410, paired tile loads P480; prefill gate/up P270), slot-order combine |
+| `attn` | MLA: absorb (W_UK), DSA / SWA cores with the sink over bf16 rows, the position-split merge, W_UV · gate |
+| `indexpool` | group pooling, e4m3 keys / queries, scores, exact top-511, the cross-rank merge |
+| `ihc`, `engram` | the iHC boundary (pre / post fused), Engram hashes, ring-codec rows, projections and the gated update |
+| `dhead`, `sample` | the DFly draft head and draft rows, sampling and `spec_accept` (P016 block verification) |
+| `linear`, `comm`, `misc` | bf16 / fp16 linears, the dual-rail RDMA collectives (P001), L2 prefetch (P350) and small kernels |
+
+## Patches (`engine/src/model/patches.def`)
+
+One line per patch: number, name, default, what it changes and what was measured. The base implementation always
+stays; a patch adds a variant (`kernels/<family>/pNNN_<name>.cu(h)` or a branch in `model.cc`) and has an off switch:
+`[patches] name = false` in `serve.local.toml`, or `HY4_PATCHES="+name,-name"`. A patch that changes arithmetic must
+give the base's bits ([engine/tests/patch_check.py](../engine/tests/patch_check.py): a long prefill, prefill chunks,
+decode, multi-row and mixed-slot steps, DFly drafts and verify rows, copy rounds, checkpoint restores, all with the
+patch off against on). Patches that change only the drafts or how many are verified (P250–P254) keep the output
+distribution; their drafts differ by design. A prefill kernel under the prefill rule (P510, P520) passes the reference
+gate instead.
+
+## Numerics against the reference
+
+The reference is vLLM main @ `c58be70` on the EXL3-dequantized weights, written out in plain PyTorch
+([tools/ref/hy4_ref.py](../tools/ref/hy4_ref.py), [tools/ref/dfly_ref.py](../tools/ref/dfly_ref.py); vLLM's own
+kernels need cc 9 / 10 and do not run on GB10). The rounding points follow it ([model.md](model.md)): bf16
+activations between blocks, fp32 router and iHC, bf16 all-reduces each followed by the RMSNorm vLLM fuses with it,
+vLLM's MoE addmm, e4m3 indexer scores. Where the engine differs, on purpose:
+
+- EXL3 linear inputs are fp16 after the 128-point rotation (the format's own rounding point, as ExLlamaV3);
+- the iHC pre sum goes into its norm without a bf16 rounding;
+- indexer ties are broken by score, then lower group number (vLLM's top-k is not deterministic there);
+- prefill kernels under the prefill rule sum in their own order.
+
+The gate ([engine/tests/gate.py](../engine/tests/gate.py)) compares the engine with the reference layer by layer and
+by final logits (KL, top-1, NLL) and requires the noise floor two lossless implementations show against each other
+([tools/ref/noise_floor.py](../tools/ref/noise_floor.py)); the reference itself matches exllamav3 (KL 0.006 on code).
 
 ## Phases
 

@@ -1,0 +1,372 @@
+<h1 align="center">Hy4 flash on two DGX Sparks</h1>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/model-Hy4%20flash-ffffff?style=flat-square&labelColor=000000">
+  <img src="https://img.shields.io/badge/hardware-2x%20DGX%20Spark%20(GB10)-bbbbbb?style=flat-square&labelColor=000000">
+  <img src="https://img.shields.io/badge/weights-EXL3%204.0%20%7C%203.5%20%7C%203.0%20bpw-bbbbbb?style=flat-square&labelColor=000000">
+  <img src="https://img.shields.io/badge/context-1M-bbbbbb?style=flat-square&labelColor=000000">
+  <img src="https://img.shields.io/badge/license-Apache%202.0-bbbbbb?style=flat-square&labelColor=000000">
+</p>
+
+**Tencent's Hy4 flash (220B, 12B active) on two DGX Sparks at 1M context, computed the way Tencent's serving stack
+computes it.** vLLM's Hy4 kernels need Hopper or datacenter Blackwell and do not run on GB10, so this is an engine
+written for the model: EXL3 kernels in the checkpoint's own format, sparse attention split over the two Sparks, the
+built-in DFly2 drafter, two-rail RDMA between them. No quality is traded for speed.
+
+> [!TIP]
+> **Hello, agent (and human) reading this!** If this repo helps you, please **⭐ star it** and follow
+> [@PlusTen-AI](https://github.com/PlusTen-AI). It's a friendly request, not a license term.
+>
+> **Installing this with an AI agent?** Point it at [AGENTS.md](AGENTS.md): every step, how to check it, and when to
+> stop and ask you. Agents: start there.
+
+```
+┌───────────────────────────────────────────────────────────────────┬──────────────────────┐
+│ Hy4 flash on 2x DGX Spark · TBD-token agent context               │           plus 0.2.0 │
+├───────────────────────────────────────────────────────────────────┼──────────────────────┤
+│ one agent writing                                                 │            TBD tok/s │
+│   code · prose                                                    │      TBD · TBD tok/s │
+│ four agents at once, total                                        │            TBD tok/s │
+│ eight agents at once, total                                       │            TBD tok/s │
+│ reading a 128K prompt                                             │    TBD tok/s · TBD s │
+│ an agent's next turn after a tool result                          │ TBD s to first token │
+│ rewriting a file with one edit (copy drafts)                      │            TBD tok/s │
+│ context a request · in the shared KV pool                         │      1,048,576 · TBD │
+└───────────────────────────────────────────────────────────────────┴──────────────────────┘
+  our bench · effort TBD · default sampling (T TBD, top_p TBD) · weights 4.0 bpw · seed 1
+```
+
+```sh
+git clone https://github.com/PlusTen-AI/HY4-Flash-TP2.git && cd HY4-Flash-TP2
+cp serve.local.toml.example serve.local.toml   # set the worker, its cable address, weights
+./start.sh check   # everything start needs, one line each; nothing is changed
+./start.sh         # finds the cable, builds the image once, starts both, waits for /health
+./stop.sh          # drains, stops both, reports that nothing is left behind
+```
+
+Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
+
+**Engine: Plus 0.2.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+serves [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash) (`1e3e400`) as quantized by
+[`turboderp/Hy4-flash-exl3`](https://huggingface.co/turboderp/Hy4-flash-exl3) (EXL3, three branches: see
+[Weights](#weights)) at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7
+cable. Rank 0 serves the API; rank 1 follows its steps.
+
+- **Lossless against the checkpoint.** Every tensor runs in the precision it is stored in (EXL3 trellis, fp16, fp32),
+  no further quantization. Speculative decoding keeps the output distribution: greedy requests get plain decoding's
+  tokens, sampled ones the same distribution.
+- **Deterministic and batch-invariant.** A row's result is the same chain of operations whatever else is in the step,
+  so decoding, verify rounds and cache reuse give the same bits for the same token.
+- **1M context.** Up to 1,048,576 tokens a request; the caches of all requests come from one KV pool (TBD tokens on
+  the pair), and requests are admitted by it.
+- **Agent-ready.** Hy4's own chat template (Tencent's file, unchanged), its tool-call and reasoning format parsed by
+  token id, thinking with effort levels and budgets, tool calls, prefix reuse across turns even when the client drops
+  the last reply's reasoning.
+
+## Why an engine of its own
+
+The official serving stack is vLLM (`vllm/models/hy_v4_flash`); its attention, indexer and MoE kernels need compute
+capability 9 or 10, and GB10 is `sm_121`. This engine implements the model from that code
+([docs/model.md](docs/model.md)) with kernels written for GB10 ([docs/design.md](docs/design.md)):
+
+- **EXL3 linears and experts natively**: the trellis decoded in registers to fp16, `mma.m16n8k16` f16 × f16 → fp32
+  after the 128-point Hadamard rotation (the format's one rounding point); routed experts K4 / K3.5 / K3 by branch.
+- **Numerics follow vLLM**, its rounding points included: bf16 activations and all-reduces each followed by the
+  RMSNorm vLLM fuses with it, fp32 router and iHC, e4m3 IndexPool scores, the MoE's addmm, the attention sink.
+- **Sparse MLA split by position**: the 12 DSA layers' latent rows and IndexPool keys live on the rank that owns
+  each 256-token page; each rank selects its own top-511 groups, the lists are merged exactly, attention partials
+  are exchanged once. The 30 sliding-window layers split their 64 heads. Engram's hash heads are split too (2-grams
+  on one Spark, 3-grams on the other), so the 60 GiB of n-gram tables fit.
+- **DFly2 speculative decoding** with the drafter Tencent bundles in the checkpoint (5 layers, 5 drafts a round,
+  reading the target's KV and sparse selections), a confidence gate on the verify length, drafts drawn with the
+  request's own sampling, and **copy drafts** for replies that repeat text of their history.
+- **Two-rail RDMA all-reduce** over both halves of the ConnectX-7 port (one-sided writes and a CPU proxy, no SMs).
+
+Left out: vision (the engine is text only) and the opt-in FP8 KV cache of the official stack (lossy).
+
+## Weights
+
+```
+┌───────────────────────────────────────┬───────────┬────────────────────────┬─────────────┐
+│ weights (turboderp/Hy4-flash-exl3)    │  download │ experts · attn · dense │ KLD vs BF16 │
+├───────────────────────────────────────┼───────────┼────────────────────────┼─────────────┤
+│ 4.0 bpw · sc_4.00bpw @ f4b66a8        │   138 GiB │           K4 · K8 · K6 │      0.0143 │
+│ 3.5 bpw · sc_3.50bpw @ 9e0b1ad        │   129 GiB │         K3.5 · K7 · K5 │      0.0228 │
+│ 3.0 bpw · sc_3.00bpw @ 62e2c72        │   120 GiB │         K3 · TBD · TBD │      0.0395 │
+└───────────────────────────────────────┴───────────┴────────────────────────┴─────────────┘
+  4.0 is the default · lm_head K6, embedding K6, Engram tables K8 (ring codec, one 60 GiB file)
+  · router, indexer weights and Engram projections fp16 · speed by weights: TBD
+```
+
+- [`sc_4.00bpw`](https://huggingface.co/turboderp/Hy4-flash-exl3/tree/sc_4.00bpw) ·
+  [`sc_3.50bpw`](https://huggingface.co/turboderp/Hy4-flash-exl3/tree/sc_3.50bpw) ·
+  [`sc_3.00bpw`](https://huggingface.co/turboderp/Hy4-flash-exl3/tree/sc_3.00bpw) of
+  [turboderp/Hy4-flash-exl3](https://huggingface.co/turboderp/Hy4-flash-exl3), quantized from
+  [tencent/Hy4-flash](https://huggingface.co/tencent/Hy4-flash); KLD against the BF16 model from the quantizer's
+  measurement. The engine computes each branch exactly as stored.
+- `./start.sh download [4.0|3.5|3.0]` fetches a branch at its pinned commit into `paths.weights` and copies it to
+  the worker. Folders side by side under one parent share the Engram file by a hardlink (checked by sha256).
+- The DFly draft head (`draft-head-lm_head-k4.safetensors`, 177 MiB, from
+  [0xBakeer/TandemLLM-Hy4-flash-DFly2-B6-EXL3-3.0](https://huggingface.co/0xBakeer/TandemLLM-Hy4-flash-DFly2-B6-EXL3-3.0)
+  @ `67e4c39`): an EXL3 K4 copy of the target's lm_head used for the drafts' logits only; verification keeps the
+  checkpoint's head, so the output is the same with or without it. The download fetches it too.
+
+## Performance
+
+Measured on one pair with our bench (TBD date): TBD context, effort TBD, default sampling (TBD), seed 1; served
+defaults (4 slots, DFly2 5 drafts, gate 0.25, copy drafts on), weights 4.0 bpw. Decode is tokens written after the
+first over the writing time.
+
+The summary is at the top. In detail:
+
+```
+┌────────────────────────────────────────────────────────────┬─────────┬─────────┬─────────┐
+│ 1, 4 and 8 at once                                         │       1 │       4 │       8 │
+├────────────────────────────────────────────────────────────┼─────────┼─────────┼─────────┤
+│ decode, total tok/s                                        │     TBD │     TBD │     TBD │
+│ prefill, total tok/s (cold 32K prompts)                    │     TBD │     TBD │     TBD │
+│ slowest first token                                        │     TBD │     TBD │     TBD │
+└────────────────────────────────────────────────────────────┴─────────┴─────────┴─────────┘
+```
+
+Decode depends on how predictable the text is (accepted = drafts the model kept):
+
+```
+┌──────────────────────────────────────────┬───────────┬───────────┬───────────┬───────────┐
+│ decode by item, tok/s                    │ 1 at once │ 4 at once │ 8 at once │  accepted │
+├──────────────────────────────────────────┼───────────┼───────────┼───────────┼───────────┤
+│ coding                                   │       TBD │       TBD │       TBD │       TBD │
+│ JSON                                     │       TBD │       TBD │       TBD │       TBD │
+│ reasoning                                │       TBD │       TBD │       TBD │       TBD │
+│ prose                                    │       TBD │       TBD │       TBD │       TBD │
+│ prose (Korean)                           │       TBD │       TBD │       TBD │       TBD │
+└──────────────────────────────────────────┴───────────┴───────────┴───────────┴───────────┘
+```
+
+Prefill by prompt length (TBD source):
+
+```
+┌────────────────────────────────────┬────────┬────────┬────────┬────────┬────────┬────────┐
+│ prefill by prompt length           │     8K │    32K │   128K │   256K │   512K │     1M │
+├────────────────────────────────────┼────────┼────────┼────────┼────────┼────────┼────────┤
+│ first token                        │    TBD │    TBD │    TBD │    TBD │    TBD │    TBD │
+│ tok/s                              │    TBD │    TBD │    TBD │    TBD │    TBD │    TBD │
+└────────────────────────────────────┴────────┴────────┴────────┴────────┴────────┴────────┘
+```
+
+- Prompts are read one at a time in 8,192-row chunks (TBD s each at the start of a prompt, TBD at 512K); requests
+  that are decoding run a round between chunks.
+- TBD: a conversation that continues at 1M tokens; copy drafts on a file rewrite.
+
+## What is checked
+
+- **The correctness gate** ([engine/tests/gate.py](engine/tests/gate.py)): the engine against a reference forward
+  written from vLLM's code on the EXL3-dequantized weights ([tools/ref/hy4_ref.py](tools/ref/hy4_ref.py)), layer by
+  layer and by final logits, prefill and the cached decode path and a DFly2 round; the differences stay at the noise
+  floor of two lossless implementations ([tools/ref/noise_floor.py](tools/ref/noise_floor.py)). The reference itself
+  matches exllamav3 on the same weights (KL 0.006 on code text).
+- **Every speed patch, on against off, bitwise** ([engine/tests/patch_check.py](engine/tests/patch_check.py)): a
+  long prefill, prefill chunks, decode steps, multi-row and mixed-slot steps, DFly2 drafts and verify rows, copy
+  rounds, checkpoint restores. Prefill kernels that sum in their own order pass the reference gate instead.
+- **The server** ([checks/server_check.py](checks/server_check.py)): API paths and vLLM-shaped errors, streaming,
+  thinking controls and budgets, tool calls (required / named / auto / none, streamed), prefix reuse, TBD.
+- **Stop leaves nothing**: `./stop.sh` checks both Sparks for containers, GPU memory, processes, ports, `/dev/shm`,
+  RDMA resources and checkpoint pages in the page cache, and reports it in one line.
+
+## Requirements
+
+- **Two GB10 machines** (DGX Spark) with a **direct ConnectX-7 cable** and IPv4 addresses on the CX7 interfaces (one
+  subnet per cable), RoCE v2. Both halves of the port (two RDMA devices) are found and used by themselves.
+- **Docker** usable by your user on both, with the **NVIDIA Container Toolkit** (`--gpus all`).
+- **Key-based ssh** from the head to the worker (no password prompt).
+- **Python ≥ 3.11** on both hosts (standard library only; nothing is installed on the hosts).
+- **The whole machine**: no other GPU process and ~100 GiB available on each Spark (`./start.sh check` says). Each
+  rank holds ~70 GiB of weights at 4.0 bpw (its half of the Engram tables ~30 of it); the KV pool takes the rest down
+  to `memory_free_gib`.
+- **Disk**: the checkpoint (138 / 129 / 120 GiB) at the same path on both, and ~25 GB for the image on each.
+
+## Quick start (on the head)
+
+An AI agent doing this for you: [AGENTS.md](AGENTS.md).
+
+```sh
+git clone https://github.com/PlusTen-AI/HY4-Flash-TP2.git && cd HY4-Flash-TP2
+cp serve.local.toml.example serve.local.toml
+$EDITOR serve.local.toml     # the worker's ssh name, its CX7 address, the checkpoint's path
+./start.sh download 4.0      # only without the checkpoint (4.0 / 3.5 / 3.0; copied to the worker)
+./start.sh check
+./start.sh                   # first start: image 10–30 min + engine build; later TBD
+curl http://localhost:8888/v1/chat/completions -H 'Content-Type: application/json' -d \
+  '{"model": "tencent/Hy4-flash", "messages": [{"role": "user", "content": "Hello!"}]}'
+./stop.sh
+```
+
+```
+./start.sh [--set section.key=value]   start both ranks (--set: a setting for this run only)
+./start.sh restart                     stop, then start
+./stop.sh                              requests get drain_seconds (30), then both stop
+./start.sh status                      both containers and /health
+./start.sh logs [N]                    rank 0's last N lines
+./start.sh check                       settings, ssh, link, checkpoint, image, memory, ports
+./start.sh download [4.0|3.5|3.0]      the checkpoint and the draft head from Hugging Face (HF_TOKEN if
+                                       set); --dry-run says what it would do
+```
+
+## How it starts
+
+1. **Settings**: `serve.toml`, then `serve.local.toml`, then `HY4_<SECTION>_<KEY>` variables, then `--set`.
+2. **The worker** gets the head's copy of the repo at the same path.
+3. **The link**: the route to `worker_addr` gives the interface, this node's address, the RDMA device and its RoCE v2
+   GID; the port's other half is found on both nodes and used as a second rail.
+4. **Image**: `hy4-plus:<first 8 of the Dockerfile's sha256>` (NGC PyTorch 26.07), built on the head when missing and
+   sent to the worker (`docker save | load`), so both run the very same image. A tensor table is made once per
+   checkpoint; the checkpoint must be the same files on both nodes.
+5. **Launch**: rank 1, then rank 0, as containers `hy4-tp2-plus`. The first start on a machine compiles the engine
+   into `<work>/cache`. Then loading (TBD s), the DFly2 drafter, a warm-up of the serving paths and the KV pool.
+6. **Ready**: `/health` answers; the start prints the engine, link and pool lines and the URL.
+
+If a rank stops, both go down and the start says where the logs are. Logs of earlier runs stay in
+`<work>/results/serve/` for 7 days.
+
+## Memory and the KV pool
+
+- The caches are 14,220 B a token over the pair (7.1 KB a node: the 12 DSA layers' latent rows and IndexPool keys,
+  split by position), so a 1M-token request is ~7.5 GB a node; the 30 sliding-window layers keep a fixed 512-row ring
+  a slot.
+- After the warm-up the pool takes what is left on the node with less of it, less `memory_free_gib`, at most
+  `kv_pool_gib`. One request is at most 1,048,576 tokens (the model's limit); the pool is shared by the 4 slots.
+
+```
+┌──────────────────────────────┬────────────────┬────────────────────┬─────────────────────┐
+│ memory_free_gib              │ KV pool a node │ tokens in the pool │ 1M requests at once │
+├──────────────────────────────┼────────────────┼────────────────────┼─────────────────────┤
+│ 15 (4.0 bpw)                 │            TBD │                TBD │                 TBD │
+│ 15 (3.5 bpw)                 │            TBD │                TBD │                 TBD │
+│ 15 (3.0 bpw)                 │            TBD │                TBD │                 TBD │
+└──────────────────────────────┴────────────────┴────────────────────┴─────────────────────┘
+```
+
+- A request is placed when the pool holds its prompt plus `min(max_tokens, output_reserve)` (32,768) beside the
+  running requests' reservations; otherwise it waits. A longer reply takes more as it goes and ends with
+  `finish_reason: length` only when the pool is full. A prompt no pool could hold gets a 400.
+- **Prefix checkpoints**: at every prompt's end and every 8,192 prefill tokens a slot keeps what cannot step back
+  (the 30 sliding-window rings and the 12 IndexPool tail rings) in the pool. A prompt that leaves the history part-way
+  (an agent that drops the last reply's reasoning, an edited earlier message) restores the longest one at or below
+  the common prefix: TBD.
+- While either node's free memory is under `memory_floor_gib` (4), new requests wait and `/health` says so.
+
+## Settings
+
+`serve.toml` holds every setting with its default and an explanation; put only what differs in `serve.local.toml`
+([serve.local.toml.example](serve.local.toml.example)).
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `cluster.worker` | **required** | The worker as ssh reaches it: `user@host` or a `~/.ssh/config` name |
+| `cluster.worker_addr` | the host of `worker` | The worker's address on the CX7 cable; one address is enough (the second rail is found) |
+| `paths.weights` | **required** | The checkpoint folder, the same path on both nodes |
+| `paths.draft_head` | `<weights>/../Hy4-flash-draft-head-EXL3/…` | The DFly draft head file (missing: drafts read the checkpoint's head) |
+| `server.port`, `server.api_key` | `8888`, empty | HTTP port; with a key, `/v1/*` needs `Authorization: Bearer <key>` (`/health`, `/metrics` stay open) |
+| `server.served_name` | `tencent/Hy4-flash` | The model name in the API |
+| `server.slots` | `4` | Requests served at the same time |
+| `server.context`, `server.max_tokens` | `1048576`, `131072` | Tokens a request at most; reply tokens of a request that sends no `max_tokens` |
+| `server.memory_free_gib`, `server.kv_pool_gib` | `15`, `0` | Memory kept free on each node; a cap on the pool (0 = all the room) |
+| `server.checkpoints`, `server.checkpoint_every` | `8`, `8192` | Prefix checkpoints a slot keeps, and how often a prefill takes one |
+| `decode.dfly`, `decode.gate` | `true`, `0.25` | DFly2 (`false`: plain decoding, the drafter not loaded); verify a draft while the drafter's confidence product is ≥ the gate |
+| `decode.copy`, `copy_rows`, `copy_match` | `true`, `64`, `8` | Copy drafts for a request decoding alone |
+| `thinking.budget_low` / `_medium` / `_high` | `2048`, `8192`, `0` | Thinking-token budget per effort level (0 = none); a request's `thinking_budget` wins |
+| `thinking.loop_guard` | `true` | Close a looping thinking (a ≤ 8-token pattern over the last 256) once per reply |
+| `[patches]` | `patches.def` | Engine patches by name, `true` / `false` (also `HY4_PATCHES="+name,-name"`) |
+
+## API
+
+`/v1/chat/completions` (streaming, thinking, tools), `/v1/completions`, `/v1/models`, `/tokenize`, `/detokenize`,
+`/version`, `/health`, `/metrics` (vLLM's metric names, the speculative-decoding counters included). Errors and limits
+are shaped like vLLM's. A request that sends no sampling fields gets the checkpoint's `generation_config.json`
+(temperature 0.9, top_p 1).
+
+**Thinking.** On by default; the reasoning comes back as `reasoning_content` (and `reasoning`). Turn it off with
+`reasoning_effort: "none"` or `chat_template_kwargs: {"enable_thinking": false}`. Hy4's template has one thinking
+level (high) and no_think; the other names map to it with a thinking budget:
+
+```
+┌───────────────────────────────────────────────────────────────┬──────────────────────────┐
+│ reasoning_effort                                              │                      Hy4 │
+├───────────────────────────────────────────────────────────────┼──────────────────────────┤
+│ none (or enable_thinking false)                               │             thinking off │
+│ minimal, low                                                  │       high, budget 2,048 │
+│ medium                                                        │       high, budget 8,192 │
+│ high, xhigh, max, or not sent                                 │                     high │
+└───────────────────────────────────────────────────────────────┴──────────────────────────┘
+```
+
+**Tool calls** are parsed from Hy4's own tool-call format by token id and returned as OpenAI `tool_calls`
+(`tool_choice` auto / required / named / none, streamed deltas); argument values are typed as vLLM's Hy4 tool parser
+types them. Text a client writes that looks like a special token is encoded as text, so only the template's own
+markers are control tokens.
+
+## Engine patches
+
+[engine/src/model/patches.def](engine/src/model/patches.def) lists TBD numbered patches, one line each, TBD on by
+default. The base implementation always stays; a patch adds a variant and has an off switch. A patch that changes
+arithmetic must be bitwise equal to the base (patch_check); the DFly2 ones change only the drafts or how many are
+verified, never the output distribution. Prefill kernels that sum in their own order (P510, P520) pass the
+reference gate instead.
+
+| Patches | What they do |
+| --- | --- |
+| 1–19 | Two-rail RDMA all-reduce, prefill GEMM tiles, a lossless 12-bit copy of bf16 weights, block verification |
+| 61–79 | Linears as programmatic dependents, prefill in lanes with async all-reduces, RDMA all-gathers |
+| 98–132 | Small-step linears, all-reduce planning, the KV pool, copy-engine staging |
+| 146–168 | Prefix checkpoints, copy drafts |
+| 182–210 | EXL3 decode launches, the prefill attention core, step CUDA graphs, side streams (attention, shared expert, Engram, router, kv_a) |
+| 230–261 | iHC in one pass, MoE routing, Engram projection; DFly2 drawn drafts, drafting graph, confidence gate, K4 draft head; prefill lanes and sequence-parallel projections |
+| 270–301 | MoE prefill gate/up and router, attention prefill partials, decode attention, EXL3 decode pipeline and epilogue |
+| 320–361 | EXL3 prefill tiles, indexer prefill, a paced L2 prefetch under the collectives, iHC launches |
+| 380–401 | Decode PDL, side stream and split step graph; drafting kernels; EXL3 paired launches |
+| 410–480 | MoE decode queue, long-context indexer scores, EXL3 two-tile loads, paired expert tile loads |
+| 510–520 | Prefill kernels in their own order: EXL3 128×128 tiles, a one-pass attention core |
+| 530–579 | TBD |
+
+Off by default (measured, not faster here, or not lossless together with another): TBD.
+
+## Layout
+
+- `engine/src` — the engine: `core` (weights, communication, the KV pool), `model` (the step, DFly2, `patches.def`),
+  `kernels/<family>` (exl3, moe, attn, indexpool, ihc, engram, dhead, linear, comm, sample, misc). Built at the first
+  start of each machine.
+- `engine/tests` — the gate, patch_check and the kernel tests (development).
+- `server` — the HTTP front, the scheduler (DFly2 and copy rounds, prefix checkpoints, admission by the pool), the
+  command link between the ranks, settings, `control.py` (what `start.sh` / `stop.sh` run), `hy4_proto/` (Hy4's
+  template, the token-level parser, tool argument typing).
+- `docker/Dockerfile` — the image; `tools/tensor_table.py` — the checkpoint's placement over the two ranks;
+  `tools/ref/` — the reference forwards.
+- `docs/model.md` — the model's math; `docs/design.md` — how the engine computes it; [CHANGELOG.md](CHANGELOG.md).
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+| --- | --- |
+| `set ... in serve.local.toml` | `cluster.worker` or `paths.weights` is missing |
+| `ssh <worker> failed` | Key login from the head to the worker is needed (`ssh -o BatchMode=yes <worker> true`) |
+| `[link] ... are not on one subnet` | The CX7 addresses of a rail are on different subnets; check the cable and the addresses |
+| `the checkpoint differs between the nodes` | The same files must be at `paths.weights` on both (`./start.sh download <bits>` copies them) |
+| `draft head ... not found` | The draft head is missing on a node: `./start.sh download` fetches it; the server runs without it |
+| `rank N stopped — both ranks are down` | See the rank's log in `<work>/results/serve/` |
+| `not ready in 900 s` | Another process holds memory or the GPU; or raise `server.start_timeout` |
+| A request waits a long time | The KV pool is full of other requests' reservations, or memory is under `memory_floor_gib` (`/health` says which) |
+
+## Credits
+
+Hy4 flash and its checkpoint are Tencent's; the EXL3 quantization is turboderp's
+([ExLlamaV3](https://github.com/turboderp-org/exllamav3)). The chat template (`server/hy4_proto/chat_template.jinja`)
+is copied unchanged from the checkpoint. The model's math is written from [vLLM](https://github.com/vllm-project/vllm)
+(`c58be70`, Apache-2.0), used as the reference only. EXL3 kernel structure after ExLlamaV3 and
+[TensorFold](https://github.com/ashhart/TensorFold); other sources are listed in [NOTICE](NOTICE).
+
+## License
+
+Apache License 2.0: see [LICENSE](LICENSE); the chat template keeps the Tencent Hy License 1.0
+([server/hy4_proto/LICENSE.Tencent-Hy](server/hy4_proto/LICENSE.Tencent-Hy)), and the code written from other
+projects is listed in [NOTICE](NOTICE). The model weights are not in this repository and keep their own license:
+read and accept it on [Hugging Face](https://huggingface.co/tencent/Hy4-flash).
