@@ -9,7 +9,13 @@ Same calls in every run. Stages:
   c1/c2  slot 1: a 4096-row chunk, then a 1000-row chunk (8 logit rows each)
   dec    slot 1: 12 greedy decode steps through step() (logits), then 4 through run() (greedy) → tokens
   r5     slot 1: one 5-row step, all logits · r16: slot 1 (10 rows) + slot 0 (6 rows) in one step, all logits
-  dfly   greedy spec_begin + 3 spec_rounds on slot 1 (tokens, the last verify's logits), draft_at on slot 0"""
+  dfly   greedy spec_begin + 3 spec_rounds on slot 1 (tokens, the last verify's logits), draft_at on slot 0
+  vcost  (--vcost N; --vcost-only: this stage alone) P230 verify_cost on vs off in this one run (the patch is the
+         server's VerifyCost, driven here as scheduler.py drives it): slot 0 generates N tokens from each prompt of
+         --prompts-gen (its rows past prompts.json's prompt: the reference's generation, matched for information) by
+         DFly rounds, every draft verified vs the cost lengths, greedy and at the serving default T 0.9 — greedy tokens
+         must be identical; per run mean round ms (wall, the choice included), tokens / round, verify rows / round,
+         the engine's phase ms; with the patch: round ms by verify rows (the cost table's check)"""
 import argparse
 import json
 import os
@@ -28,6 +34,9 @@ ap.add_argument("--out", default="/work/results/patch-check")
 ap.add_argument("--model", default="/models/Hy4-flash-EXL3-4bpw")
 ap.add_argument("--table", default="/work/cache/table.tsv")
 ap.add_argument("--prompts", default="/work/results/ref/prompts.json")
+ap.add_argument("--prompts-gen", default="/work/results/ref/prompts_gen.json")
+ap.add_argument("--vcost", type=int, default=0)
+ap.add_argument("--vcost-only", action="store_true")
 a = ap.parse_args()
 if a.base:
     defs = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "model", "patches.def")).read()
@@ -48,11 +57,92 @@ LONG = 6000
 E.init(a.model, a.table, a.rank, a.head_ip, 2, 8192, LONG, 64, a.port)
 E.engram_init()
 E.dfly_init()
+res = {}
+
+
+def vcost_stage(N):
+    """P230: fixed 5 vs the cost lengths (module docstring, stage vcost)"""
+    import statistics
+    import time
+    import tomllib
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    sys.path[:0] = [os.path.join(root, "server"), os.path.join(root, "tools")]
+    from scheduler import VerifyCost
+    with open(os.path.join(root, "serve.toml"), "rb") as f:
+        dec = tomllib.load(f)["decode"]
+    gc = json.load(open(os.path.join(a.model, "generation_config.json")))
+    eos = set(gc["eos_token_id"] if isinstance(gc["eos_token_id"], list) else [gc["eos_token_id"]])
+    G, PR = json.load(open(a.prompts_gen)), json.load(open(a.prompts))
+    names = [k[:-4] for k in G if k.endswith("_gen") and k[:-4] in PR]
+    got = {}
+    for temp in (0.0, 0.9):
+        for mode in ("all", "cost"):
+            vc = VerifyCost(5, dec["verify_ms"], dec["draft_ms"]) if mode == "cost" else None  # learns across prompts
+            for nm in names:
+                g, L = G[nm + "_gen"], len(PR[nm])
+                E.reset(0)
+                E.step(g[:L], list(range(L)), [0], [0, L], False)
+                toks = [E.spec_begin(0, temp, 11, 0, 0, 1.0, 0.0, 1.0, 0.0, 0.0, True)]
+                E.spec_stats(True)
+                wall, rows, byr = [], [], {}
+                while len(toks) < N and toks[-1] not in eos:
+                    t0 = time.perf_counter()
+                    d = list(E.spec_drafts(0))
+                    cap = N - len(toks)
+                    for i, x in enumerate(d[:cap - 1]):
+                        if x in eos:
+                            cap = i + 1
+                            break
+                    if vc:
+                        cf = list(E.spec_conf(0))
+                        n = min(len(d), cap - 1)
+                        cap = min(cap, vc.lengths([(n, vc.est(cf, n))])[0] + 1)
+                    o = E.spec_round([0], True, [cap])[0]
+                    k = min(len(d), cap - 1)
+                    if vc:
+                        vc.tick()
+                        vc.learn(cf, d, k, o)
+                    ms = (time.perf_counter() - t0) * 1e3
+                    wall.append(ms), rows.append(k + 1), byr.setdefault(k + 1, []).append(ms)
+                    toks += o
+                for i, t in enumerate(toks):
+                    if t in eos:
+                        toks = toks[:i + 1]
+                        break
+                st = E.spec_stats(True)
+                R = len(wall)
+                ref = g[L:]
+                same_ref = next((i for i, (x, y) in enumerate(zip(toks, ref)) if x != y), min(len(toks), len(ref)))
+                got[(temp, mode, nm)] = toks
+                res[f"vcost_{temp}_{mode}_{nm}"] = torch.tensor(toks)
+                say(f"[vcost] T {temp} {mode:4s} {nm:9s}: {len(toks)} tokens in {R} rounds · {sum(wall) / R:.2f} ms a "
+                    f"round (median {statistics.median(wall):.2f}) · {(len(toks) - 1) / R:.2f} tokens / round · "
+                    f"{sum(rows) / R:.2f} verify rows / round · {sum(wall) / (len(toks) - 1):.2f} ms / token · engine "
+                    f"verify {st['ms_verify'] / R:.2f} accept {st['ms_accept'] / R:.2f} commit {st['ms_commit'] / R:.2f}"
+                    f" draft {st['ms_draft'] / R:.2f} ms · = reference generation for {same_ref}/{len(ref)}")
+                if vc:
+                    say("[vcost]   round ms by verify rows: " + " · ".join(
+                        f"{r}: {statistics.median(v):.2f} ({len(v)})" for r, v in sorted(byr.items())))
+            if vc:
+                say(f"[vcost]   T {temp}: sequence-rounds by verified drafts 0 … 5 {vc.k}")
+    for nm in names:
+        same = got[(0.0, "all", nm)] == got[(0.0, "cost", nm)]
+        say(f"[vcost] greedy {nm}: tokens patch on = off {'IDENTICAL' if same else 'DIFFERENT'}")
+        res[f"vcost_same_{nm}"] = torch.tensor([int(same)])
+
+
+if a.vcost:
+    vcost_stage(a.vcost)
+if a.vcost_only:
+    E.close()
+    if R0:
+        os.makedirs(a.out, exist_ok=True)
+        torch.save(res, os.path.join(a.out, f"{a.label}.pt"))
+    sys.exit(0)
 P = json.load(open(a.prompts))
 d, t = P["doc_long"], P["en_tools"]
 T0 = (d * (LONG // len(d) + 2))[:LONG + 6]
 T1 = (t * (8000 // len(t) + 2))[:8000]
-res = {}
 sel = [0, 1, 2046, 2047, 2048, 2049, 4095, 4096, 4097, 5000, 5998, 5999]
 E.reset(0)
 res["long"] = E.step(T0[:LONG], list(range(LONG)), [0], [0, LONG], False, sel).cpu()

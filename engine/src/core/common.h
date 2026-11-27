@@ -88,7 +88,6 @@ struct Exl3Mat {
   const uint16_t* trellis = nullptr;     // [in/16, out/16, 16K] as stored
   const half* suh = nullptr;             // [in]
   const half* svh = nullptr;             // [out]
-  bool strips = false;                   // trellis relaid as [out/128][in/16][8][16K] (exl3_to_strips, P181)
 };
 
 }  // namespace hy4

@@ -30,9 +30,12 @@ import ext  # noqa: E402
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", default="/models/Hy4-flash-EXL3-4bpw")
 a = ap.parse_args()
-E = ext.load("engram", ["src/kernels/engram/engram.cu", "src/kernels/engram/proj.cu", "src/kernels/engram/load.cu"],
+E = ext.load("engram", ["src/kernels/engram/engram.cu", "src/kernels/engram/proj.cu", "src/kernels/engram/load.cu",
+                       "src/model/patches.cc"],
              log="/tmp/build-engram.log")
-M = ext.load("ihc", ["src/kernels/ihc/ihc.cu", "src/kernels/ihc/norm.cu"], log="/tmp/build-ihc.log")  # CPU fmaf
+M = ext.load("ihc", ["src/kernels/ihc/ihc.cu", "src/kernels/ihc/norm.cu", "src/model/patches.cc"],
+             log="/tmp/build-ihc.log")  # CPU fmaf
+E.set_patch("engram_proj128", False)  # sections 1–7: the base
 dev = "cuda"
 V, H, PAD = 120832, 3072, 120002
 EPS32 = float(torch.finfo(torch.float32).eps)
@@ -263,6 +266,28 @@ for r in (0, 1):
     rel = float(((P[r][:n].double() - rb).abs() / ulp)[big].max())
     print(f"  rank {r}: vs fp64 {eq * 100:.3f} % equal to bf16(fp64), max {rel:.0f} bf16 ulp from it where |y| ≥ 1e-3 row rms · "
           f"T=1 / T=6 rows {'bitwise' if same_bi else 'DIFFERENT'}")
+
+# ---- 4b. P245 engram_proj128 vs the base ----
+same = True
+for t in (65, 100, 1000, T):
+    for r in (0, 1):
+        o = []
+        for on in (False, True):
+            E.set_patch("engram_proj128", on)
+            o.append(bits(E.proj(ph[r], X[r][:t].contiguous())))
+        same &= torch.equal(o[0], o[1])
+E.set_patch("engram_proj128", False)
+ok &= same
+tl = []
+for t in (1, 6, T):
+    v = []
+    for on in (False, True):
+        E.set_patch("engram_proj128", on)
+        v.append(med(E.bench(3, ph[0], [X[0][:t].contiguous()], 20)))
+    tl.append(f"T={t} {v[0]} → {v[1]}")
+E.set_patch("engram_proj128", False)
+print(f"[engram] 4b. engram_proj128: T = 65, 100, 1000, {T} both ranks {'bitwise identical to the base' if same else 'DIFFERENT'}"
+      f" · rank 0 per call " + " · ".join(tl))
 
 # ---- 5. update ----
 print("[engram] 5. gated update on P = bf16(P0 + P1) vs torch port (kernel order)")

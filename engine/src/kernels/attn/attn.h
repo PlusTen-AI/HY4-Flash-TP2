@@ -25,7 +25,8 @@
 //   fold(A, B):  m = max(mA, mB);  a = e^(mA−m), b = e^(mB−m);  l = lA·a + lB·b;  o = oA·a + oB·b   (A or B empty → the other)
 //   final:       M = max(m, sink);  o = (o·e^(m−M)) / (l·e^(m−M) + e^(sink−M))
 // Small M: one CTA per (row, 16 heads, chunk), the row's last CTA folds the partials; large M: one CTA per (row, 16
-// heads) folds as it goes — the same operations (scheduling only). fold is commutative bit for bit (no contraction), so
+// heads) folds as it goes (P184 attn_core_pf: per (row, 32 heads), each key tile gathered once for both head sets) — the
+// same operations (scheduling only). fold is commutative bit for bit (no contraction), so
 // attn_merge2(A, B) == attn_merge2(B, A).
 #pragma once
 #include "core/common.h"

@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "kernels/engram/engram.h"
+#include "model/patches.h"
 
 namespace {
 using hy4::bf16;
@@ -141,6 +142,7 @@ std::vector<double> bench(int what, int h, std::vector<torch::Tensor> a, int run
   }
   return timeit(f, runs, 10);
 }
+void set_patch(const std::string& name, bool on) { hy4::patch::set(name, on); }
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -157,4 +159,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("gate_make", &gate_make);
   m.def("update", &update);
   m.def("bench", &bench);
+  m.def("set_patch", &set_patch);
 }

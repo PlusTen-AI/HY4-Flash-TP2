@@ -11,6 +11,7 @@
 #include <cstring>
 
 #include "core/log.h"
+#include "kernels/dhead/dhead.h"
 #include "kernels/misc/misc.h"
 #include "model/layer.h"
 #include "model/model.h"
@@ -62,6 +63,7 @@ struct Engine::Dfly {
   std::vector<float> cw;
   float cb = 0.f;
   cudaEvent_t ev[5];
+  DraftHead sub;  // P210 draft_subhead (kernels/dhead)
   SpecStats stats;
 };
 
@@ -173,6 +175,7 @@ void Engine::dfly_init() {
   d->a_ctr = dmalloc<uint64_t>(LR), d->a_pen = dmalloc<PenSeq>(LR);
   d->tail_snap = dmalloc<bf16>(size_t(12) * kIdxRing * kIdxDim);
   for (auto& e : d->ev) CUDA_CHECK(cudaEventCreate(&e));
+  if (patch::on(patch::draft_subhead)) d->sub.build(lm_, *comm_, c_.rank, S, s_);
   CUDA_CHECK(cudaDeviceSynchronize());
   qlog::ok("dfly", "rank%d · DFly2 drafter · 5 layers over target layers 25 … 41 · block %d", c_.rank, kDflyBlock);
 }
@@ -245,6 +248,11 @@ void Engine::dfly_forward(const std::vector<SpecSeq*>& seqs) {
   for (int b = 0; b < B; b++) b0[b] = seqs[b]->last;
   CUDA_CHECK(cudaMemcpyAsync(d.drafts + size_t(kDflyLayers - 1) * B, b0.data(), B * 4, cudaMemcpyHostToDevice, s_));
   const int* prev = d.drafts + size_t(kDflyLayers - 1) * B;
+  // P210 draft_subhead: the drafts' argmax over a token list (built here on the first use when switched on)
+  const bool sub_on = patch::on(patch::draft_subhead);
+  d.sub.state(sub_on);
+  if (sub_on && !d.sub.built()) d.sub.build(lm_, *comm_, c_.rank, c_.slots, s_);
+  const bool sub = sub_on && d.sub.use(s_);
   for (int s = 0; s < kDflyLayers; s++) {
     gather_rows(d.H, long(HB), d.hrow + size_t(s) * B, B, d.hs, long(HB), int(HB), s_);
     rmsnorm(d.hs, nullptr, d.hidn, B, kHidden, kEps, d.zt, nullptr, s_);
@@ -261,13 +269,17 @@ void Engine::dfly_forward(const std::vector<SpecSeq*>& seqs) {
     comm_->all_reduce_bf16(d.fz, size_t(B) * kHidden, s_);
     bf16* hp = d.hp + size_t(s) * B * kHidden;  // (each step's own rows: the confidence head reads all 5 below)
     add_bf16(d.hs, d.fz, size_t(B) * kHidden, hp, s_);
-    exl3_linear(lm_, hp, B, kHidden, lgh_, s_, xws_);
-    float* lg = d.dlg + size_t(s) * B * kVocab;
-    const AgPiece pc{lgh_, lg, (long long)kVocabHalf * 4, (long long)kVocab * 4, 0, (long long)kVocabHalf * 4,
-                     kVocabHalf * 4};
-    comm_->all_gather_rows(&pc, 1, B, s_);
     int* out = d.drafts + size_t(s) * B;
-    sample_rows(lg, B, kVocab, d.temp0, d.topk0, d.topp1, d.seed0, d.ctr0, out, d.prob, s_);  // temp 0: argmax
+    if (sub) {
+      d.sub.argmax(hp, B, kHidden, out, s_);  // P210: over the list
+    } else {
+      exl3_linear(lm_, hp, B, kHidden, lgh_, s_, xws_);
+      float* lg = d.dlg + size_t(s) * B * kVocab;
+      const AgPiece pc{lgh_, lg, (long long)kVocabHalf * 4, (long long)kVocab * 4, 0, (long long)kVocabHalf * 4,
+                       kVocabHalf * 4};
+      comm_->all_gather_rows(&pc, 1, B, s_);
+      sample_rows(lg, B, kVocab, d.temp0, d.topk0, d.topp1, d.seed0, d.ctr0, out, d.prob, s_);  // temp 0: argmax
+    }
     prev = out;
     CHK("dfly correction + head");
   }
@@ -338,6 +350,13 @@ int Engine::spec_first(SpecSeq& q, int lrow) {
   CUDA_CHECK(cudaMemcpyAsync(&tok, d.a_next, 4, cudaMemcpyDeviceToHost, s_));
   CUDA_CHECK(cudaStreamSynchronize(s_));
   q.last = tok;
+  if (patch::on(patch::draft_subhead)) {  // P210: the new sequence's history counts for the draft lists
+    d.sub.state(true);
+    if (!d.sub.built()) d.sub.build(lm_, *comm_, c_.rank, c_.slots, s_);
+    d.sub.prompt(toks_[q.slot]);
+  } else {
+    d.sub.state(false);
+  }
   q.drafts.clear(), q.conf.clear();
   q.src_ok = src_pos_[q.slot] == q.pos - 1;
   return tok;
@@ -451,6 +470,8 @@ std::vector<std::vector<int>> Engine::spec_round(const std::vector<SpecSeq*>& se
     out[b] = t;
     d.stats.verified += kv[b], d.stats.accepted += nacc[b], d.stats.emitted += kp;
   }
+  if (patch::on(patch::draft_subhead))
+    for (const auto& t : out) d.sub.emitted(t);  // P210
   spec_commit(seqs, p0, nr, keep);
   if (penal) {  // the kept drafts count now; the last emitted token counts with its round
     CUDA_CHECK(cudaMemcpyAsync(d.a_ntok, ntok.data(), B * 4, cudaMemcpyHostToDevice, s_));
@@ -485,6 +506,7 @@ const float* Engine::draft_logits(int* rows) const {
 SpecStats Engine::spec_stats(bool reset) {
   if (!dfl_) return SpecStats{};
   SpecStats s = dfl_->stats;
+  if (dfl_->sub.built() && reset && s.rounds) qlog::ok("dhead", "%s", dfl_->sub.stats(true).c_str());  // P210
   if (reset) dfl_->stats = SpecStats{};
   return s;
 }
@@ -560,6 +582,7 @@ std::vector<int> Engine::spec_copy(SpecSeq& q, const std::vector<int>& copy, int
   const int kp = q.cap > 0 ? std::min<int>(q.cap, int(t.size())) : int(t.size());
   t.resize(kp);
   d.stats.verified += k, d.stats.accepted += nacc, d.stats.emitted += kp;
+  if (patch::on(patch::draft_subhead)) d.sub.emitted(t);  // P210
   spec_commit({&q}, {q.pos}, {M}, {kp});
   kt_keep_ = false;
   if (pen && kp > 1) {

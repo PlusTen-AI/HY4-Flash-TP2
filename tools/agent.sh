@@ -2,7 +2,9 @@
 # agent.sh <name> [--gpu] <cmd...> — (Mac, development) one private sandbox per parallel worker on B: the repo (Mac) →
 # <work>/dev/<name>/src on A, then → B over CX7; <cmd> runs on B in an hy4-plus:dev container (cwd = that src,
 # test extensions cached in <work>/dev/<name>/ext). --gpu: wait for B's GPU lock first, so only one timed GPU run at a
-# time (compiles need no lock: build first without --gpu, then run the test with --gpu — the module is reused).
+# time per node (compiles need no lock: build first without --gpu, then run the test with --gpu — the module is reused).
+# HY4_NODE=A|B|any (default any): with --gpu, any runs on whichever node's GPU lock frees first (B is tried first);
+# without --gpu it runs on B. A is used for single-GPU tests only while the pair is locked for development.
 # Output streams here. Sandboxes are removed with: tools/agent.sh <name> --clean (or all: tools/agent.sh all --clean).
 set -uo pipefail
 cd "$(dirname "$0")/.." && . tools/qlog.sh && . tools/dev.sh
@@ -22,6 +24,19 @@ on A "mkdir -p $D/src" && rsync -a --delete "${X[@]}" ./ "$HEAD:$D/src/" || bad 
 on A "ssh -n -o BatchMode=yes $WORKER 'mkdir -p $D/src $D/ext' && rsync -a --delete -e 'ssh -o BatchMode=yes' $D/src/ $WORKER:$D/src/" \
   || bad agent "copy A→B failed"
 cmd="$(printf '%q ' "$@")"
-on B "$lock docker run --rm --name hy4-agent-$n-$$ --label project=hy4-flash --user 1000:1000 -e HOME=/tmp \
+node=${HY4_NODE:-any}; [ -z "$lock" ] && [ "$node" = any ] && node=B
+on A "mkdir -p $D/ext"
+run() {  # run <node> <lock prefix>
+  on "$1" "$2 docker run --rm --name hy4-agent-$n-$$ --label project=hy4-flash --user 1000:1000 -e HOME=/tmp \
   -e HF_HOME=/tmp/hf -e HY4_EXT_CACHE=/work/dev/$n/ext ${HY4_PATCHES:+-e HY4_PATCHES=$HY4_PATCHES} --gpus all \
   -v $WORK:/work -v $MODELS:/models:ro -w /work/dev/$n/src hy4-plus:dev $cmd"
+}
+if [ "$node" != any ]; then run "$node" "$lock"; exit; fi
+# any: take the first free GPU lock (flock -n exits 75 when the lock is held), B first; poll every 10 s
+while :; do
+  for nd in B A; do
+    run "$nd" "flock -n -E 75 $WORK/cache/gpu.lock"; rc=$?
+    [ $rc = 75 ] || exit $rc
+  done
+  sleep 10
+done

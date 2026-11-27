@@ -33,7 +33,7 @@ ap.add_argument("--prof", action="store_true", help="also µs per kernel (torch 
 ap.add_argument("--patches-only", action="store_true", help="only section 5 (patches vs the base)")
 a = ap.parse_args()
 m = ext.load("moe", ["src/kernels/moe/moe.cu", "src/model/patches.cc"], log=a.log)
-PATCHES = ["moe_rot_gu", "moe_route_topk"]
+PATCHES = ["moe_route_topk"]
 for p_ in PATCHES:
     m.set_patch(p_, False)  # sections 1–4: the base
 dev = torch.device("cuda")

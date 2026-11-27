@@ -19,11 +19,11 @@
 // per k block are contiguous); an output split (trellis dim 1, svh) is not contiguous: copy it at load into its own
 // [in/16, out_rank/16, 16K] buffer. Cuts at multiples of 128.
 //
-// Layouts (P181 exl3_strips): w.strips = false reads the trellis as stored, [in/16][out/16][16K]; true reads it as
-// strips [out/128][in/16][8][16K] (exl3_to_strips at load: a 128-column block's tiles in k order, so a CTA's k group
-// is one contiguous run of DRAM). Same tiles, same operands, same chain: every path gives the same bits on either.
-// P182 exl3_pdl: the fused kernel is launched as a programmatic dependent — its first kPf k tiles' weights are
-// requested before griddepcontrol.wait (they do not depend on the previous kernel), x is read and y written after it.
+// P182 exl3_pdl: the fused kernel is launched as a programmatic dependent — its first k tiles' weights are requested
+// before griddepcontrol.wait (they do not depend on the previous kernel), x is read and y written after it.
+// P185 exl3_nocl (M ≤ 16, S > 1, ws given): no cluster — each CTA stores its group's fp32 partial rows in ws, a finish
+// kernel (programmatic dependent) sums them v = G0, v += G1, … and runs the output transform: the same chain, same bits.
+// The fused path then writes ws too, so calls that may run concurrently need their own ws (or nullptr: the cluster).
 //
 // Requirements: in, out multiples of 128; x 16-byte aligned, ldx % 4 == 0; y contiguous [M, out]; trellis 16-byte
 // aligned; M ≤ 65535 · 16.
@@ -36,10 +36,11 @@ constexpr int kExl3Fused = 16;  // rows of one fused-kernel CTA (the M side of t
 
 // Groups S of a shape (1, 2, 3, 4, 6 or 8; the K-split of the chain — part of the numerics, see above)
 int exl3_split(int in, int out);
-// Bytes of the workspace the tiled path wants at M rows (M · in fp16), 0 where the fused kernel runs anyway
+// Bytes of the workspace for any call of up to M rows: the tiled path's xh (M · in fp16, M > 64) and P185's partials
+// (S · min(M, 16) · out fp32, split shapes)
 size_t exl3_ws_bytes(const Exl3Mat& w, int M);
 
-// y [M, out] fp32 = …   (ws: exl3_ws_bytes(w, M) bytes or nullptr — then the fused kernel runs at any M, same bits)
+// y [M, out] fp32 = …   (ws: exl3_ws_bytes(w, M) bytes or nullptr — then the cluster kernel runs at any M, same bits)
 void exl3_linear(const Exl3Mat& w, const bf16* x, int M, int ldx, float* y, cudaStream_t s, void* ws = nullptr);
 void exl3_linear(const Exl3Mat& w, const float* x, int M, int ldx, float* y, cudaStream_t s, void* ws = nullptr);
 // y [M, out] bf16 = bf16(…)  (one rounding of the fp32 result)
@@ -54,12 +55,6 @@ void exl3_rotate(const Exl3Mat& w, const bf16* x, int M, int ldx, half* xh, cuda
 void exl3_rotate(const Exl3Mat& w, const float* x, int M, int ldx, half* xh, cudaStream_t s);
 // W' [in, out] fp16 row-major (tests). how: 0 lane_frag (the GEMMs' decode), 1 state<K>, 2 dq4<K> (exl3_dq.cuh)
 void exl3_reconstruct(const Exl3Mat& w, half* wp, cudaStream_t s, int how = 0);
-
-// Trellis bytes (in/16 · out/16 · 16K int16)
-size_t exl3_trellis_bytes(const Exl3Mat& w);
-// P181: relay w's trellis in place as strips and set w.strips (the loader owns the buffer; tmp: exl3_trellis_bytes(w)
-// bytes of device memory, free again when the call's stream work is done)
-void exl3_to_strips(Exl3Mat& w, void* tmp, cudaStream_t s);
 
 // Shared-memory opt-ins for every kernel instantiation; call once before any graph capture (calls do it lazily too)
 void exl3_init();

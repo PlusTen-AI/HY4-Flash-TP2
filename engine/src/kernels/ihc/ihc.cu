@@ -206,13 +206,13 @@ void ihc_post(bf16* R, const bf16* y, const float* post, int T, cudaStream_t s) 
 void ihc_pre(const IhcW& w, bf16* R, const bf16* y, const float* post_in, int T, float* ws, float* post_out, bf16* inp,
              cudaStream_t s) {
   if (w.nm != 8) qlog::fail("ihc", "ihc_pre needs a sublayer mixer (nm 8)");
-  if (T > 0 && patch::on(kP241)) return p241::run<8, false>(w, R, y, post_in, T, ws, post_out, inp, s);
+  if (T >= p241::kMinT && patch::on(kP241)) return p241::run<8, false>(w, R, y, post_in, T, ws, post_out, inp, s);
   run<8, false>(w, R, y, post_in, T, ws, post_out, inp, s);
 }
 
 void ihc_head(const IhcW& w, bf16* R, const bf16* y, const float* post_in, int T, float* ws, bf16* h, cudaStream_t s) {
   if (w.nm != 4) qlog::fail("ihc", "ihc_head needs the head mixer (nm 4)");
-  if (T > 0 && patch::on(kP241)) return p241::run<4, true>(w, R, y, post_in, T, ws, nullptr, h, s);
+  if (T >= p241::kMinT && patch::on(kP241)) return p241::run<4, true>(w, R, y, post_in, T, ws, nullptr, h, s);
   run<4, true>(w, R, y, post_in, T, ws, nullptr, h, s);
 }
 

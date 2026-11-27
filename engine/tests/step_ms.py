@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""step_ms.py — ms per decode / verify step, base vs the step speed patches (P201–P205), in one TP2 process:
+"""step_ms.py — ms per decode / verify step, base vs the step speed patches (P201, P203–P207), in one TP2 process:
   HY4_TREE=<t> tools/tp2.sh ms python3 engine/tests/step_ms.py [--ctx 8192] [--rows 1,6] [--reps 12]
 One sequence prefilled to --ctx (doc_long's tokens repeated); per patch set (--sets, ';'-separated, each a ','-list of
 patch names switched on over the base = every name in PATCHES off; 'base' = none, 'all' = every one) and verify width n
@@ -17,7 +17,7 @@ import statistics
 import sys
 import time
 
-PATCHES = ["step_graph", "step_upload", "attn_side", "shared_side", "engram_early"]
+PATCHES = ["step_graph", "attn_side", "shared_side", "engram_early", "route_side", "kva_side"]
 ap = argparse.ArgumentParser()
 ap.add_argument("--ctx", type=int, default=8192)
 ap.add_argument("--rows", default="1,6")

@@ -28,11 +28,10 @@ namespace {
 constexpr int kThreads = 256, kWarps = 8, kPf = 16;  // CTA threads / warps; k tiles a warp loads ahead
 constexpr int kPStride = 132;                        // fp32 partial tile [16][132] (aliases the A fragments)
 
-// Words between k tiles / between 128-column blocks of w's layout
+// Words between k tiles / between 128-column blocks of the stored layout [in/16][out/16][16K]
 void strides(const Exl3Mat& w, long long& ks, long long& bs) {
   const long long TW = 8 * w.K;
-  if (w.strips) ks = 8 * TW, bs = (w.in / 16) * 8 * TW;  // [out/128][in/16][8][TW]
-  else ks = (w.out / 16) * TW, bs = 8 * TW;              // [in/16][out/16][TW]
+  ks = (w.out / 16) * TW, bs = 8 * TW;
 }
 
 struct FArgs {
@@ -43,16 +42,22 @@ struct FArgs {
   void* y;
   int ldx, M, in, out, S, T;  // T = k tiles per group
   long long ks, bs;           // words between k tiles / between 128-column blocks (layout)
+  float* z;                   // P185: the groups' partials [S][M][out] (else unused)
 };
 
 __device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;\n" ::: "memory"); }
 __device__ __forceinline__ void pdl_launch() { asm volatile("griddepcontrol.launch_dependents;\n" :::); }
 
-// PDL (P182): wait for the previous kernel after the weight prefetch, let the next one launch after the k loop
-template <int K, class XT, int OUT, bool PDL = false>
-__global__ void __launch_bounds__(kThreads) fused_kernel(FArgs a) {
-  constexpr int LW = lane_words<K>(), TW = 8 * K;
-  extern __shared__ uint4 sm[];  // [T][32 lanes] A fragments {a0, a1, a2, a3}
+// PDL (P182): wait for the previous kernel after the weight prefetch, let the next one launch after the k loop.
+// NOCL (P185 exl3_nocl): launched without a cluster; CTA (nb, s) stores its group's fp32 partial rows to a.z
+// [S][M][out] and finish_kernel (a programmatic dependent) sums them v = G0, v += G1, … and finishes — the same values
+// in the same order as the cluster's sum below, so the same bits. With it at M ≤ 8 (H8: rows 8–15 of the A fragments,
+// a1 / a3, are zeros) only {a0, a2} are kept in shared memory (half) and the kernel is bounded for MB CTAs an SM
+// (kNoclCtas: 6 / 5 instead of 4), so a split's CTAs fit one wave; the zeros go to the MMA as registers (same operands).
+template <int K, class XT, int OUT, bool PDL = false, bool NOCL = false, int PF = kPf, bool H8 = false, int MB = 1>
+__global__ void __launch_bounds__(kThreads, MB) fused_kernel(FArgs a) {
+  constexpr int LW = lane_words<K>(), TW = 8 * K, RT = H8 ? 8 : kExl3Fused;  // RT: rows the CTA keeps
+  extern __shared__ uint4 sm[];  // [T][32 lanes] A fragments {a0, a1, a2, a3} (H8: {a0, a2} as uint2)
   const int S = a.S, T = a.T, s = int(blockIdx.x) % S, nb = int(blockIdx.x) / S, m0 = int(blockIdx.y) * kExl3Fused;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
   const int R = min(kExl3Fused, a.M - m0), kbeg = s * T * 16, kend = kbeg + T * 16;
@@ -61,9 +66,9 @@ __global__ void __launch_bounds__(kThreads) fused_kernel(FArgs a) {
   // the weight stream first (it does not depend on x)
   constexpr int VW = Vec<K>::VW;
   const uint32_t* tp = a.t + size_t(s * T) * kstride + size_t(nb) * a.bs + size_t(warp) * TW;
-  uint32_t buf[kPf][VW];
+  uint32_t buf[PF][VW];
 #pragma unroll
-  for (int d = 0; d < kPf; ++d)
+  for (int d = 0; d < PF; ++d)
     if (d < T) tile_vload<K>(tp + d * kstride, lane, buf[d]);
   if constexpr (PDL) pdl_wait();
 
@@ -71,15 +76,20 @@ __global__ void __launch_bounds__(kThreads) fused_kernel(FArgs a) {
   {
     uint32_t* A = reinterpret_cast<uint32_t*>(sm);
     const int b0 = kbeg / 128, nbk = (kend + 127) / 128 - b0;
-    for (int u = warp; u < kExl3Fused * nbk; u += kWarps) {
+    for (int u = warp; u < RT * nbk; u += kWarps) {
       const int r = u / nbk, k0 = (b0 + u % nbk) * 128, k = k0 + 4 * lane;
       uint32_t h[2] = {0u, 0u};
       if (r < R) rot128(static_cast<const XT*>(a.x) + size_t(m0 + r) * a.ldx, a.suh, k0, lane, h);
       if (k >= kbeg && k < kend) {
         const int kl = k - kbeg, kt = kl >> 4, kk = kl & 15;
         const int ln = (r & 7) * 4 + ((kk & 7) >> 1), reg = (r >> 3) + 2 * (kk >> 3);
-        A[(kt * 32 + ln) * 4 + reg] = h[0];      // k, k+1
-        A[(kt * 32 + ln + 1) * 4 + reg] = h[1];  // k+2, k+3
+        if constexpr (H8) {  // reg is 0 or 2 (r < 8)
+          A[(kt * 32 + ln) * 2 + (reg >> 1)] = h[0];
+          A[(kt * 32 + ln + 1) * 2 + (reg >> 1)] = h[1];
+        } else {
+          A[(kt * 32 + ln) * 4 + reg] = h[0];      // k, k+1
+          A[(kt * 32 + ln + 1) * 4 + reg] = h[1];  // k+2, k+3
+        }
       }
     }
   }
@@ -87,24 +97,42 @@ __global__ void __launch_bounds__(kThreads) fused_kernel(FArgs a) {
 
   float acc0[4] = {0.f, 0.f, 0.f, 0.f}, acc1[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll 1
-  for (int i0 = 0; i0 < T; i0 += kPf) {
+  for (int i0 = 0; i0 < T; i0 += PF) {
 #pragma unroll
-    for (int d = 0; d < kPf; ++d) {
+    for (int d = 0; d < PF; ++d) {
       const int i = i0 + d;
       if (i < T) {
         uint32_t w[LW];
         tile_words<K>(buf[d], lane, w);
-        if (i + kPf < T) tile_vload<K>(tp + (i + kPf) * kstride, lane, buf[d]);
+        if (i + PF < T) tile_vload<K>(tp + (i + PF) * kstride, lane, buf[d]);
         uint32_t b0[2], b1[2];
         lane_frag<K>(w, lane, b0, b1);
-        const uint4 av = sm[i * 32 + lane];
-        const uint32_t af[4] = {av.x, av.y, av.z, av.w};
+        uint32_t af[4];
+        if constexpr (H8) {
+          const uint2 av = reinterpret_cast<const uint2*>(sm)[i * 32 + lane];
+          af[0] = av.x, af[1] = 0u, af[2] = av.y, af[3] = 0u;
+        } else {
+          const uint4 av = sm[i * 32 + lane];
+          af[0] = av.x, af[1] = av.y, af[2] = av.z, af[3] = av.w;
+        }
         mma(acc0, af, b0);
         mma(acc1, af, b1);
       }
     }
   }
-  if constexpr (PDL) pdl_launch();
+  if constexpr (PDL || NOCL) pdl_launch();
+  if constexpr (NOCL) {  // this group's partial rows, straight from the fragments
+    float* Z = a.z + (size_t(s) * a.M + m0) * a.out + nb * 128 + warp * 16 + 2 * t4;
+    if (g < R) {
+      *reinterpret_cast<float2*>(Z + size_t(g) * a.out) = make_float2(acc0[0], acc0[1]);
+      *reinterpret_cast<float2*>(Z + size_t(g) * a.out + 8) = make_float2(acc1[0], acc1[1]);
+    }
+    if (g + 8 < R) {
+      *reinterpret_cast<float2*>(Z + size_t(g + 8) * a.out) = make_float2(acc0[2], acc0[3]);
+      *reinterpret_cast<float2*>(Z + size_t(g + 8) * a.out + 8) = make_float2(acc1[2], acc1[3]);
+    }
+    return;
+  }
   __syncthreads();  // A is dead: the partial tile takes its place
 
   float* P = reinterpret_cast<float*>(sm);
@@ -131,6 +159,22 @@ __global__ void __launch_bounds__(kThreads) fused_kernel(FArgs a) {
   if (S > 1) cl.sync();  // keep shared memory alive until every CTA has read it
 }
 
+// P185: row blockIdx.y·4 + warp of column block blockIdx.x: v = G0, v += G1, … (fixed order), then the output transform
+template <int OUT>
+__global__ void __launch_bounds__(128) finish_kernel(const float* z, const half* svh, void* y, int M, int out, int S) {
+  pdl_wait();
+  const int row = blockIdx.y * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31, col = blockIdx.x * 128 + 4 * lane;
+  if (row >= M) return;
+  const size_t at = size_t(row) * out + col, gs = size_t(M) * out;
+  float4 v4 = *reinterpret_cast<const float4*>(z + at);
+  float v[4] = {v4.x, v4.y, v4.z, v4.w};
+  for (int q = 1; q < S; ++q) {
+    const float4 p = *reinterpret_cast<const float4*>(z + q * gs + at);
+    v[0] = __fadd_rn(v[0], p.x), v[1] = __fadd_rn(v[1], p.y), v[2] = __fadd_rn(v[2], p.z), v[3] = __fadd_rn(v[3], p.w);
+  }
+  finish_store<OUT>(v, lane, svh, col, y, at);
+}
+
 template <class XT>
 __global__ void __launch_bounds__(128) rotate_kernel(const XT* x, int ldx, const half* suh, half* xh, int in) {
   const int blk = blockIdx.x * 4 + (threadIdx.x >> 5), row = blockIdx.y, lane = threadIdx.x & 31;
@@ -142,13 +186,12 @@ __global__ void __launch_bounds__(128) rotate_kernel(const XT* x, int ldx, const
 
 // One warp per 16×16 tile (ki, ni) → W'[16ki + r][16ni + c]
 template <int K>
-__global__ void __launch_bounds__(256) reconstruct_kernel(const uint32_t* t, half* wp, int in, int out, int how,
-                                                          bool strips) {
+__global__ void __launch_bounds__(256) reconstruct_kernel(const uint32_t* t, half* wp, int in, int out, int how) {
   constexpr int TW = 8 * K;
   const int nt = out / 16, tile = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (tile >= (in / 16) * nt) return;
   const int ki = tile / nt, ni = tile % nt;
-  const uint32_t* tp = t + (strips ? (size_t(ni / 8) * (in / 16) + ki) * 8 * TW + size_t(ni % 8) * TW : size_t(tile) * TW);
+  const uint32_t* tp = t + size_t(tile) * TW;
   half v[8];
   if (how == 0) {
     uint32_t w[lane_words<K>()], b0[2], b1[2];
@@ -179,16 +222,6 @@ __global__ void __launch_bounds__(256) reconstruct_kernel(const uint32_t* t, hal
   }
 }
 
-// P181: stored tile (ki, ni) → strips [ni/8][ki][ni%8] (one warp a tile)
-__global__ void __launch_bounds__(256) strips_kernel(const uint32_t* src, uint32_t* dst, int in, int out, int TW) {
-  const int nt = out / 16, tile = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-  if (tile >= (in / 16) * nt) return;
-  const int ki = tile / nt, ni = tile % nt;
-  const uint32_t* s = src + size_t(tile) * TW;
-  uint32_t* d = dst + (size_t(ni / 8) * (in / 16) + ki) * 8 * TW + size_t(ni % 8) * TW;
-  for (int i = lane; i < TW; i += 32) d[i] = s[i];
-}
-
 }  // namespace
 }  // namespace hy4
 
@@ -202,20 +235,33 @@ void check(const Exl3Mat& w) {
     qlog::fail("exl3", "unsupported shape %d→%d K %d", w.in, w.out, w.K);
 }
 
+// P185: the fused path at M ≤ kNoclRows of a split shape sums its groups by finish_kernel (no cluster), in ws; at
+// M ≤ 8 the H8 kernel, bounded for kNoclCtas CTAs an SM (registers: K 8 ≤ 40, K 4 / 6 ≤ 48 — 40 spills K 6)
+constexpr int kNoclRows = kExl3Fused;
+template <int K>
+constexpr int kNoclCtas = K == 8 ? 6 : 5;
+size_t nocl_bytes(const Exl3Mat& w, int M) {
+  const int S = exl3_split(w.in, w.out);
+  return S > 1 && M <= kNoclRows ? size_t(S) * M * w.out * sizeof(float) : 0;
+}
+
 template <int K, class XT, int OUT>
-void launch_fused(const Exl3Mat& w, const XT* x, int M, int ldx, void* y, cudaStream_t st) {
+void launch_fused(const Exl3Mat& w, const XT* x, int M, int ldx, void* y, cudaStream_t st, void* ws) {
   const int S = exl3_split(w.in, w.out), T = w.in / 16 / S;
   long long ks, bs;
   strides(w, ks, bs);
-  FArgs a{reinterpret_cast<const uint32_t*>(w.trellis), w.suh, w.svh, x, y, ldx, M, w.in, w.out, S, T, ks, bs};
+  const bool nocl = ws && nocl_bytes(w, M) && patch::on(patch::exl3_nocl);
+  FArgs a{reinterpret_cast<const uint32_t*>(w.trellis), w.suh, w.svh, x, y, ldx, M, w.in, w.out, S, T, ks, bs,
+          static_cast<float*>(ws)};
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3(w.out / 128 * S, cdiv(M, kExl3Fused));
   cfg.blockDim = dim3(kThreads);
-  cfg.dynamicSmemBytes = std::max(T * 512, kExl3Fused * kPStride * 4);
+  const bool h8 = nocl && M <= 8;
+  cfg.dynamicSmemBytes = h8 ? T * 256 : nocl ? T * 512 : std::max(T * 512, kExl3Fused * kPStride * 4);
   cfg.stream = st;
   cudaLaunchAttribute at[2];
   int na = 0;
-  if (S > 1) {
+  if (S > 1 && !nocl) {
     at[na].id = cudaLaunchAttributeClusterDimension;
     at[na].val.clusterDim.x = S, at[na].val.clusterDim.y = 1, at[na].val.clusterDim.z = 1;
     ++na;
@@ -228,8 +274,27 @@ void launch_fused(const Exl3Mat& w, const XT* x, int M, int ldx, void* y, cudaSt
   }
   cfg.attrs = at;
   cfg.numAttrs = na;
-  if (pdl) CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, true>, a));
-  else CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, false>, a));
+  if (nocl) {
+    constexpr int PF = K == 8 ? kPf : 8, PF8 = 8, MB = kNoclCtas<K>;  // K 4 / 6: 8 tiles ahead (16 spill K 6)
+    if (h8 && pdl) CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, true, true, PF8, true, MB>, a));
+    else if (h8) CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, false, true, PF8, true, MB>, a));
+    else if (pdl) CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, true, true, PF>, a));
+    else CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, false, true, PF>, a));
+    cudaLaunchConfig_t f = {};
+    f.gridDim = dim3(w.out / 128, cdiv(M, 4));
+    f.blockDim = dim3(128);
+    f.stream = st;
+    cudaLaunchAttribute fa[1];
+    fa[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    fa[0].val.programmaticStreamSerializationAllowed = 1;
+    f.attrs = fa;
+    f.numAttrs = 1;
+    CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT>, static_cast<const float*>(ws), w.svh, y, M, w.out, S));
+  } else if (pdl) {
+    CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, true>, a));
+  } else {
+    CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, false>, a));
+  }
 }
 
 template <class XT>
@@ -245,7 +310,7 @@ void run_k(const Exl3Mat& w, const XT* x, int M, int ldx, void* y, cudaStream_t 
     rotate(w, x, M, ldx, static_cast<half*>(ws), st);
     tiled::launch<K, OUT>(w, static_cast<const half*>(ws), M, y, st);
   } else {
-    launch_fused<K, XT, OUT>(w, x, M, ldx, y, st);
+    launch_fused<K, XT, OUT>(w, x, M, ldx, y, st, ws);
   }
 }
 
@@ -270,7 +335,10 @@ int exl3_split(int in, int out) {
   qlog::fail("exl3", "no k split for %d→%d", in, out);
 }
 
-size_t exl3_ws_bytes(const Exl3Mat& w, int M) { return M > 4 * kExl3Fused ? size_t(M) * w.in * sizeof(half) : 0; }
+size_t exl3_ws_bytes(const Exl3Mat& w, int M) {
+  const size_t tiled = M > 4 * kExl3Fused ? size_t(M) * w.in * sizeof(half) : 0;
+  return std::max(tiled, nocl_bytes(w, std::min(M, kNoclRows)));  // P185's partials at any M ≤ this M
+}
 
 void exl3_linear(const Exl3Mat& w, const bf16* x, int M, int ldx, float* y, cudaStream_t s, void* ws) {
   run<bf16, kF32>(w, x, M, ldx, y, s, ws);
@@ -304,24 +372,10 @@ void exl3_reconstruct(const Exl3Mat& w, half* wp, cudaStream_t s, int how) {
   check(w);
   const int tiles = (w.in / 16) * (w.out / 16);
   const auto* t = reinterpret_cast<const uint32_t*>(w.trellis);
-  if (w.K == 4) reconstruct_kernel<4><<<cdiv(tiles, 8), 256, 0, s>>>(t, wp, w.in, w.out, how, w.strips);
-  else if (w.K == 6) reconstruct_kernel<6><<<cdiv(tiles, 8), 256, 0, s>>>(t, wp, w.in, w.out, how, w.strips);
-  else reconstruct_kernel<8><<<cdiv(tiles, 8), 256, 0, s>>>(t, wp, w.in, w.out, how, w.strips);
+  if (w.K == 4) reconstruct_kernel<4><<<cdiv(tiles, 8), 256, 0, s>>>(t, wp, w.in, w.out, how);
+  else if (w.K == 6) reconstruct_kernel<6><<<cdiv(tiles, 8), 256, 0, s>>>(t, wp, w.in, w.out, how);
+  else reconstruct_kernel<8><<<cdiv(tiles, 8), 256, 0, s>>>(t, wp, w.in, w.out, how);
   CUDA_CHECK(cudaGetLastError());
-}
-
-size_t exl3_trellis_bytes(const Exl3Mat& w) { return size_t(w.in / 16) * (w.out / 16) * 16 * w.K * sizeof(uint16_t); }
-
-void exl3_to_strips(Exl3Mat& w, void* tmp, cudaStream_t s) {
-  check(w);
-  if (w.strips) return;
-  const int tiles = (w.in / 16) * (w.out / 16);
-  CUDA_CHECK(cudaMemcpyAsync(tmp, w.trellis, exl3_trellis_bytes(w), cudaMemcpyDeviceToDevice, s));
-  strips_kernel<<<cdiv(tiles, 8), 256, 0, s>>>(static_cast<const uint32_t*>(tmp),
-                                               reinterpret_cast<uint32_t*>(const_cast<uint16_t*>(w.trellis)), w.in,
-                                               w.out, 8 * w.K);
-  CUDA_CHECK(cudaGetLastError());
-  w.strips = true;
 }
 
 void exl3_init() { tiled::init(); }

@@ -8,6 +8,7 @@
 
 #include "core/kv_pool.h"
 #include "kernels/attn/attn.h"
+#include "model/patches.h"
 
 namespace {
 using hy4::bf16;
@@ -140,10 +141,13 @@ void pool_free() {
   g_pool.reset();
 }
 
-torch::Tensor g_flush;
+void set_patch(const std::string& n, bool on) { hy4::patch::set(n, on); }
+
+// L2 flush by reading 256 MB (clean: a write flush leaves dirty lines whose write-back lands in the timed call)
+torch::Tensor g_flush, g_sink;
 void flush() {
-  if (!g_flush.defined()) g_flush = torch::zeros({int64_t(256) << 20}, torch::dtype(torch::kUInt8).device(torch::kCUDA));
-  g_flush.add_(1);
+  if (!g_flush.defined()) g_flush = torch::ones({int64_t(64) << 20}, torch::dtype(torch::kFloat32).device(torch::kCUDA));
+  g_sink = g_flush.sum();
 }
 }  // namespace
 
@@ -156,6 +160,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("out", &out);
   m.def("ring_store", &ring_store);
   m.def("flush", &flush);
+  m.def("set_patch", &set_patch);
   m.def("big_cache", &big_cache);
   m.def("pool_free", &pool_free);
 }

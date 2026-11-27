@@ -473,8 +473,8 @@ def engram(R, pos, st, w, ck, et, L):
         mag = bf(torch.sqrt(torch.clamp_min(dot.abs(), 1e-6))).float()
         gate = bf(sigm(torch.sign(dot) * mag)).float()
         upd = bf((gate[:, None] + hs[ch]) * signal).float()
-        nq = (q + upd) if "res32" in SW else bf(q + upd)
-        out.append(torch.where(live[:, None], nq.to(R.dtype) if "res32" in SW else nq, R[:, ch]))
+        new = (q + upd).to(R.dtype) if "res32" in SW else bf(q + upd)
+        out.append(torch.where(live[:, None], new, R[:, ch]))
     return torch.stack(out, 1)
 
 
@@ -732,7 +732,7 @@ def run(ck, et, ids, n_layers, n_decode=0, sel_every=16, sel_tail=32):
     h = ihc_head(R, ck)
     head = lm_head(ck)
     top_ids, top_vals, logits_sel, nll, hit, marg = [], [], [], 0.0, 0, []
-    kld, xref = 0.0, KL_REF.get(tuple(ids))
+    kld, xref, klpos, nllpos = 0.0, KL_REF.get(tuple(ids)), [], []
     for a in range(0, T, 256):
         b = min(T, a + 256)
         lg = lin(h[a:b], head)
@@ -743,19 +743,29 @@ def run(ck, et, ids, n_layers, n_decode=0, sel_every=16, sel_tail=32):
         nxt = torch.tensor(ids[a + 1:b + 1], device=DEV)
         m = nxt.numel()
         if m:
-            nll += -torch.log_softmax(lg[:m], -1).gather(1, nxt[:, None]).sum().item()
+            nl = -torch.log_softmax(lg[:m], -1).gather(1, nxt[:, None])[:, 0]
+            nll += nl.sum().item()
+            nllpos.append(nl.cpu())
             hit += (ti[:m, 0] == nxt).sum().item()
         if xref is not None:                            # KL(x ‖ ref) against external full logits
             lx = torch.log_softmax(xref[a:b].to(DEV).float(), -1)
-            kld += (lx.exp() * (lx - torch.log_softmax(lg, -1))).sum().item()
+            kr = (lx.exp() * (lx - torch.log_softmax(lg, -1))).sum(-1)
+            kld += kr.sum().item()
+            klpos.append(kr.cpu())
         keepr = [i - a for i in sel if a <= i < b]
         if keepr:
             logits_sel.append(lg[keepr].cpu())
     res["top_ids"], res["top_vals"] = torch.cat(top_ids), torch.cat(top_vals)
     res["logits_sel"], res["hidden"] = torch.cat(logits_sel), h[psel].cpu()
     mg = torch.cat(marg)
+    res["nll_pos"] = torch.cat(nllpos)
     if xref is not None:
-        print(f"  KL(external ‖ ref) mean {kld / T:.4f} over {T} positions", flush=True)
+        kp = torch.cat(klpos)
+        top = kp.topk(12)
+        print(f"  KL(external ‖ ref) mean {kld / T:.4f} over {T} positions · median {kp.median():.4f} · top-1% share "
+              f"{kp.topk(max(1, T // 100)).values.sum() / kp.sum():.2f} · worst {[(int(i), round(float(v), 2)) for v, i in zip(top.values, top.indices)]}",
+              flush=True)
+        res["kl_pos"] = kp
     print(f"  NLL {nll / (T - 1):.3f} nats/token (ppl {math.exp(nll / (T - 1)):.2f}) · next-token accuracy "
           f"{hit / (T - 1):.3f} · top-1 margin mean {mg.mean():.2f} median {mg.median():.2f} · |h| "
           f"{h.float().pow(2).mean().sqrt().item():.3f}", flush=True)

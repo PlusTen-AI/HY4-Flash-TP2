@@ -105,10 +105,11 @@ copy_match = 8          # tokens the reply's tail must repeat before a copy is o
 # expected tokens per ms instead of all 5 — the expected tokens from each draft's acceptance estimate (the checkpoint's
 # confidence head, calibrated online by the rounds' outcomes), the ms from these two: verify_ms = ms of the verify step
 # by its rows (1, 2, 3, … over all the round's sequences; past the list along its last step), draft_ms = the rest of a
-# round (the drafting of the next one, accept, bookkeeping). Measured on TP2 (step_prof, ~8K context, one sequence).
+# round (the drafting of the next one, accept, bookkeeping). Measured on TP2: one sequence's DFly rounds by verify rows
+# (patch_check.py --vcost, contexts 0.1–1.7K: round ms 43.5 / 47.3 / 50.9 / 53.5 / 56.0 / 59.0 less the drafting).
 # Lossless: greedy requests keep their tokens, sampled ones their distribution; only the work a round does changes.
-verify_ms = [36.1, 40.1, 44.8, 49.5, 52.95, 56.4]
-draft_ms = 8.3
+verify_ms = [35.5, 39.3, 42.9, 45.5, 48.0, 51.0]
+draft_ms = 8.0
 
 [thinking]
 # The chat template knows two efforts: high (thinking, the default) and no_think. Requests map onto them:

@@ -4,6 +4,7 @@
 #include <algorithm>
 
 #include "core/log.h"
+#include "model/patches.h"
 
 namespace hy4 {
 namespace {
@@ -679,6 +680,8 @@ int smem_max() {
   return v;
 }
 
+#include "kernels/attn/p184_core_pf.cuh"  // P184 attn_core_pf
+
 }  // namespace
 
 bool attn_wkvb_prep(const half* kvb, int H, bf16* uk_hi, bf16* uk_lo, bf16* uv_hi, bf16* uv_lo, cudaStream_t s) {
@@ -751,7 +754,7 @@ void attn_core(const bf16* q576, int H, int h0, int nh, const float* sink, const
     if (!ws) qlog::fail("attn", "core: no workspace");
     if (exact_p) k_core<true, true><<<rs * P.nch, kT, smem, s>>>(P);
     else k_core<true, false><<<rs * P.nch, kT, smem, s>>>(P);
-  } else {
+  } else if (!(patch::on(patch::attn_core_pf) && p184::run(P, rs, exact_p, s))) {
     if (exact_p) k_core<false, true><<<rs, kT, smem, s>>>(P);
     else k_core<false, false><<<rs, kT, smem, s>>>(P);
   }

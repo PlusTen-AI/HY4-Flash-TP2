@@ -1,7 +1,7 @@
 // p241_ihc_onepass.cuh — P241 ihc_onepass (included by ihc.cu after the base kernels): a boundary (post step + pre
-// statistics + gated reduction + norm) as one launch of persistent C-CTA thread-block clusters instead of k_stats +
+// statistics + gated reduction + norm) at T ≥ 65 as one launch of persistent 4-CTA clusters instead of k_stats +
 // k_finish. Each CTA keeps the fn weights of its 48/C slices in registers for the whole call (read once per cluster,
-// not once per 8 tokens); per group of 8 tokens: phase 1 (every CTA: its slices of each token — the post step, R'
+// not once per 8 tokens; C = 48 / slices a CTA); per group of 8 tokens: phase 1 (every CTA: its slices of each token — the post step, R'
 // stored, the slice partials stored) → one cluster barrier (release / acquire: the partials and R' through L2) →
 // phase 2 (CTA c finishes tokens c, c + C, … of the group: k_finish's code, R' read back from L2 instead of DRAM).
 // Every value is computed by exactly the base's operations in the base's order (the slice chains, the warp folds,
@@ -15,7 +15,7 @@ namespace hy4 {
 namespace p241 {
 
 constexpr int kG = 8;        // tokens a group (one cluster barrier)
-constexpr int kDecT = 64;    // T ≤ kDecT: 8-CTA clusters (fn read by 8 SMs), else 4-CTA clusters
+constexpr int kMinT = 65;    // used from T = 65 (measured at T = 1 / 6 with 8-CTA clusters: 4.8 → 5.2 / 5.2 → 7.9 µs)
 
 __device__ __forceinline__ void cl_arrive() { asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory"); }
 __device__ __forceinline__ void cl_wait() { asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory"); }
@@ -175,13 +175,8 @@ void launch(const IhcW& w, bf16* R, const bf16* y, const float* post_in, int T, 
 template <int NM, bool ROUND>
 void run(const IhcW& w, bf16* R, const bf16* y, const float* post_in, int T, float* ws, float* post_out, bf16* out,
          cudaStream_t s) {
-  if (T <= kDecT) {
-    if (y) launch<8, NM, true, ROUND>(w, R, y, post_in, T, ws, post_out, out, s);
-    else launch<8, NM, false, ROUND>(w, R, nullptr, nullptr, T, ws, post_out, out, s);
-  } else {
-    if (y) launch<4, NM, true, ROUND>(w, R, y, post_in, T, ws, post_out, out, s);
-    else launch<4, NM, false, ROUND>(w, R, nullptr, nullptr, T, ws, post_out, out, s);
-  }
+  if (y) launch<4, NM, true, ROUND>(w, R, y, post_in, T, ws, post_out, out, s);
+  else launch<4, NM, false, ROUND>(w, R, nullptr, nullptr, T, ws, post_out, out, s);
 }
 
 }  // namespace p241

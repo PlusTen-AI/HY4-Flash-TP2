@@ -7,8 +7,9 @@
    attn_merge2(a, b) == attn_merge2(b, a) bitwise
 3. batch invariance, bitwise: rows 1 / 6 / 4096 (prefill-path vs chunk-path CTAs) for the core (DSA final, DSA partial,
    SWA), absorb, out, prep
-4. µs per layer (CUDA events, median; decode cold: L2 flushed before each call): decode 1 row at 1K / 128K / 1M (DSA,
+4. µs per layer (CUDA events, median; decode cold: L2 flushed by a 256 MB read before each call): decode 1 row at 1K / 128K / 1M (DSA,
    rank 0's half) and SWA; prefill 4096 rows at 32K — against the bytes floor (rows × 1152 B, weights) and FLOP floor
+5. (--patches) each attn patch vs its base path: bitwise on its shapes, ms per call; kv_b's 12-bit (P013) fit
   tools/agent.sh attn --gpu python3 engine/tests/test_attn.py --model /models/Hy4-flash-EXL3-4bpw"""
 import argparse
 import json
@@ -26,8 +27,9 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--model", required=True)
 ap.add_argument("--log", default="/tmp/build-attn.log")
 ap.add_argument("--no-time", action="store_true")
+ap.add_argument("--patches", action="store_true", help="sections 1-3, then 5 (patches: base vs on), no section 4")
 a = ap.parse_args()
-m = ext.load("attn", ["src/kernels/attn/attn.cu", "src/core/kv_pool.cc"], log=a.log, ldflags=["-lcuda"])
+m = ext.load("attn", ["src/kernels/attn/attn.cu", "src/core/kv_pool.cc", "src/model/patches.cc"], log=a.log, ldflags=["-lcuda"])
 dev = "cuda"
 BF, F32, I32 = torch.bfloat16, torch.float32, torch.int32
 DSA_T, SWA_T, RING, SLAB = 1e7, 1e4, 520, 16 * 512 + 32
@@ -368,6 +370,67 @@ for n, sel in ((1, [7]), (6, list(range(300, 306)))):
         bad.append(f"prep M={n}")
 check("3 invariance", not bad, "rows 1 / 6 vs the same rows inside M = 4096, bitwise: core DSA final (bf16 + fp32), "
       "DSA partial, SWA, absorb, out, prep" + (": " + ", ".join(bad) if bad else ""))
+
+# ==== 5. patches: base vs patch, bitwise, ms per call ===============================================================
+def patch_section():
+    e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+
+    def tm(fn, n=5):
+        ts = []
+        for _ in range(n):
+            m.flush()
+            e0.record()
+            fn()
+            e1.record()
+            torch.cuda.synchronize()
+            ts.append(e0.elapsed_time(e1))
+        return statistics.median(ts)
+
+    def ab(name, fn, keys):
+        """fn(key) → a call returning a list of tensors; bitwise base vs patch, ms base → patch"""
+        res, same = [], True
+        for key in keys:
+            call = fn(key)
+            r = {}
+            for on in (False, True):
+                m.set_patch(name, on)
+                r[on] = [t.clone() for t in call()]
+                r[(on, "t")] = tm(call)
+            m.set_patch(name, True)
+            eq = all(torch.equal(x.view(torch.int16) if x.element_size() == 2 else x.view(I32),
+                                 y.view(torch.int16) if y.element_size() == 2 else y.view(I32))
+                     for x, y in zip(r[False], r[True]))
+            same &= eq
+            res.append(f"{key} {'=' if eq else 'DIFF'} {r[(False, 't')]:.2f} → {r[(True, 't')]:.2f} ms")
+        check("5 " + name, same, " · ".join(res))
+
+    # P184 attn_core_pf: large-M attn_core, one CTA per (row, 32 heads) — section 3's prefill data, section 1c's SWA
+    def fp(key):
+        if key == "DSA part 4096@32K":
+            return lambda: core(q32, 0, 32, LD["sink"], listp, E, rwp, sp0, 0, 2, 0, 2)
+        if key == "DSA final 4096@32K":
+            return lambda: core(q32, 0, 32, LD["sink"], listp, E, rwp, fullp, 0, 1, 0, 1)
+        if key == "DSA final exact_p":
+            return lambda: core(q32, 0, 32, LD["sink"], listp, E, rwp, fullp, 0, 1, 0, 1, xp=True)
+        if key == "SWA 4096@32K":
+            return lambda: core(q32, 0, 32, LS["sink"], E, krowp, rwsp, ringp, RING, 1, 0, 1)
+        return lambda: core(qs, 0, 64, LS["sink"], E, krow, rws, ring, RING, 1, 0, 1)
+    ab("attn_core_pf", fp, ("DSA part 4096@32K", "DSA final 4096@32K", "DSA final exact_p", "SWA 4096@32K",
+                            "SWA 46 rows 64 heads"))
+
+    # kv_b 12-bit fit (P013's format: per row a 16-exponent window at the row's top; values below it are exceptions)
+    for nm in ("DSA", "SWA"):
+        for tag, wt in (("W_UK", W[nm][0]), ("W_UV", W[nm][2])):
+            u = wt.reshape(-1, wt.shape[-1]).view(torch.int16).int() & 0xFFFF
+            e2 = ((u >> 7) & 0xFF) >> 1
+            b = (e2.amax(1, keepdim=True) - 7).clamp_min(0)
+            say("5 kv_b", f"{nm} {tag}: 12-bit window exceptions {(e2 < b).float().mean().item() * 100:.4f} % of values")
+
+
+if a.patches:
+    patch_section()
+    say("attn", "ALL OK" if ok_all else "FAILURES above")
+    sys.exit(0 if ok_all else 1)
 
 if a.no_time:
     say("attn", "ALL OK" if ok_all else "FAILURES above")

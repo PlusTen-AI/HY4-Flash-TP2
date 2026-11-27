@@ -6,9 +6,9 @@
 3. y (fp32) vs exl3_ref.linear: max |Δ| / max |y| (fp32 sum order only); bf16 out == bf16(fp32 out), acc == y0 + out
 4. batch invariance, bitwise: rows of M = 1, 6, 64, 4096 (and the fused kernel at 4096) == the same rows at M = 8192
 5. ms per call (CUDA events, median of 20): M = 1, 6 L2-cold → GB/s; dense gate / up at M = 4096 → TFLOPS
-6. patches (P181 exl3_strips, P182 exl3_pdl) bitwise == base: W' from strips, y at M = 1, 6 (fused), 256 (tiled), the
-   three output modes; then µs per call base vs patch at M = 1, 6: one L2-cold call, and a back-to-back chain over
-   weight copies (> L2; where PDL acts)
+6. patches (P182 exl3_pdl, P185 exl3_nocl) bitwise == base: y at M = 1, 6, 16 (fused path), the three output modes;
+   then µs per call base vs patch at M = 1, 6: one L2-cold call, and a back-to-back chain over weight copies (> L2;
+   where PDL acts)
   tools/agent.sh exl3 --gpu python3 engine/tests/test_exl3.py --model /models/Hy4-flash-EXL3-4bpw"""
 import argparse
 import json
@@ -133,53 +133,46 @@ def patches():
     """step 6"""
     global ok
     print("[exl3] 6. patches vs base (bitwise), then µs per call base → patch")
-    m.set_patch("exl3_pdl", False)
+    PS = ("exl3_pdl", "exl3_nocl")
+
+    def setp(*on):
+        for n in PS:
+            m.set_patch(n, n in on)
+    VAR = (("base", ()), ("pdl", ("exl3_pdl",)), ("nocl", ("exl3_nocl",)), ("nocl+pdl", PS))
     for tag in ("q_b_swa(K8)", "dense_gate(K6)", "dense_down(K6)", "lm_head(K6)"):
         tr, su, sv = W[tag]
-        st = m.to_strips(tr, su, sv)
-        e = same(m.reconstruct(st, su, sv, 0, True), m.reconstruct(tr, su, sv, 0, False))
-        res = [f"W' {'=' if e else 'DIFF'}"]
-        ok &= e
-        for M, ws in ((1, False), (6, False), (256, True)):
+        res = []
+        for M in (1, 6, 16):  # the fused path (ws given: P185's partials)
             x = torch.randn(M, su.numel(), device="cuda").bfloat16()
-            base = [m.linear(tr, su, sv, x, mode, ws, y0) for mode, y0 in ((0, None), (1, None), (2, torch.ones(M, sv.numel(), device="cuda")))]
-            for name, kw in (("strips", {"strips": True}), ("pdl", {})):
-                if name == "pdl":
-                    if ws:
-                        continue
-                    m.set_patch("exl3_pdl", True)
-                got = [m.linear(st if kw else tr, su, sv, x, mode, ws, y0, **kw)
-                       for mode, y0 in ((0, None), (1, None), (2, torch.ones(M, sv.numel(), device="cuda")))]
-                m.set_patch("exl3_pdl", False)
-                e = all(same(g, b) for g, b in zip(got, base))
+            modes = ((0, None), (1, None), (2, torch.ones(M, sv.numel(), device="cuda")))
+            setp()
+            base = [m.linear(tr, su, sv, x, mode, True, None if y0 is None else y0.clone()) for mode, y0 in modes]
+            for name, on in VAR[1:]:
+                setp(*on)
+                e = all(same(m.linear(tr, su, sv, x, mode, True, None if y0 is None else y0.clone()), b)
+                        for (mode, y0), b in zip(modes, base))
                 ok &= e
                 res.append(f"{name} M={M} {'=' if e else 'DIFF'}")
+        setp()
         print(f"  {tag}: " + " · ".join(res))
     FLUSH = 256 << 20
     for tag in ("q_b_swa(K8)", "dense_gate(K6)", "lm_head(K6)"):
         tr, su, sv = W[tag]
         nbytes = tr.numel() * 2 + su.numel() * 2 + sv.numel() * 2
-        st = m.to_strips(tr, su, sv)
         nc = max(2, -(-(96 << 20) // nbytes))
-        cp = {False: [tr.clone() for _ in range(nc)], True: [st.clone() for _ in range(nc)]}
+        cp = [tr.clone() for _ in range(nc)]
         calls = max(8, 2 * nc)
         for M in (1, 6):
             x = torch.randn(M, su.numel(), device="cuda").bfloat16()
             res = []
-            for name, sp, pdl in (("base", False, False), ("strips", True, False), ("pdl", False, True), ("strips+pdl", True, True)):
-                m.set_patch("exl3_pdl", pdl)
-                one = statistics.median(m.bench(st if sp else tr, su, sv, x, 0, False, 20, FLUSH, sp))
-                ch = statistics.median(m.bench_chain(cp[sp], su, sv, x, 0, calls, 9, sp))
+            for name, on in VAR:
+                setp(*on)
+                one = statistics.median(m.bench(tr, su, sv, x, 0, True, 20, FLUSH))
+                ch = statistics.median(m.bench_chain(cp, su, sv, x, 0, calls, 9))
                 res.append(f"{name} {one * 1e3:.1f}/{ch * 1e3:.1f} us ({nbytes / one / 1e6:.0f}/{nbytes / ch / 1e6:.0f} GB/s)")
-            m.set_patch("exl3_pdl", False)
+            setp()
             print(f"  {tag} M={M} one cold / chain: " + " · ".join(res))
         del cp
-    tr, su, sv = W["dense_gate(K6)"]
-    st = m.to_strips(tr, su, sv)
-    x = torch.randn(4096, su.numel(), device="cuda").bfloat16()
-    res = [f"{name} {statistics.median(m.bench(t, su, sv, x, 0, True, 20, 0, sp)):.3f} ms"
-           for name, t, sp in (("base", tr, False), ("strips", st, True))]
-    print("  dense_gate(K6) M=4096 (rotate + tiled GEMM): " + " · ".join(res))
 
 
 if a.patches_only:

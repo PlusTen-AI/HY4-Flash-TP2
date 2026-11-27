@@ -802,13 +802,12 @@ __global__ void __launch_bounds__(kLatent / 4) k_comb(const bf16* __restrict__ o
 }
 
 // ---- patches (patches.def) ------------------------------------------------------------------------------------
-const patch::Id kP242 = patch::moe_rot_gu, kP243 = patch::moe_route_topk;  // P242, P243
+const patch::Id kP243 = patch::moe_route_topk;
 }  // namespace
 }  // namespace hy4
 
 namespace hy4 {
 namespace {
-#include "kernels/moe/p242_moe_rot_gu.cuh"
 #include "kernels/moe/p243_moe_route_topk.cuh"
 }  // namespace
 
@@ -844,7 +843,6 @@ MoeScratch* moe_scratch(int max_rows) {
   if (!attr) {
     CUDA_CHECK(cudaFuncSetAttribute(k_gu_pf, cudaFuncAttributeMaxDynamicSharedMemorySize, kPfSmemGU));
     CUDA_CHECK(cudaFuncSetAttribute(k_dn_pf, cudaFuncAttributeMaxDynamicSharedMemorySize, kPfSmemD));
-    CUDA_CHECK(cudaFuncSetAttribute(p242::k_gu_pfr, cudaFuncAttributeMaxDynamicSharedMemorySize, p242::kSmem));
     attr = true;
   }
   return s;
@@ -907,13 +905,6 @@ void moe_experts(const MoeW& W, MoeScratch* sc, const bf16* xl, const int* ids, 
     k_place<<<nch, kChunk, 0, s>>>(ids, P, sc->hist, sc->members);
   }
   ExpArgs a{W, sc->items, sc->info, sc->members, xl, sc->xh, sc->xd, sc->o, w, P};
-  if (!dec && patch::on(kP242)) {
-    p242::k_gu_pfr<<<dim3(kMoeInterR / 128, items), 256, p242::kSmem, s>>>(a);
-    k_dn_pf<<<dim3(kLatent / 256, items), 256, kPfSmemD, s>>>(a);
-    k_comb<<<T, kLatent / 4, 0, s>>>(sc->o, ids, yl);
-    CUDA_CHECK(cudaGetLastError());
-    return;
-  }
   k_rot<<<P, 256, 0, s>>>(xl, ids, P, W.suh_gu, sc->xh);
   if (dec) {
     k_gu_dec<<<dim3(kMoeInterR / 128, items), 256, 0, s>>>(a);

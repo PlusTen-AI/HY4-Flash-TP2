@@ -331,7 +331,10 @@ void Engine::load_layer(int i) {
   if (!f.dense) load_experts(f, p);
   for (const Exl3Mat* m : {&l.a.qa, &l.a.kva, &l.a.qb, &l.a.gate, &l.a.o, &l.a.iq, &f.gate, &f.up, &f.down, &f.ldown,
                            &f.lup})
-    if (m->trellis) xws_bytes_ = std::max(xws_bytes_, exl3_ws_bytes(*m, c_.max_rows));
+    if (m->trellis) {
+      xws_bytes_ = std::max(xws_bytes_, exl3_ws_bytes(*m, c_.max_rows));
+      xws_side_ = std::max(xws_side_, exl3_ws_bytes(*m, std::min(c_.logit_rows, 4 * kExl3Fused)));
+    }
 }
 
 void Engine::grow_xws() {
@@ -350,6 +353,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   CUDA_CHECK(cudaStreamCreateWithFlags(&s_, cudaStreamNonBlocking));
   CUDA_CHECK(cudaStreamCreateWithFlags(&s2_, cudaStreamNonBlocking));
   CUDA_CHECK(cudaStreamCreateWithFlags(&s3_, cudaStreamNonBlocking));
+  CUDA_CHECK(cudaStreamCreateWithFlags(&s4_, cudaStreamNonBlocking));
   CUDA_CHECK(cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming));
   for (auto& e : ev_side_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
   for (auto& e : in_ev_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
@@ -387,6 +391,9 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   if (lm_.out != kVh) qlog::fail("load", "lm_head: %d vocabulary rows a rank, expected %d", lm_.out, kVh);
   xws_bytes_ = std::max(xws_bytes_, exl3_ws_bytes(lm_, std::max(LR, kDflyBlock * S)));
   grow_xws();
+  // the side streams' own EXL3 workspaces (P185's decode partials; side work only at M ≤ 64)
+  CUDA_CHECK(cudaMalloc(&xws2_, std::max<size_t>(xws_side_, 256)));
+  CUDA_CHECK(cudaMalloc(&xws4_, std::max<size_t>(xws_side_, 256)));
 
   // ---- caches ----
   cap_pos_ = long(c_.ctx) + kKvSlack;
@@ -440,7 +447,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   cand_ = dmalloc<IdxCand>(size_t(MR) * kIdxList), cand2_ = dmalloc<IdxCand>(size_t(2) * MR * kIdxList);
   d_idx_ = dmalloc<int>(size_t(MR) * kIdxTop), d_hash_ = dmalloc<int>(size_t(4) * MR * 16);
   d_mids_ = dmalloc<int>(size_t(MR) * kTopK);
-  {  // the step's host inputs in one block (P202 step_upload: one copy up to the end of the rows used)
+  {  // the step's host inputs in one block (P201: one copy up to the end of the rows used)
     size_t o = 0;
     auto at = [&](size_t n) { const size_t a = o; o += (n + 15) & ~size_t(15); return a; };
     const size_t oi = at(size_t(S) * sizeof(IdxSeq)), os = at(size_t(S + 1) * 4), ol = at(size_t(S) * 8),
@@ -499,7 +506,7 @@ Engine::~Engine() {
   for (void* p : std::initializer_list<void*>{R_, inp_, aout_, fout_, zb_, cqr_, cq_, kvr_, krow_, q_, q576_, o_, g_,
                                               y_, kt_, hw_, qi_, q8_, ex_, ep_, g1_, u1_, a1_, xl_, yl_, post_a_,
                                               post_f_, ihc_ws_, part_, recv_, idx_y_, wq_, z32_, mw_, cand_, cand2_,
-                                              in_d_, ep4_, d_idx_, d_hash_, d_mids_, xws_, aws_, iws_, Rg_, fg_,
+                                              in_d_, ep4_, xws2_, xws4_, d_idx_, d_hash_, d_mids_, xws_, aws_, iws_, Rg_, fg_,
                                               hbuf_, pg_, lgh_, lg_, src_h_, src_sel_, sel_st_, kt_st_, mem_d_,
                                               d_taps_, tap_r_, tap_a_, tap_f_, tap_e_, tap_h_, tap_route_, tap_sel_})
     if (p) cudaFree(p);
@@ -507,10 +514,12 @@ Engine::~Engine() {
     if (h) cudaFreeHost(h);
   for (auto& g : graphs_)
     if (g.exec) cudaGraphExecDestroy(g.exec);
-  for (cudaEvent_t e : {ev_fork_, ev_side_[0], ev_side_[1], ev_side_[2], ev_side_[3], in_ev_[0], in_ev_[1]})
+  for (cudaEvent_t e : ev_side_)
+    if (e) cudaEventDestroy(e);
+  for (cudaEvent_t e : {ev_fork_, in_ev_[0], in_ev_[1]})
     if (e) cudaEventDestroy(e);
   comm_.reset();
-  for (cudaStream_t x : {s2_, s3_, s_})
+  for (cudaStream_t x : {s2_, s3_, s4_, s_})
     if (x) cudaStreamDestroy(x);
 }
 
@@ -886,11 +895,19 @@ void Engine::attention(Layer& l, int L, int M, int B, int max_pos) {
   const bool side = side_attn_;
   if (side && !a.dsa) {
     side_fork(s2_);
-    exl3_linear(a.gate, inp_, M, kHidden, g_, s2_, xws_);
+    exl3_linear(a.gate, inp_, M, kHidden, g_, s2_, xws2_);
     side_mark(s2_, 1);
   }
-  exl3_linear(a.qa, inp_, M, kHidden, cqr_, s_, xws_);
-  exl3_linear(a.kva, inp_, M, kHidden, kvr_, s_, xws_);
+  if (side_kva_) {  // P207 kva_side: kv_a (input only) on s4_ beside q_a
+    side_fork(s4_);
+    exl3_linear(a.kva, inp_, M, kHidden, kvr_, s4_, xws4_);
+    side_mark(s4_, 7);
+    exl3_linear(a.qa, inp_, M, kHidden, cqr_, s_, xws_);
+    side_wait(7);
+  } else {
+    exl3_linear(a.qa, inp_, M, kHidden, cqr_, s_, xws_);
+    exl3_linear(a.kva, inp_, M, kHidden, kvr_, s_, xws_);
+  }
   CHK("attn qa kva");
   if (a.dsa) {
     const int d = dsa_of_[L];
@@ -898,10 +915,10 @@ void Engine::attention(Layer& l, int L, int M, int B, int max_pos) {
     attn_prep(cqr_, kQLora, a.qan, cq_, kQLora, kvr_, 640, a.kvan, d_arow_, M, kDsaTheta, c, krow_, s_);
     if (side) {
       side_fork(s2_);
-      exl3_linear(a.qb, cq_, M, kQLora, q_, s2_, xws_);
+      exl3_linear(a.qb, cq_, M, kQLora, q_, s2_, xws2_);
       attn_q_absorb(q_, a.uk, d_arow_, M, kDsaTheta, q576_, s2_);
       side_mark(s2_, 0);
-      exl3_linear(a.gate, inp_, M, kHidden, g_, s2_, xws_);
+      exl3_linear(a.gate, inp_, M, kHidden, g_, s2_, xws2_);
       side_mark(s2_, 1);
     }
     dbg_keep("inp", inp_, kHidden * 2);
@@ -955,25 +972,33 @@ void Engine::ffn(Layer& l, int M) {
   }
   // shared expert (this rank's 768) + yl · latent_up: z = bf16(bf16(shared partial) + yl @ up), one rounding (addmm).
   // P204 shared_side: the shared expert (input only) on s2_ under the router, the latent down and the experts.
-  auto shared = [&](cudaStream_t t) {
-    exl3_linear(f.gate, inp_, M, kHidden, g1_, t, xws_);
-    exl3_linear(f.up, inp_, M, kHidden, u1_, t, xws_);
+  auto shared = [&](cudaStream_t t, void* ws) {
+    exl3_linear(f.gate, inp_, M, kHidden, g1_, t, ws);
+    exl3_linear(f.up, inp_, M, kHidden, u1_, t, ws);
     silu_mul(g1_, u1_, size_t(M) * f.gate.out, a1_, t);
-    exl3_linear(f.down, a1_, M, f.down.in, z32_, t, xws_);
+    exl3_linear(f.down, a1_, M, f.down.in, z32_, t, ws);
     f32_round_bf16(z32_, size_t(M) * kHidden, t);
   };
   if (side_ffn_) {
     side_fork(s2_);
-    shared(s2_);
+    shared(s2_, xws2_);
     side_mark(s2_, 2);
   }
-  moe_route(f.moe, moe_, inp_, M, d_mids_, mw_, s_);
-  exl3_linear(f.ldown, inp_, M, kHidden, xl_, s_, xws_);
+  if (side_route_) {  // P206 route_side: the router (input only) on s4_ beside the latent down
+    side_fork(s4_);
+    moe_route(f.moe, moe_, inp_, M, d_mids_, mw_, s4_);
+    side_mark(s4_, 8);
+    exl3_linear(f.ldown, inp_, M, kHidden, xl_, s_, xws_);
+    side_wait(8);
+  } else {
+    moe_route(f.moe, moe_, inp_, M, d_mids_, mw_, s_);
+    exl3_linear(f.ldown, inp_, M, kHidden, xl_, s_, xws_);
+  }
   CHK("moe route latent");
   moe_experts(f.moe, moe_, xl_, d_mids_, mw_, M, yl_, s_);
   CHK("moe experts");
   if (side_ffn_) side_wait(2);
-  else shared(s_);
+  else shared(s_, xws_);
   exl3_linear_acc(f.lup, yl_, M, kLatent, z32_, s_, xws_);
   f32_to_bf16(z32_, size_t(M) * kHidden, zb_, s_);
   comm_->all_reduce_bf16(zb_, size_t(M) * kHidden, s_);
@@ -984,12 +1009,11 @@ void Engine::ffn(Layer& l, int M) {
 void Engine::engram_layer(int e, int M) {
   EngramL& E = *eng_[e];
   const int* h = d_hash_ + size_t(e) * M * 16;
-  if (eng_early_) {  // P205: projections made on s3_ at the step start, all four all-reduced here at layer 1 (e = 0)
-    if (e == 0) {
-      side_wait(3);
-      comm_->all_reduce_bf16(ep4_, size_t(eng_.size()) * M * kEngramProjN, s_);
-    }
-    engram_update(E.gate, R_, ep4_ + size_t(e) * M * kEngramProjN, h, M, s_);
+  if (eng_early_) {  // P205: this layer's projection made on s3_ at the step start
+    bf16* p = ep4_ + size_t(e) * M * kEngramProjN;
+    side_wait(3 + e);
+    comm_->all_reduce_bf16(p, size_t(M) * kEngramProjN, s_);
+    engram_update(E.gate, R_, p, h, M, s_);
     CHK("engram");
     return;
   }
@@ -1013,8 +1037,8 @@ void Engine::forward(int M, int B, int R, int max_pos) {
       EngramL& E = *eng_[e];
       engram_lookup(E.tab, E.head_norm, d_hash_ + size_t(e) * M * 16, c_.rank, M, ex_, nullptr, s3_);
       engram_proj(E.proj, ex_, M, ep4_ + size_t(e) * M * kEngramProjN, s3_);
+      side_mark(s3_, 3 + e);
     }
-    side_mark(s3_, 3);
   }
   const bf16* fprev = nullptr;
   for (int L = 0; L < kLayers; L++) {
@@ -1073,7 +1097,8 @@ constexpr int kGraphs = 32, kGraphBucket = 2048;
 void Engine::run_graph(int M, int B, int R, int max_pos) {
   const int mp = int(std::min<long>(long(max_pos) | (kGraphBucket - 1), cap_pos_ - 1));
   const long pid = long(std::hash<std::string>{}(patch::active()));  // (patches switched in-process: tests)
-  const std::vector<long> key{M, B, R, n_st_, kt_keep_, side_attn_, side_ffn_, eng_early_, mp, pid};
+  const long fl = side_attn_ | side_ffn_ << 1 | eng_early_ << 2 | side_route_ << 3 | side_kva_ << 4 | kt_keep_ << 5;
+  const std::vector<long> key{M, B, R, n_st_, fl, mp, pid};
   auto it = std::find_if(graphs_.begin(), graphs_.end(), [&](const GraphEnt& g) { return g.key == key; });
   if (it == graphs_.end()) {  // first time: eagerly (one-time setups of the kernels happen outside a capture)
     if (int(graphs_.size()) >= kGraphs) {
@@ -1156,6 +1181,8 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   side_attn_ = small && patch::on(patch::attn_side);
   side_ffn_ = small && patch::on(patch::shared_side);
   eng_early_ = small && patch::on(patch::engram_early);
+  side_route_ = small && patch::on(patch::route_side);
+  side_kva_ = small && patch::on(patch::kva_side);
   const bool graph = small && !nt && patch::on(patch::step_graph);
   struct Up {
     void* d;
@@ -1166,7 +1193,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
                    {d_iseq_, is.data(), size_t(B) * sizeof(IdxSeq)}, {d_starts_, ss.data(), size_t(B + 1) * 4},
                    {d_look_, look.data(), size_t(B) * 8},            {d_lrows_, lr.data(), size_t(R) * 4},
                    {d_st_, st.data(), size_t(n_st_) * 4}};
-  if (graph || patch::on(patch::step_upload)) {  // P202 (P201 too): one copy from pinned memory
+  if (graph) {  // P201: one copy from pinned memory
     const int k = in_k_;
     in_k_ ^= 1;
     CUDA_CHECK(cudaEventSynchronize(in_ev_[k]));  // (that buffer's previous copy: two steps ago)

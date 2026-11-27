@@ -313,21 +313,25 @@ class Engine {
   // side streams: work of a decode / verify step (M ≤ 64: no EXL3 workspace) independent of the main chain on s_ —
   // s2_ the attention / shared-expert pieces, s3_ the early Engram work. side_fork(t): t waits for what s_ queued so
   // far; side_mark(t, k): event k at t's end; side_wait(k): s_ waits for event k (0 q576, 1 gate, 2 shared expert,
-  // 3 Engram). Each event is waited for before it is recorded again.
-  cudaStream_t s2_ = nullptr, s3_ = nullptr;
-  cudaEvent_t ev_fork_ = nullptr, ev_side_[4] = {};
+  // 3 + e Engram layer e, 7 kv_a, 8 router); s4_ P206 / P207's short pieces. Each event is waited for before it is
+  // recorded again.
+  cudaStream_t s2_ = nullptr, s3_ = nullptr, s4_ = nullptr;
+  void *xws2_ = nullptr, *xws4_ = nullptr;  // s2_'s / s4_'s EXL3 workspaces (xws_side_ bytes: M ≤ 64)
+  size_t xws_side_ = 0;
+  cudaEvent_t ev_fork_ = nullptr, ev_side_[9] = {};
   void side_fork(cudaStream_t t);
   void side_mark(cudaStream_t t, int k);
   void side_wait(int k);
   bool side_attn_ = false, side_ffn_ = false, eng_early_ = false;  // this step's P203 / P204 / P205
-  // P202 step_upload: the step's host inputs (ids, rows, sequences, look-back, logit / stash rows) live in one device
-  // block (in_d_, fixed offsets) and go up as one copy from pinned memory (two buffers, alternating; each reused after
-  // its previous copy ended). The base path copies each array from its std::vector.
+  bool side_route_ = false, side_kva_ = false;                      // P206 / P207
+  // The step's host inputs (ids, rows, sequences, look-back, logit / stash rows) live in one device block (in_d_, fixed
+  // offsets). P201 steps send them as one copy from pinned memory (two buffers, alternating; each reused after its
+  // previous copy ended, so a graph never reads host memory); other steps copy each array from its std::vector.
   uint8_t* in_d_ = nullptr;
   uint8_t* in_h_[2] = {nullptr, nullptr};
   cudaEvent_t in_ev_[2] = {nullptr, nullptr};
   int in_k_ = 0;
-  // P205 engram_early: the 4 Engram layers' lookups + projections at the step start on s2_, one all-reduce at layer 1
+  // P205 engram_early: the 4 Engram layers' lookups + projections at the step start on s3_ (event 3 + e each)
   bf16* ep4_ = nullptr;  // [4][logit_rows][kEngramProjN]
   // P201 step_graph: one CUDA graph per step shape (M, B, R, stashed rows, P168 key copy, side patches, max_pos
   // bucket), captured the second time the shape comes, replayed after; at most kGraphs kept (least recently used out)

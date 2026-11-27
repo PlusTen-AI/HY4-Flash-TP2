@@ -56,7 +56,7 @@ C="hy4-tp2-$n"
 common="--label project=hy4-flash --user 1000:1000 -e HOME=/tmp -e HF_HOME=/tmp/hf --gpus all --ipc=host --network host --device /dev/infiniband --cap-add IPC_LOCK --ulimit memlock=-1:-1 -v $WORK:/work -v $MODELS:/models:ro -w $SRC${HY4_TREE:+ -e HY4_EXT_CACHE=/work/dev/$HY4_TREE/ext}"
 pass=""; for v in HY4_PATCHES HY4_SYNC NCCL_DEBUG CUDA_LAUNCH_BLOCKING; do [ -n "${!v:-}" ] && pass="$pass -e $v=${!v}"; done
 cmd="$(printf '%q ' "$@")"
-# HY4_GPU_LOCK=1: rank 1 holds B's GPU lock (tools/agent.sh --gpu) for its whole run, waiting for it first
+# HY4_GPU_LOCK=1: rank 1 holds B's GPU lock and rank 0 A's (tools/agent.sh --gpu) for the whole run, waiting for them first
 if [ "${HY4_GPU_LOCK:-0}" = 1 ]; then
   on B "docker rm -f $C >/dev/null 2>&1; nohup flock $WORK/cache/gpu.lock docker run --name $C $common $(envs "$W") $pass hy4-plus:dev $cmd --rank 1 --head-ip $head_ip >/dev/null 2>&1 &
     for i in \$(seq 3600); do docker inspect $C >/dev/null 2>&1 && break; sleep 1; done" || bad tp2 "rank 1 did not start"
@@ -64,7 +64,8 @@ else
   on B "docker rm -f $C >/dev/null 2>&1; docker run -d --name $C $common $(envs "$W") $pass hy4-plus:dev $cmd --rank 1 --head-ip $head_ip >/dev/null" \
     || bad tp2 "rank 1 did not start"
 fi
-on A "mkdir -p $RUN; docker rm -f $C >/dev/null 2>&1; docker run --name $C $common $(envs "$H") $pass hy4-plus:dev $cmd --rank 0 --head-ip $head_ip 2>&1 | tee $RUN/rank0.log"
+alock=""; [ "${HY4_GPU_LOCK:-0}" = 1 ] && alock="flock $WORK/cache/gpu.lock"
+on A "mkdir -p $RUN; docker rm -f $C >/dev/null 2>&1; $alock docker run --name $C $common $(envs "$H") $pass hy4-plus:dev $cmd --rank 0 --head-ip $head_ip 2>&1 | tee $RUN/rank0.log"
 rc=$?
 on B "docker wait $C >/dev/null 2>&1; docker logs $C" > /tmp/.hy4_r1.$$ 2>&1; on A "cat > $RUN/rank1.log" < /tmp/.hy4_r1.$$; rm -f /tmp/.hy4_r1.$$
 r1=$(on B "docker inspect -f {{.State.ExitCode}} $C 2>/dev/null")
