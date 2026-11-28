@@ -4,7 +4,7 @@ router (gate.weight ‖ gate.weight_1) and HCA compressor (linear_wkv ‖ linear
 1. bitwise: the 12-bit-only Lin through P098's prefill kernel (both tiles) == the bf16 Lin's current prefill GEMM (P098
    off) at M = 1024 and 4096; lm_head (no K split) at M = 96
 2. ms per call (CUDA events; the 4 layers back to back, median of 20 rounds): current → P098 at M = 1024 and 4096
-  tools/agent.sh mem --gpu python3 engine/tests/test_lin12.py --model /models/ERNIE-5.5-Flash-Preview --table /work/cache/table.tsv"""
+  tools/agent.sh mem --gpu python3 engine/tests/test_lin12.py --model /models/Hy4-flash-EXL3-4bpw --table /work/results/tables/Hy4-flash-EXL3-4bpw.tsv"""
 import argparse
 import os
 import statistics

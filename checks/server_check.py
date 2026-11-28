@@ -332,7 +332,7 @@ def tools():
         f"{c} {j.get('error', {}).get('message')}")
 
     # streaming: reasoning field, tool deltas, usage
-    # (the template's default effort: at low ERNIE may leave the thinking empty)
+    # (the template's default effort: at low the model may leave the thinking empty)
     b = body([{"role": "user", "content": "Add 5 and 6 with the tool."}], tools=TOOLS, reasoning_effort="high",
              stream_options={"include_usage": True}, max_tokens=1500)
     keys, fin, usage, tdel = set(), None, None, []
@@ -342,7 +342,7 @@ def tools():
             keys |= set(c0["delta"])
             tdel += c0["delta"].get("tool_calls") or []
             fin = c0.get("finish_reason") or fin
-    # at T 1.0 ERNIE may close the thinking at once (the first token after the template's open think tag, a plain
+    # sampled, the model may close the thinking at once (the first token after the template's open think tag, a plain
     # draw): then there is nothing to stream there; when it thinks, the thinking must come as reasoning_content
     rt = ((usage or {}).get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
     say(bool(tdel) and fin == "tool_calls" and bool(usage) and (rt == 0 or "reasoning_content" in keys), "stream",

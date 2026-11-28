@@ -11,7 +11,10 @@ One line per change. The newest heading is the engine's version (shown on the se
 - prefill, own order (reference gate passed at the noise floor): EXL3 128×128 tiles on the wide shapes P510, a one-pass attention core P520 — 8192-row chunk @0 3,025 → 2,939 ms (2,787 tok/s)
 - weights: the 3.5 bpw branch (K3.5 routed experts, K5 / K7 dense; exllamav3 0 mismatches); `./start.sh download [4.0|3.5|3.0] [--dry-run]` picks the EXL3 branch, hardlinks the Engram file from a sibling checkpoint folder that has it (sha256 checked) and fetches the draft head
 - measured, not taken: verify length by round cost P230 (not lossless with P250's drawn drafts; off), draft sub-query P252 (exclusive with P254), MoE down combine P271, kv_b 12-bit P291, attention P·V fp16 P420, iHC prefill norm P440, graph-ordered all-reduce P382; other drafters (a 6-block DFly2, a GGUF MTP layer) gave no gain over the built-in DFly2
-- serving (./start.sh, 1f6d708): bench_lite effort max, 8K context, 2,048 out — prefill 128K cold 2,487 tok/s, the next turn 94% reused (4.04 s); code c1 59.7 / c4 121.0 tok/s, prose c1 45.8 / c4 106.1; stop leaves nothing
+- concurrency: decode / verify steps of up to 16 sequences (128 rows) with the decode kernels chosen by step kind P530, 256 cached step graphs P531, EXL3 mid-size row kernels P540 P543–P545, verify-block attention P561 and indexer rows P562 — B 4 / 8 / 16 rounds 108.1 → 90.3 / 120.1 / 160.4 ms; `server.slots` 1…16
+- weights: the 3.0 bpw branch (K3 experts as tile quads P550, also K3.5), draft head K5 / K7 decode fixed (3.5 / 3.0 drafts were wrong)
+- fixes: a captured step graph could reorder the DSA gate's join on replay (cold prompts were not deterministic; server_check exact); P561's workspace is always reserved; /metrics counted gated drafts as verified
+- serving (4.0, 131K context, bench_lite effort max): one agent 66.1 tok/s, code 76.0 / 4 at once 152.6, JSON 86.5 / 175.8; 128K cold 2,548 tok/s, the next turn 4.2 s; 990K cold 2,381 tok/s; KV pool ~3.35M tokens; 1M needle 3/3; stop leaves nothing
 - tools: tp2.sh takes both nodes' GPU locks before either rank starts (HY4_GPU_LOCK=1)
 
 ## 0.1.0

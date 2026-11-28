@@ -1,5 +1,5 @@
 """Bench-like measurement against the running server (stdlib only; from the Mac): python3 server/bench_lite.py [URL]
-Mirrors the bench's settings (llm docs bench §3–§4): thinking on (reasoning_effort unset → high, ERNIE's template default), no sampling values
+Mirrors the bench's settings (llm docs bench §3–§4): thinking on (reasoning_effort unset → high, the template's default), no sampling values
 sent (server defaults), seed 1 (1..n at once), answers run to their natural end (max_tokens cap 8192).
   decode 1 … 4 at once — context ≈ --ctx tokens (a fixed document + one question), decode tok/s per stream = completion
                           tokens after the first one / time after the first token; decode steps from /metrics

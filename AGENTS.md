@@ -122,7 +122,7 @@ nohup ./start.sh > start.log 2>&1 &      # first start: image build + copy to th
 tail -f start.log
 ```
 
-It ends with `[start] ready · N s · http://<head>:8888/v1` (first start ~15–35 min, later TBD). If a rank stops,
+It ends with `[start] ready · N s · http://<head>:8888/v1` (first start ~15–35 min, later ~1 min). If a rank stops,
 both go down and the line names the log folder (`.work/results/serve/`); read the last lines there and report them.
 
 ## 6. Verify

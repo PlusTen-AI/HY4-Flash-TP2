@@ -21,19 +21,19 @@ built-in DFly2 drafter, two-rail RDMA between them. No quality is traded for spe
 > stop and ask you. Agents: start there.
 
 ```
-┌───────────────────────────────────────────────────────────────────┬──────────────────────┐
-│ Hy4 flash on 2x DGX Spark · TBD-token agent context               │           plus 0.2.0 │
-├───────────────────────────────────────────────────────────────────┼──────────────────────┤
-│ one agent writing                                                 │            TBD tok/s │
-│   code · prose                                                    │      TBD · TBD tok/s │
-│ four agents at once, total                                        │            TBD tok/s │
-│ eight agents at once, total                                       │            TBD tok/s │
-│ reading a 128K prompt                                             │    TBD tok/s · TBD s │
-│ an agent's next turn after a tool result                          │ TBD s to first token │
-│ rewriting a file with one edit (copy drafts)                      │            TBD tok/s │
-│ context a request · in the shared KV pool                         │      1,048,576 · TBD │
-└───────────────────────────────────────────────────────────────────┴──────────────────────┘
-  our bench · effort TBD · default sampling (T TBD, top_p TBD) · weights 4.0 bpw · seed 1
+┌──────────────────────────────────────────────────────────────────┬───────────────────────┐
+│ Hy4 flash on 2x DGX Spark · 131K-token context                   │            plus 0.2.0 │
+├──────────────────────────────────────────────────────────────────┼───────────────────────┤
+│ one agent writing                                                │            66.1 tok/s │
+│   code · JSON · counting                                         │    76 · 87 · 98 tok/s │
+│ four agents at once, total                                       │             112 tok/s │
+│   code · JSON · counting                                         │ 153 · 176 · 194 tok/s │
+│ reading a 128K prompt                                            │    2,548 tok/s · 51 s │
+│ an agent's next turn after a tool result                         │  4.2 s to first token │
+│ rewriting a file with one edit (copy drafts)                     │             224 tok/s │
+│ context a request · in the shared KV pool (15 GiB kept free)     │    1,048,576 · ~3.35M │
+└──────────────────────────────────────────────────────────────────┴───────────────────────┘
+  effort max · default sampling (T 0.9, top_p 1) · seed 1 · weights 4.0 bpw
 ```
 
 ```sh
@@ -57,8 +57,8 @@ cable. Rank 0 serves the API; rank 1 follows its steps.
   tokens, sampled ones the same distribution.
 - **Deterministic and batch-invariant.** A row's result is the same chain of operations whatever else is in the step,
   so decoding, verify rounds and cache reuse give the same bits for the same token.
-- **1M context.** Up to 1,048,576 tokens a request; the caches of all requests come from one KV pool (TBD tokens on
-  the pair), and requests are admitted by it.
+- **1M context.** Up to 1,048,576 tokens a request; the caches of all requests come from one KV pool (about 3.35M
+  tokens on the pair), and requests are admitted by it.
 - **Agent-ready.** Hy4's own chat template (Tencent's file, unchanged), its tool-call and reasoning format parsed by
   token id, thinking with effort levels and budgets, tool calls, prefix reuse across turns even when the client drops
   the last reply's reasoning.
@@ -90,73 +90,73 @@ Left out: vision (the engine is text only) and the opt-in FP8 KV cache of the of
 ┌───────────────────────────────────────┬───────────┬────────────────────────┬─────────────┐
 │ weights (turboderp/Hy4-flash-exl3)    │  download │ experts · attn · dense │ KLD vs BF16 │
 ├───────────────────────────────────────┼───────────┼────────────────────────┼─────────────┤
-│ 4.0 bpw · sc_4.00bpw @ f4b66a8        │   138 GiB │           K4 · K8 · K6 │      0.0143 │
-│ 3.5 bpw · sc_3.50bpw @ 9e0b1ad        │   129 GiB │         K3.5 · K7 · K5 │      0.0228 │
-│ 3.0 bpw · sc_3.00bpw @ 62e2c72        │   120 GiB │         K3 · TBD · TBD │      0.0395 │
+│ 4.0 bpw · sc_4.00bpw                  │   138 GiB │           K4 · K8 · K6 │      0.0143 │
+│ 3.5 bpw · sc_3.50bpw                  │   129 GiB │         K3.5 · K7 · K5 │      0.0228 │
+│ 3.0 bpw · sc_3.00bpw                  │   120 GiB │           K3 · K7 · K5 │      0.0395 │
 └───────────────────────────────────────┴───────────┴────────────────────────┴─────────────┘
-  4.0 is the default · lm_head K6, embedding K6, Engram tables K8 (ring codec, one 60 GiB file)
-  · router, indexer weights and Engram projections fp16 · speed by weights: TBD
+  4.0 is the default · Engram tables K8 (one 60 GiB file) · router and indexer weights fp16
+  code, 4 at once at 8K context: 130 · 144 · 154 tok/s
 ```
 
 - [`sc_4.00bpw`](https://huggingface.co/turboderp/Hy4-flash-exl3/tree/sc_4.00bpw) ·
   [`sc_3.50bpw`](https://huggingface.co/turboderp/Hy4-flash-exl3/tree/sc_3.50bpw) ·
   [`sc_3.00bpw`](https://huggingface.co/turboderp/Hy4-flash-exl3/tree/sc_3.00bpw) of
   [turboderp/Hy4-flash-exl3](https://huggingface.co/turboderp/Hy4-flash-exl3), quantized from
-  [tencent/Hy4-flash](https://huggingface.co/tencent/Hy4-flash); KLD against the BF16 model from the quantizer's
-  measurement. The engine computes each branch exactly as stored.
+  [tencent/Hy4-flash](https://huggingface.co/tencent/Hy4-flash). The engine computes each branch exactly as stored.
 - `./start.sh download [4.0|3.5|3.0]` fetches a branch at its pinned commit into `paths.weights` and copies it to
   the worker. Folders side by side under one parent share the Engram file by a hardlink (checked by sha256).
-- The DFly draft head (`draft-head-lm_head-k4.safetensors`, 177 MiB, from
-  [0xBakeer/TandemLLM-Hy4-flash-DFly2-B6-EXL3-3.0](https://huggingface.co/0xBakeer/TandemLLM-Hy4-flash-DFly2-B6-EXL3-3.0)
-  @ `67e4c39`): an EXL3 K4 copy of the target's lm_head used for the drafts' logits only; verification keeps the
-  checkpoint's head, so the output is the same with or without it. The download fetches it too.
+- The draft head (177 MiB, fetched by the download too): an EXL3 K4 copy of the lm_head for the drafts' logits
+  only; verification keeps the checkpoint's head, so the output is the same with or without it.
 
 ## Performance
 
-Measured on one pair with our bench (TBD date): TBD context, effort TBD, default sampling (TBD), seed 1; served
-defaults (4 slots, DFly2 5 drafts, gate 0.25, copy drafts on), weights 4.0 bpw. Decode is tokens written after the
-first over the writing time.
+Measured on one pair (2026-11-28) with `server/bench_lite.py`: a 131K-token context, effort max, default sampling
+(T 0.9, top_p 1), seed 1; served defaults (4 slots, DFly2 5 drafts, gate 0.25, copy drafts on), weights 4.0 bpw.
+Decode is tokens written after the first over the writing time.
 
 The summary is at the top. In detail:
 
 ```
-┌────────────────────────────────────────────────────────────┬─────────┬─────────┬─────────┐
-│ 1, 4 and 8 at once                                         │       1 │       4 │       8 │
-├────────────────────────────────────────────────────────────┼─────────┼─────────┼─────────┤
-│ decode, total tok/s                                        │     TBD │     TBD │     TBD │
-│ prefill, total tok/s (cold 32K prompts)                    │     TBD │     TBD │     TBD │
-│ slowest first token                                        │     TBD │     TBD │     TBD │
-└────────────────────────────────────────────────────────────┴─────────┴─────────┴─────────┘
+┌──────────────────────────────────────────────────┬─────────┬─────────┬─────────┬─────────┐
+│ 1 to 4 at once                                   │       1 │       2 │       3 │       4 │
+├──────────────────────────────────────────────────┼─────────┼─────────┼─────────┼─────────┤
+│ decode, total tok/s                              │    58.5 │    89.4 │    99.7 │   111.7 │
+│ prefill, total tok/s (cold 164K prompts)         │   2,539 │   2,559 │   2,572 │   2,573 │
+│ slowest first token                              │    65 s │   128 s │   191 s │   255 s │
+└──────────────────────────────────────────────────┴─────────┴─────────┴─────────┴─────────┘
 ```
 
 Decode depends on how predictable the text is (accepted = drafts the model kept):
 
 ```
-┌──────────────────────────────────────────┬───────────┬───────────┬───────────┬───────────┐
-│ decode by item, tok/s                    │ 1 at once │ 4 at once │ 8 at once │  accepted │
-├──────────────────────────────────────────┼───────────┼───────────┼───────────┼───────────┤
-│ coding                                   │       TBD │       TBD │       TBD │       TBD │
-│ JSON                                     │       TBD │       TBD │       TBD │       TBD │
-│ reasoning                                │       TBD │       TBD │       TBD │       TBD │
-│ prose                                    │       TBD │       TBD │       TBD │       TBD │
-│ prose (Korean)                           │       TBD │       TBD │       TBD │       TBD │
-└──────────────────────────────────────────┴───────────┴───────────┴───────────┴───────────┘
+┌────────────────────────────────────────────┬───────────┬──────────┬───────────┬──────────┐
+│ decode by item, tok/s                      │ 1 at once │ accepted │ 4 at once │ accepted │
+├────────────────────────────────────────────┼───────────┼──────────┼───────────┼──────────┤
+│ coding                                     │      76.0 │      70% │     152.6 │      67% │
+│ JSON                                       │      86.5 │      79% │     175.8 │      80% │
+│ reasoning                                  │      71.8 │      65% │     153.0 │      65% │
+│ summary                                    │      76.7 │      64% │     152.4 │      65% │
+│ prose                                      │      49.7 │      54% │     137.2 │      64% │
+│ prose (Korean)                             │      44.1 │      53% │     120.4 │      57% │
+│ counting                                   │      98.3 │      84% │     194.0 │      83% │
+└────────────────────────────────────────────┴───────────┴──────────┴───────────┴──────────┘
 ```
 
-Prefill by prompt length (TBD source):
+Prefill by prompt length, from one cold read of a 990K-token prompt (the server's `prefill_marks`):
 
 ```
-┌────────────────────────────────────┬────────┬────────┬────────┬────────┬────────┬────────┐
-│ prefill by prompt length           │     8K │    32K │   128K │   256K │   512K │     1M │
-├────────────────────────────────────┼────────┼────────┼────────┼────────┼────────┼────────┤
-│ first token                        │    TBD │    TBD │    TBD │    TBD │    TBD │    TBD │
-│ tok/s                              │    TBD │    TBD │    TBD │    TBD │    TBD │    TBD │
-└────────────────────────────────────┴────────┴────────┴────────┴────────┴────────┴────────┘
+┌──────────────────────────────────┬───────┬────────┬────────┬─────────┬─────────┬─────────┐
+│ prefill by prompt length         │    8K │    32K │   128K │    256K │    512K │    990K │
+├──────────────────────────────────┼───────┼────────┼────────┼─────────┼─────────┼─────────┤
+│ first token                      │ 3.0 s │ 12.4 s │ 50.8 s │ 103.6 s │ 212.6 s │ 415.9 s │
+│ tok/s                            │ 2,688 │  2,642 │  2,579 │   2,531 │   2,466 │   2,381 │
+└──────────────────────────────────┴───────┴────────┴────────┴─────────┴─────────┴─────────┘
 ```
 
-- Prompts are read one at a time in 8,192-row chunks (TBD s each at the start of a prompt, TBD at 512K); requests
+- Prompts are read one at a time in 8,192-row chunks (3.0 s each at the start of a prompt, 3.4 s at 512K); requests
   that are decoding run a round between chunks.
-- TBD: a conversation that continues at 1M tokens; copy drafts on a file rewrite.
+- A conversation that continues at 1M tokens (+8,968 new tokens, 99% reused) gets its first token in 6.7 s.
+- Copy drafts: a 2,300-token file rewritten with one edit is written at 224 tok/s (18 tokens a round).
 
 ## What is checked
 
@@ -169,7 +169,8 @@ Prefill by prompt length (TBD source):
   long prefill, prefill chunks, decode steps, multi-row and mixed-slot steps, DFly2 drafts and verify rows, copy
   rounds, checkpoint restores. Prefill kernels that sum in their own order pass the reference gate instead.
 - **The server** ([checks/server_check.py](checks/server_check.py)): API paths and vLLM-shaped errors, streaming,
-  thinking controls and budgets, tool calls (required / named / auto / none, streamed), prefix reuse, TBD.
+  thinking controls and budgets, tool calls (required / named / auto / none, streamed, parallel off), the same tokens alone, at once and again,
+  prefix reuse, and three facts found at 10 / 50 / 90% of a 998,919-token prompt.
 - **Stop leaves nothing**: `./stop.sh` checks both Sparks for containers, GPU memory, processes, ports, `/dev/shm`,
   RDMA resources and checkpoint pages in the page cache, and reports it in one line.
 
@@ -195,7 +196,7 @@ cp serve.local.toml.example serve.local.toml
 $EDITOR serve.local.toml     # the worker's ssh name, its CX7 address, the checkpoint's path
 ./start.sh download 4.0      # only without the checkpoint (4.0 / 3.5 / 3.0; copied to the worker)
 ./start.sh check
-./start.sh                   # first start: image 10–30 min + engine build; later TBD
+./start.sh                   # first start: image 10–30 min + the engine build; later ~1 min
 curl http://localhost:8888/v1/chat/completions -H 'Content-Type: application/json' -d \
   '{"model": "tencent/Hy4-flash", "messages": [{"role": "user", "content": "Hello!"}]}'
 ./stop.sh
@@ -222,7 +223,7 @@ curl http://localhost:8888/v1/chat/completions -H 'Content-Type: application/jso
    sent to the worker (`docker save | load`), so both run the very same image. A tensor table is made once per
    checkpoint; the checkpoint must be the same files on both nodes.
 5. **Launch**: rank 1, then rank 0, as containers `hy4-tp2-plus`. The first start on a machine compiles the engine
-   into `<work>/cache`. Then loading (TBD s), the DFly2 drafter, a warm-up of the serving paths and the KV pool.
+   into `<work>/cache`. Loading, the DFly2 drafter, a warm-up of the serving paths and the KV pool take ~1 min.
 6. **Ready**: `/health` answers; the start prints the engine, link and pool lines and the URL.
 
 If a rank stops, both go down and the start says where the logs are. Logs of earlier runs stay in
@@ -238,11 +239,11 @@ If a rank stops, both go down and the start says where the logs are. Logs of ear
 
 ```
 ┌──────────────────────────────┬────────────────┬────────────────────┬─────────────────────┐
-│ memory_free_gib              │ KV pool a node │ tokens in the pool │ 1M requests at once │
+│ weights (memory_free_gib 15) │ KV pool a node │ tokens in the pool │ 1M requests at once │
 ├──────────────────────────────┼────────────────┼────────────────────┼─────────────────────┤
-│ 15 (4.0 bpw)                 │            TBD │                TBD │                 TBD │
-│ 15 (3.5 bpw)                 │            TBD │                TBD │                 TBD │
-│ 15 (3.0 bpw)                 │            TBD │                TBD │                 TBD │
+│ 4.0 bpw                      │       22.2 GiB │             ~3.35M │       3, plus ~0.2M │
+│ 3.5 bpw                      │       27.1 GiB │             ~4.09M │       3, plus ~0.9M │
+│ 3.0 bpw                      │       31.5 GiB │             ~4.76M │     4 (the 4 slots) │
 └──────────────────────────────┴────────────────┴────────────────────┴─────────────────────┘
 ```
 
@@ -252,7 +253,7 @@ If a rank stops, both go down and the start says where the logs are. Logs of ear
 - **Prefix checkpoints**: at every prompt's end and every 8,192 prefill tokens a slot keeps what cannot step back
   (the 30 sliding-window rings and the 12 IndexPool tail rings) in the pool. A prompt that leaves the history part-way
   (an agent that drops the last reply's reasoning, an edited earlier message) restores the longest one at or below
-  the common prefix: TBD.
+  the common prefix instead of reading it again.
 - While either node's free memory is under `memory_floor_gib` (4), new requests wait and `/health` says so.
 
 ## Settings
@@ -307,7 +308,7 @@ markers are control tokens.
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists TBD numbered patches, one line each, TBD on by
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 87 numbered patches, one line each, 76 on by
 default. The base implementation always stays; a patch adds a variant and has an off switch. A patch that changes
 arithmetic must be bitwise equal to the base (patch_check); the DFly2 ones change only the drafts or how many are
 verified, never the output distribution. Prefill kernels that sum in their own order (P510, P520) pass the
@@ -326,9 +327,10 @@ reference gate instead.
 | 380–401 | Decode PDL, side stream and split step graph; drafting kernels; EXL3 paired launches |
 | 410–480 | MoE decode queue, long-context indexer scores, EXL3 two-tile loads, paired expert tile loads |
 | 510–520 | Prefill kernels in their own order: EXL3 128×128 tiles, a one-pass attention core |
-| 530–579 | TBD |
+| 530–590 | Up to 16 sequences a step, more cached step graphs, EXL3 mid-size row kernels, verify-block attention and indexer rows, K3.5 / K3 expert tile quads |
 
-Off by default (measured, not faster here, or not lossless together with another): TBD.
+Off by default (measured, not faster here, or not lossless together with another): 132, 210, 230, 252, 271, 291,
+382, 420, 440, 532, 590.
 
 ## Layout
 

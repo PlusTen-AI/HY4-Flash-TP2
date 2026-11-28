@@ -13,7 +13,7 @@ lm_head (12-bit only).
    router pair, compressor pair (8 layers each), indexer k (the 6 DSA layers), lm_head at M = 1, 4, 8 — current →
    P114 · P115 · both; the pairs also behind a 10 µs predecessor (lindec_spin.cu: the call a programmatic dependent
    whose prologue runs under it, as in the engine; the 10 µs subtracted)
-  tools/agent.sh lindec --gpu python3 engine/tests/test_lindec.py --model /models/ERNIE-5.5-Flash-Preview --table /work/cache/table.tsv"""
+  tools/agent.sh lindec --gpu python3 engine/tests/test_lindec.py --model /models/Hy4-flash-EXL3-4bpw --table /work/results/tables/Hy4-flash-EXL3-4bpw.tsv"""
 import argparse
 import os
 import statistics

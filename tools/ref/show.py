@@ -8,9 +8,9 @@ import torch
 from safetensors.torch import load_file
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "server"))
-from ernie_proto.tokens import SegmentTokenizer  # noqa: E402
+from hy4_proto.tokens import SpanTokenizer  # noqa: E402
 
-tok = SegmentTokenizer(sys.argv[1])
+tok = SpanTokenizer(sys.argv[1]).full
 d = load_file(sys.argv[2])
 ids, top, val = d["ids"].tolist(), d["top_ids"], d["top_vals"]
 a, b = (int(sys.argv[3]), int(sys.argv[4])) if len(sys.argv) > 4 else (0, len(ids))
