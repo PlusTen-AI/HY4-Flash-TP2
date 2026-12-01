@@ -80,8 +80,9 @@ layers × (1152 + 33) B / 2 ≈ 7.1 KB; fixed per slot: 30 SWA rings × (512 + l
   verifies no drafts. How many drafts a round verifies: P253's gate — draft s while Π_{j≤s} σ(conf_j) ≥ `[decode]
   gate` (0.25), conf_j from the checkpoint's confidence head on the drafts before j only, so the length is a stopping
   time of the drafts and the output distribution is unchanged.
-- **Copy drafts** (P168) and the server side are as in the reference engine (`server/scheduler.py`,
-  `server/copy_draft.py`).
+- **Copy drafts** (P168): one request alone whose reply repeats text its history holds verifies the tokens that
+  followed that text there instead of DFly's drafts (`server/copy_draft.py`); the scheduler's rules are in
+  `server/scheduler.py`'s docstring.
 
 ## Kernels (`engine/src/kernels/<family>`)
 

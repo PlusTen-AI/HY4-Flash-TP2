@@ -164,17 +164,17 @@ def smoke():
         f"{(usage['completion_tokens'] if usage else 0) / max(dt - (first or 0), 1e-6):.1f} tok/s")
 
     # the next turn sends the reply back with its reasoning: without tools the template renders the earlier reply with
-    # an empty think block, so the history is left at the first prompt's end — reused: at least that prompt (P146's
-    # prompt-end checkpoint)
+    # an empty think block, so the history is left at the first prompt's end — reused: at least that prompt but its
+    # last row (P146's checkpoint before a prompt's last row)
     turn2 = b["messages"] + [{"role": "assistant", "content": content, "reasoning_content": reasoning},
                              {"role": "user", "content": "And 97?"}]
     t0 = time.time()
     u = chat(turn2, reasoning_effort="low", max_tokens=1)["usage"]
     cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
     p1 = usage["prompt_tokens"] if usage else 0
-    say(u["prompt_tokens"] > 0 and p1 > 0 and cached >= p1, "next turn",
+    say(u["prompt_tokens"] > 0 and p1 > 0 and cached >= p1 - 1, "next turn",
         f"prompt {u['prompt_tokens']} · reused {cached} ({100 * cached / max(u['prompt_tokens'], 1):.0f}%; needs ≥ the "
-        f"first turn's {p1}) · first token {time.time() - t0:.2f} s")
+        f"first turn's {p1} − 1) · first token {time.time() - t0:.2f} s")
 
     res = [None] * 4
 
@@ -307,7 +307,8 @@ def tools():
         f"{args} · finish {j['choices'][0]['finish_reason'] if c == 200 else c}")
     # the next turn: the call sent back as generated (with its reasoning: with tools the template keeps it) + the tool's
     # result — the slot's history continues (reused: the first prompt + the reply but its end token), at least the
-    # first prompt (P146's prompt-end checkpoint) when the re-rendered reply is not token for token the generated one
+    # first prompt but its last row (P146's checkpoint before a prompt's last row) when the re-rendered reply is not
+    # token for token the generated one
     if c == 200 and m.get("tool_calls"):
         u1 = j["usage"]
         back = [{"role": "user", "content": "Add 2 and 40 using the tool."},
@@ -320,8 +321,8 @@ def tools():
         p1, n2 = u1["prompt_tokens"], u.get("prompt_tokens", 0)
         hist = p1 + u1["completion_tokens"] - 1
         where = "the whole history" if cached == hist else f"history {hist}, first prompt {p1}"
-        say(c2 == 200 and cached >= p1, "tool turn",
-            f"prompt {n2} · reused {cached} ({100 * cached / max(n2, 1):.0f}%; {where}) · needs ≥ {p1}")
+        say(c2 == 200 and cached >= p1 - 1, "tool turn",
+            f"prompt {n2} · reused {cached} ({100 * cached / max(n2, 1):.0f}%; {where}) · needs ≥ {p1 - 1}")
     c, j = ask([{"role": "user", "content": "Add 2 and 40 using the tool."}], tools=TOOLS, tool_choice="none",
                max_tokens=1500, seed=3)
     m = j["choices"][0]["message"] if c == 200 else {}
@@ -499,7 +500,8 @@ def needle():
                 break
             k = int(k * n / got * 0.999)
         t0 = time.time()
-        r = chat(msgs, max_tokens=64, temperature=0)
+        # thinking off, yet at ~1M a model may reason in its reply before the codes — room for that
+        r = chat(msgs, max_tokens=1024, temperature=0)
         ans = r["choices"][0]["message"]["content"] or ""
         found = [code in ans for _, _, code in facts]
         say(all(found), "needle", f"{r['usage']['prompt_tokens']:,} tokens · depth 10/50/90%: "

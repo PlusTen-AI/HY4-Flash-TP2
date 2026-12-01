@@ -2,6 +2,15 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 0.2.1 — 2026-12-01
+- server: a request waiting to be placed while nothing runs is tried again within 50 ms (it waited for the memory watch's 5 s)
+- prefix checkpoints: taken before a prompt's last row, which then runs as a step of its own (decode kernels) — the same prompt sent again, or a next turn that leaves the history at its end, restores there and reads one row (it went back to the last chunk's checkpoint, up to 8,192 rows); server_check's next turn / tool turn need the first prompt − 1
+- prefix checkpoints at the cap: the newest is never the one dropped, a tie drops the lower position
+- P230 verify_cost (off): a sampling sequence's drawn drafts (P250) are no longer shortened, greedy sequences only — the sampled output keeps its distribution with P250
+- /metrics: accepted / verified drafts per draft position (vLLM's spec_decode_num_accepted_tokens_per_pos) and per slot, DFly rounds by verify rows with the engine's GPU ms, copy-draft counters; the [req] line shows "placed after" and its copy rounds, the [prefill] line the chunks' ms
+- server_check: the needle answer may take 1,024 tokens (64)
+- docs: the server-side notes no longer point to an unnamed reference engine
+
 ## 0.2.0
 - numerics rule: prefill kernels may use their own accumulation order (no longer bitwise decode's); they keep the rounding points, determinism, batch and chunk-size invariance, and pass the reference gate at the noise floor; patches against the base stay bitwise
 - DFly2 drafting: drafts of a sampling request drawn from the draft rows q with the request's sampling and those q given to the acceptance P250 (standard speculative sampling, the same output distribution), drafting as one CUDA graph P251, a confidence gate P253 (`[decode] gate` 0.25: verify a draft only while Π σ(conf) ≥ the gate — a stopping time of the drafts, exact), the draft steps' logits from a standalone EXL3 K4 copy of the target lm_head P254 (`[paths] draft_head`; verification keeps the checkpoint's head) — code_think T 0.9: 18.0 → 14.8 ms a token, 6.00 → 4.16 verify rows a round

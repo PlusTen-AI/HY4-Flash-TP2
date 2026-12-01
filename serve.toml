@@ -82,8 +82,9 @@ memory_floor_gib = 4
 # Prefix checkpoints (patches.prefix_ckpt, needs the KV pool): a prompt that leaves a slot's history part-way (the
 # client did not send the last reply's reasoning back, an agent rewrote an earlier message) restores the slot's longest
 # checkpoint at or below the common prefix and reads only the rest, instead of reading from 0 — the same output. A
-# slot takes one at every prompt's end and after a prefill chunk checkpoint_every tokens past its last one, at most
-# `checkpoints` (then the one adding the fewest tokens over the one below it goes); each ~17.7 MiB of the KV pool,
+# slot takes one before every prompt's last row (that row then runs as a step of its own: the same prompt sent again
+# reads one row) and after a prefill chunk checkpoint_every tokens past its last one, at most `checkpoints` (then the
+# one adding the fewest tokens over the one below it goes, never the newest); each ~17.7 MiB of the KV pool,
 # taken only when the pool has it beyond the running requests' reservations. 0 = none (every such prompt reads from 0).
 checkpoints = 8
 checkpoint_every = 8192

@@ -232,9 +232,10 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
 
     @app.get("/metrics")
     async def metrics():
-        """Prometheus text with vLLM's names for what the bench reads (requests running / waiting, token counters),
-        decode steps by sequences (count, ms inside the step, ms between step starts and its count) and the tokens
-        each slot's caches hold."""
+        """Prometheus text with vLLM's names for what the bench reads (requests running / waiting, token counters,
+        speculative counters — also per draft position), the DFly rounds per draft position and slot and by verify
+        rows (the engine's GPU-timed parts), P168 copy lookups / rounds, decode steps by sequences (count, ms inside
+        the step, ms between step starts and its count) and the tokens each slot's caches hold."""
         run, wait = sched.counts()
         st, lab = sched.stats, f'{{model_name="{served}"}}'
         rows = [("gauge", "vllm:num_requests_running", run), ("gauge", "vllm:num_requests_waiting", wait),
@@ -246,6 +247,24 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
                 ("counter", "vllm:spec_decode_num_draft_tokens_total", st.get("draft_tokens", 0)),
                 ("counter", "vllm:spec_decode_num_accepted_tokens_total", st.get("accepted", 0))]
         txt = "".join(f"# TYPE {n.removesuffix('_total')} {t}\n{n}{lab} {v}\n" for t, n, v in rows)
+        ap, vp = list(st.get("acc_pos", ())), list(st.get("ver_pos", ()))  # DFly rounds, per draft position
+        if ap:
+            txt += "# TYPE vllm:spec_decode_num_accepted_tokens_per_pos counter\n" + "".join(
+                f'vllm:spec_decode_num_accepted_tokens_per_pos_total{{model_name="{served}",position="{i}"}} {v}\n'
+                for i, v in enumerate(ap))
+            txt += "".join(f'hy4_spec_verified_per_pos_total{{position="{i}"}} {v}\n' for i, v in enumerate(vp))
+            n = len(ap)
+            for s, z in sorted(dict(st.get("slot_pos", {})).items()):  # by slot (a stream while it holds the slot)
+                z = list(z)
+                txt += f'hy4_spec_slot_rounds_total{{slot="{s}"}} {z[0]}\n' + "".join(
+                    f'hy4_spec_slot_{w}_per_pos_total{{slot="{s}",position="{i}"}} {z[o + i]}\n'
+                    for w, o in (("accepted", 1), ("verified", 1 + n)) for i in range(n))
+        for R, v in sorted(dict(getattr(sched, "vrows", {})).items()):  # DFly rounds by verify rows (GPU-timed)
+            for name, x in zip(("rounds", "seqs", "verified", "accepted", "verify_ms", "draft_ms", "accept_ms"),
+                               list(v)):
+                txt += f'hy4_spec_{name}_total{{rows="{R}"}} {x}\n'
+        if getattr(sched, "copy", None) is not None:  # P168 copy drafts: lookups with a copy / none, rounds, whole
+            txt += "".join(f'hy4_copy_{k}_total {v}\n' for k, v in dict(sched.copy.c).items())
         for B, v in sorted(dict(sched.rstats).items()):
             for name, x in zip(("steps", "engine_ms", "wall_ms", "wall_steps"), v):
                 txt += f'hy4_decode_{name}_total{{b="{B}"}} {x}\n'

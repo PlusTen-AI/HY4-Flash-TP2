@@ -61,8 +61,8 @@ for x in os.environ.get("HY4_PATCHES", "").split(","):
 # Refuse what cannot fit instead of allocating until it fails. GB10: CUDA allocates from free pages only (the page cache
 # does not make room — drop caches before a start), so the check reads MemFree. A rank takes ENGINE_GIB (estimate, to
 # re-measure with tests/mem_report.py: its half of the EXL3 weights with the Engram table's hash heads in host memory
-# ~70 GiB, plan.md decision 4, + workspaces) + 1.5 GiB per 4096 chunk rows above 4096 (activations / FFN scratch, the
-# reference engine's figure) + its slots' fixed state (30 SWA layers × 512-row window × 1152 B) + the caches: per token
+# ~70 GiB, plan.md decision 4, + workspaces) + 1.5 GiB per 4096 chunk rows above 4096 (activations / FFN scratch,
+# estimated) + its slots' fixed state (30 SWA layers × 512-row window × 1152 B) + the caches: per token
 # 12 DSA layers × (MLA row 1152 B + IndexPool 33 B), each rank holding half the positions — with the pool at least one
 # chunk's prompt (kv_pool_init takes the rest and checks again), else slots × context up front.
 ENGINE_GIB = 72.0 + max(0, sv["chunk"] - 4096) * 1.5 / 4096
