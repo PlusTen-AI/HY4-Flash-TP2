@@ -1,4 +1,4 @@
-// lindec_spin.cu — test-only (test_lindec.py): a stand-in for the kernel before a decode linear in the engine — one
+// lindec_spin.cu — test-only (test_dhead.py): a stand-in for the kernel before a decode linear in the engine — one
 // warp that lets its programmatic dependents start at once (griddepcontrol.launch_dependents), then spins `ns`
 // nanoseconds (globaltimer) without touching memory: the next kernel's prologue runs under it, its griddepcontrol.wait
 // returns when this one ends.

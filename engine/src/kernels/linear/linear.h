@@ -9,9 +9,8 @@
 // 12-bit copy (no bf16 copy: L.w == nullptr) and every M reads it — M ≤ 64 the decode kernel, M > 64 a tiled prefill
 // kernel that unpacks the same bf16 operands in registers (same MMAs, chains and split sums → every output bitwise the
 // bf16 copy's). With P098 on, a Lin that has both copies also takes that prefill kernel at M > 64.
-// Several checkpoint tensors can be fused along N at upload (vLLM's local output order):
-//   GDN qkvz = in_proj_qkv(seg slice) ‖ in_proj_z   ·  GDN ba = in_proj_b ‖ in_proj_a
-//   QSA qkv  = q_proj ‖ k_proj ‖ v_proj ‖ indexer.index_qk_proj   ·  shared gate_up = gate_proj ‖ up_proj
+// Several checkpoint tensors can be fused along N at upload (vLLM's local output order), e.g. gate_up = gate_proj ‖
+// up_proj. Hy4 uses these kernels only for P590's bf16 drafter twins (model/dfly_bf16.cc: one tensor each, bf16).
 // Contract (all kernels in this engine): deterministic and batch-invariant — a row's result never depends on M or on
 // the other rows (fixed reduction order, no float atomics).
 #pragma once
