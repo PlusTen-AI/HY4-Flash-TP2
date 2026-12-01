@@ -271,7 +271,7 @@ If a rank stops, both go down and the start says where the logs are. Logs of ear
 | `server.served_name` | `tencent/Hy4-flash` | The model name in the API |
 | `server.slots` | `4` | Requests served at the same time |
 | `server.context`, `server.max_tokens` | `1048576`, `131072` | Tokens a request at most; reply tokens of a request that sends no `max_tokens` |
-| `server.memory_free_gib`, `server.kv_pool_gib` | `15`, `0` | Memory kept free on each node; a cap on the pool (0 = all the room) |
+| `server.memory_free_gib`, `server.kv_pool_gib` | `12`, `0` | Memory kept free on each node; a cap on the pool (0 = all the room) |
 | `server.checkpoints`, `server.checkpoint_every` | `8`, `8192` | Prefix checkpoints a slot keeps, and how often a prefill takes one |
 | `decode.dfly`, `decode.gate` | `true`, `0.25` | DFly2 (`false`: plain decoding, the drafter not loaded); verify a draft while the drafter's confidence product is ≥ the gate |
 | `decode.copy`, `copy_rows`, `copy_match` | `true`, `64`, `8` | Copy drafts for a request decoding alone |

@@ -2,6 +2,9 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 0.2.2 — 2026-12-01
+- server.memory_free_gib 12 (was 15), as the other engines on GB10: the KV pool takes about 3 GiB a node more (the README's pool numbers were measured at 15 and say so)
+
 ## 0.2.1 — 2026-12-01
 - server: a request waiting to be placed while nothing runs is tried again within 50 ms (it waited for the memory watch's 5 s)
 - prefix checkpoints: taken before a prompt's last row, which then runs as a step of its own (decode kernels) — the same prompt sent again, or a next turn that leaves the history at its end, restores there and reads one row (it went back to the last chunk's checkpoint, up to 8,192 rows); server_check's next turn / tool turn need the first prompt − 1
