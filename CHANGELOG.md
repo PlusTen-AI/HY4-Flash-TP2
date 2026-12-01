@@ -10,6 +10,9 @@ One line per change. The newest heading is the engine's version (shown on the se
 - /metrics: accepted / verified drafts per draft position (vLLM's spec_decode_num_accepted_tokens_per_pos) and per slot, DFly rounds by verify rows with the engine's GPU ms, copy-draft counters; the [req] line shows "placed after" and its copy rounds, the [prefill] line the chunks' ms
 - server_check: the needle answer may take 1,024 tokens (64)
 - docs: the server-side notes no longer point to an unnamed reference engine
+- graph replay: a cut (event-record node) before every side-stream join or fork into a programmatic launch — the shape of 0.2.0's DSA-gate fix, left at the SWA gate, DSA q_b/absorb, P381 IndexPool and ring store, P204 shared expert, P205 Engram and P207 kv_a joins and the draft graph's gate, key lists, kv_a and up chains; no arithmetic change
+- patches.def: P230's description states the server's guard (with P250 on, only greedy sequences are shortened)
+- public cleanup: no node names or other models' tensors in engine comments; test_lin12.py / test_lindec.py removed (they tested another checkpoint's tensors)
 
 ## 0.2.0
 - numerics rule: prefill kernels may use their own accumulation order (no longer bitwise decode's); they keep the rounding points, determinism, batch and chunk-size invariance, and pass the reference gate at the noise floor; patches against the base stay bitwise
