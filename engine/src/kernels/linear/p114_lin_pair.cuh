@@ -2,10 +2,10 @@
 // linear.cu inside its anonymous namespace (Fmt, cp16, cp16z, cp_commit, cp_wait, mma, p013). The base lin_kernel stays
 // and runs whenever both switches are off or a call is not covered here.
 //
-//   · P114 lin_pair: the P078 column halves of the router (r0h, r1h) and of the HCA compressor (cvh, cgh) — two views
-//     of one Lin, same K and split — as one launch (lin_forward_f32_pair): the parts' row blocks side by side in one
-//     grid, each storing to its own output. The second half streams with the first instead of behind its launch (P061
-//     lets it start early, but its griddepcontrol.wait holds its pipeline until the first has ended).
+//   · P114 lin_pair: two column halves of one Lin (P078's split: two views of one Lin, same K and split) as one
+//     launch (lin_forward_f32_pair): the parts' row blocks side by side in one grid, each storing to its own output.
+//     The second half streams with the first instead of behind its launch (P061 lets it start early, but its
+//     griddepcontrol.wait holds its pipeline until the first has ended).
 //   · P115 lin_small: a grid of few 16-row tiles and ≤ 2 K splits (the router / compressor halves: 16 tiles × 2 splits,
 //     a pair 32 × 2) runs as CTAs of one warp instead of four, each with 8 stages (7 in flight) — 4× the CTAs (up to
 //     all SMs streaming) and 3.5× the bytes in flight, most requested before griddepcontrol.wait, i.e. under the

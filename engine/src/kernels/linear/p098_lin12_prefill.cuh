@@ -1,12 +1,12 @@
 // p098_lin12_prefill.cuh — P098 lin12_prefill: the large-M path of lin_forward (M > 64) over P013's 12-bit copy, so a
-// bf16 Lin needs no bf16 copy (P097 lm12_only: lm_head; P098: the router and the HCA compressor, P062's copies).
+// bf16 Lin needs no bf16 copy (P097 lm12_only: a Lin uploaded with kPack12Only; P098: any Lin at M > 64).
 // Included by linear.cu inside its anonymous namespace (mma, cp_commit / cp_wait, p013::, big::cpz).
 //
 // Bitwise contract (as linear_prefill.cuh / p004_gemm_tune.cuh): every MMA is the decode kernel's instruction with
 // identical operands — the 12-bit copy unpacked in registers to the exact bf16 bits (p013::unpack8's integer operations
 // split into its two k16 halves, then the tile's exception entries put back, as lin_kernel does), swap-AB (weight rows on
 // the MMA M side), the same k → slot permutation, the same chain (a split's k32 blocks ascending, k16 step 0 then 1, into
-// one fp32 accumulator from 0) — and K-split shapes (router / compressor: S = 2) sum their splits in the decode
+// one fp32 accumulator from 0) — and K-split shapes (e.g. S = 2) sum their splits in the decode
 // cluster's order v = P0, v += P1, …: all k32 blocks run in ascending order through one pipeline; when split s ends,
 // each thread writes its accumulators to its own outputs (s = 0: y = P0; s > 0: y = y + Ps in fp32, read back by the
 // same thread) and restarts them from 0. So S > 1 needs fp32 outputs (the partial sums live in y).

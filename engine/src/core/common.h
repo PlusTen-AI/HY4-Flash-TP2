@@ -73,7 +73,7 @@ __host__ __device__ inline float ue8m0_to_float(uint8_t s) {  // 2^(s-127)
 // ---- small helpers -----------------------------------------------------------------------------------------------
 __host__ __device__ constexpr int cdiv(int a, int b) { return (a + b - 1) / b; }
 
-// A bf16 / fp8 weight matrix resident on one rank (kernels/linear, carried over from the reference engine).
+// A bf16 / MXFP8 / NVFP4 weight matrix resident on one rank (kernels/linear; Hy4: P590's bf16 drafter twins only).
 struct WMat {
   enum Fmt : int { BF16 = 0, MXFP8 = 1, NVFP4 = 2 } fmt = BF16;
   int n = 0, k = 0;              // logical rows (outputs) × cols (inputs) on this rank
