@@ -512,6 +512,7 @@ void Engine::dfly_forward(const std::vector<SpecSeq*>& seqs) {
       fork(d.ss[1]);
       for (int l = 0; l < kDflyLayers; l++)
         dfly_lists(src_sel_, kDflyLayers, l, d.slot, d.anchor, B, d.list + size_t(l) * M * kLd, kLd, d.ss[1]);
+      side_cut(d.ss[1]);  // (joined at layer 0 right before attn_core's programmatic launch: model.cc side_cut)
       CUDA_CHECK(cudaEventRecord(d.fe[1], d.ss[1]));
     }
     // embeddings (stream 0 of embed's residual rows) and the slot-0 fusion with the source row's final hidden
@@ -554,11 +555,13 @@ void Engine::dfly_forward(const std::vector<SpecSeq*>& seqs) {
       if (side) {  // P390: gate (→ g_, attn_dsa's side event 1) and kv_a on the side streams, q_b + absorb here
         fork(d.ss[0]);
         exl3_linear(y.a.gate, d.A, M, kHidden, g_, d.ss[0], d.sws[0]);
+        side_cut(d.ss[0]);  // (joined right before attn_out's programmatic launch)
         side_mark(d.ss[0], 1);
         if (!exl3_linear2(y.a.qa, y.a.kva, d.A, M, kHidden, cqr_, kvr_, s_, xws_)) {  // (P400 exl3_pair: one launch)
           fork(d.ss[1]);
           exl3_linear(y.a.kva, d.A, M, kHidden, kvr_, d.ss[1], d.sws[1]);
           exl3_linear(y.a.qa, d.A, M, kHidden, cqr_, s_, xws_);
+          side_cut(d.ss[1]);  // (joined right before attn_prep's programmatic launch)
           join(d.ss[1], 2);
         }
         attn_prep(cqr_, kQLora, y.a.qan, cq_, kQLora, kvr_, 640, y.a.kvan, d.arow, M, kDsaTheta, c, nullptr, s_);
@@ -581,6 +584,7 @@ void Engine::dfly_forward(const std::vector<SpecSeq*>& seqs) {
         fork(d.ss[0]);
         exl3_linear(y.up, d.A, M, kHidden, u1_, d.ss[0], d.sws[0]);
         exl3_linear(y.gate, d.A, M, kHidden, g1_, s_, xws_);
+        side_cut(d.ss[0]);  // (ss[0]'s next fork is a programmatic launch: the next gate / correction up)
         join(d.ss[0], 3);
         silu_mul(g1_, u1_, size_t(M) * y.gate.out, a1_, s_);
       } else {
@@ -664,6 +668,7 @@ void Engine::dfly_forward(const std::vector<SpecSeq*>& seqs) {
         fork(d.ss[0]);
         exl3_linear(d.hu, d.z, B, 2 * kHidden, d.huo, d.ss[0], d.sws[0]);
         exl3_linear(d.hg, d.z, B, 2 * kHidden, d.hgo, s_, xws_);
+        side_cut(d.ss[0]);  // (ss[0]'s next fork is a programmatic launch: the next correction's up)
         join(d.ss[0], 3);
       } else {
         exl3_linear(d.hg, d.z, B, 2 * kHidden, d.hgo, s_, xws_);

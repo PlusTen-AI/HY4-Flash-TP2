@@ -47,8 +47,8 @@ std::vector<T> host_as(const Weights& W, const std::string& n, size_t expect) {
   std::memcpy(v.data(), b.data(), b.size());
   return v;
 }
-// P125 kv_pool: positions taken past what a call writes (as the reference engine's kKvSlack; also covers a DFly block
-// written at the new anchor right after a verify)
+// P125 kv_pool: positions taken past what a call writes (kKvSlack; also covers a DFly block written at the new anchor
+// right after a verify)
 constexpr long kKvSlack = 256;
 constexpr long kRowsAlign = 16384;  // DSA rows a slot stride rounds to (× 1152 B = 9 × 2 MiB)
 constexpr long kPagesAlign = 8192;  // IndexPool pages likewise (× 8448 B = 33 × 2 MiB)
@@ -873,12 +873,14 @@ void Engine::side_fork(cudaStream_t t) {
   CUDA_CHECK(cudaStreamWaitEvent(t, ev_fork_, 0));
 }
 void Engine::side_mark(cudaStream_t t, int k) { CUDA_CHECK(cudaEventRecord(ev_side_[k], t)); }
-// In a captured step graph: an external event record on t (an event-record node, not a kernel) as t's last node before
-// its side_mark, so the programmatic dependent that follows the join on s_ takes an ordinary edge from the side work
-// instead of a second programmatic edge beside its main-stream predecessor's. Needed where the joined side work is
-// P540's mid linear (DSA gate → attn_out): with two programmatic in-edges the join's kernel read rows the side or main
-// work had not finished in some replays (cold prefill of 33–35 rows: 6 different last rows in 6 runs;
-// engine/tests/sched_exact.py). Each such node delays its join ~10 µs, so only that join takes one. Eager: nothing.
+// In a captured graph (P201 step, P251 draft): an external event record on t (an event-record node, not a kernel) as
+// t's last node, so a programmatic launch that depends on t's work takes an ordinary edge from it instead of a second
+// programmatic edge beside its own stream's predecessor's — with two programmatic in-edges a kernel read rows its
+// predecessors had not finished in some replays (the DSA gate → attn_out join: cold prefill of 33–35 rows, 6 different
+// last rows in 6 runs; engine/tests/sched_exact.py). The rule (base core/program's Sides::cut): a cut at the end of
+// every side chain joined right before a programmatic launch (P380 attention / IndexPool kernels, P182 EXL3, P360 iHC,
+// P077 collectives), and on t before a fork whose first launch is programmatic while t's last node is a kernel. A cut
+// delays its join by up to ~10 µs when the side work ends after the main work. Eager: nothing.
 void Engine::side_cut(cudaStream_t t) {
   cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
   CUDA_CHECK(cudaStreamIsCapturing(t, &st));
@@ -996,18 +998,22 @@ void Engine::attention(Layer& l, int L, int M, int B, int max_pos) {
   if (side && !a.dsa) {
     side_fork(s2_);
     exl3_linear(a.gate, inp_, M, kHidden, g_, s2_, xws2_);
+    side_cut(s2_);  // (joined right before attn_out's programmatic launch)
     side_mark(s2_, 1);
   }
   if (side_dec_ && a.dsa) {  // P381 dec_side: IndexPool proj + pool (the layer input only) on s6_, joined in indexpool()
     side_fork(s6_);
     idx_proj(inp_, M, a.idx, idx_y_, kt_, hw_, s6_);
     idx_pool(kt_, d_iseq_, B, M, a.idx, ic_[dsa_of_[L]], s6_);
+    side_cut(s6_);  // (joined right before idx_query's programmatic launch)
     side_mark(s6_, 9);
   }
   if (exl3_linear2(a.qa, a.kva, inp_, M, kHidden, cqr_, kvr_, s_, xws_)) {  // P400 exl3_pair: one launch, same bits
   } else if (side_kva_) {  // P207 kva_side: kv_a (input only) on s4_ beside q_a
+    side_cut(s4_);  // (s4_ may end with P206's router kernel; kv_a's launch is programmatic)
     side_fork(s4_);
     exl3_linear(a.kva, inp_, M, kHidden, kvr_, s4_, xws4_);
+    side_cut(s4_);  // (joined right before attn_prep's programmatic launch)
     side_mark(s4_, 7);
     exl3_linear(a.qa, inp_, M, kHidden, cqr_, s_, xws_);
     side_wait(7);
@@ -1026,9 +1032,10 @@ void Engine::attention(Layer& l, int L, int M, int B, int max_pos) {
       side_fork(s2_);
       exl3_linear(a.qb, cq_, M, kQLora, q_, s2_, xws2_);
       attn_q_absorb(q_, a.uk, d_arow_, M, kDsaTheta, q576_, s2_);
+      side_cut(s2_);  // (joined right before attn_core's programmatic launch)
       side_mark(s2_, 0);
       exl3_linear(a.gate, inp_, M, kHidden, g_, s2_, xws2_);
-      side_cut(s2_);  // (the gate joins attn_out's programmatic launch: side_cut)
+      side_cut(s2_);  // (joined right before attn_out's programmatic launch)
       side_mark(s2_, 1);
     }
     dbg_keep("inp", inp_, kHidden * 2);
@@ -1049,6 +1056,7 @@ void Engine::attention(Layer& l, int L, int M, int B, int max_pos) {
     if (side_dec_) {  // P381: the ring store on s6_ beside q_b … the core, joined after the o all-reduce (before the
       side_fork(s6_);  // next prep rewrites krow_). The core reads the step rows from krow_ and only older rows from the
       attn_ring_store(krow_, d_arow_, M, c, s6_);  // ring: 511 + M ≤ ring_ (M ≤ logit_rows), no slot written and read
+      side_cut(s6_);  // (joined right before the next iHC pre's programmatic launch, P361)
       side_mark(s6_, 10);
     }
     exl3_linear(a.qb, cq_, M, kQLora, q_, s_, xws_);
@@ -1110,6 +1118,7 @@ void Engine::ffn(Layer& l, int M) {
   if (side_ffn_) {
     side_fork(s2_);
     shared(s2_, xws2_);
+    side_cut(s2_);  // (joined right before the latent up's programmatic launch, P182)
     side_mark(s2_, 2);
   }
   if (side_route_) {  // P206 route_side: the router (input only) on s4_ beside the latent down
@@ -1178,6 +1187,7 @@ void Engine::forward(int M, int B, int R, int max_pos, int L0, int L1) {
       EngramL& E = *eng_[e];
       engram_lookup(E.tab, E.head_norm, d_hash_ + size_t(e) * M * 16, c_.rank, M, ex_, nullptr, s3_);
       engram_proj(E.proj, ex_, M, ep4_ + size_t(e) * M * kEngramProjN, s3_);
+      side_cut(s3_);  // (joined right before the layer's all-reduce, a programmatic launch with P077)
       side_mark(s3_, 3 + e);
     }
   }
