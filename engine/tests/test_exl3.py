@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """test_exl3.py — kernels/exl3 (exl3.h) against tools/ref/exl3_ref.py on real checkpoint tensors (rank-0 slices):
-1. W' (reconstruct, all three decoders of exl3_dq.cuh) == exl3_ref.wprime bitwise: an expert (K 4), dense gate (K 6),
+1. W' (reconstruct, all three decoders of kernels/expert/fmt_exl3.cuh) == exl3_ref.wprime bitwise: an expert (K 4), dense gate (K 6),
    q_b (K 8)
 2. xh (exl3_rotate) == exl3_ref.rotate_in bitwise, bf16 and fp32 x
 3. y (fp32) vs exl3_ref.linear: max |Δ| / max |y| (fp32 sum order only); bf16 out == bf16(fp32 out), acc == y0 + out

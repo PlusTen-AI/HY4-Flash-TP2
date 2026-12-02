@@ -9,6 +9,13 @@
 //                   or for this rank's 1/W of the groups (s). Output field-major: field 0 of each kept group, then
 //                   field 1 … (e.g. heads:32:192r,256s, W 2 → field 0 of all 32 groups, then field 1 of this rank's 16)
 //   rng:b0,…,bW     dim0 rows [b_r, b_r+1) on rank r (W + 1 bounds; e.g. a table whose rows split by heads)
+//   seg:n0,n1,…     dim0 = segments of n0, n1, … rows in this order (Σ = dim0), each split as d0 (rank r keeps rows
+//                   [r·n/W, (r+1)·n/W) of each); output segment by segment (e.g. a fused [q | k | v] projection)
+//   csf:<rule>      an NVFP4 block-scale plane in the "csf" encoding (weight_scale_encoding "csf": <x>.nvfp4_csf_fixed
+//                   u8 [N/16, 16 + 8C] — per 16 rows 16 base bytes, then a 4-bit delta per scale — and
+//                   <x>.nvfp4_csf_exceptions u32 [E] — (byte << 24) | flat index, overriding), decoded at load to the
+//                   plain E4M3 scales [N, C]; <rule> (any rule above) splits the decoded plane. Both tensors' rows carry
+//                   the rule; either name reads the decoded plane (local_shape / extents / slice are the decoded one's).
 //   skip            not in the table for the loader
 #pragma once
 #include <cstdint>
@@ -42,7 +49,7 @@ class Weights {
   // parallel, big ones split). Returns the bytes read from the files (≥ the bytes kept: strided slices read their span).
   struct Job { std::string name; void* dst; };
   uint64_t read_many(const std::vector<Job>& jobs) const;
-  // This rank's bytes of `name` (row-major). `shape` gets the local shape.
+  // This rank's bytes of `name` (row-major; csf: of the decoded plane). `shape` gets the local shape.
   std::vector<uint8_t> slice(const std::string& name, std::vector<int64_t>* shape = nullptr) const;
   // Whole tensor as stored (no split, no decode).
   std::vector<uint8_t> raw(const std::string& name) const;
@@ -52,11 +59,15 @@ class Weights {
   size_t count() const { return t_.size(); }
   std::vector<std::string> names() const;
 
-  // One contiguous piece of a slice: `len` bytes at `src` (offset in the tensor) → `dst` (offset in the slice).
+  // One contiguous piece of a slice: `len` bytes at `src` (offset in the tensor; csf: in the decoded plane) → `dst`
+  // (offset in the slice).
   struct Extent { uint64_t src, len, dst; };
   std::vector<Extent> extents(const std::string& name) const;
 
  private:
+  // csf: the decoded E4M3 plane [16G, C] of `name`'s pair (row-major; `read` += the bytes read from the files) and its dims
+  std::vector<uint8_t> csf_plane(const std::string& name, uint64_t* read = nullptr) const;
+  std::vector<int64_t> csf_dims(const std::string& name) const;
   std::string dir_;
   int rank_, world_ = 2;
   std::unordered_map<std::string, TensorInfo> t_;

@@ -184,8 +184,8 @@ __device__ __forceinline__ void gu_unit(const Args& A, int j, int nt, int lane, 
       for (int m = 0; m < 2; ++m) {
         uint32_t b0[2], b1[2];
         TL::dec(wc[i][m], lane, b0, b1);
-        mma16816(acc[m][0], ac[i][m], b0);
-        mma16816(acc[m][1], ac[i][m], b1);
+        exl3::mma(acc[m][0], ac[i][m], b0);
+        exl3::mma(acc[m][1], ac[i][m], b1);
       }
   }
 #pragma unroll
@@ -281,8 +281,8 @@ __device__ __forceinline__ void dn_unit(const Args& A, int j, int t0, int lane, 
       for (int n = 0; n < 2; ++n) {
         uint32_t b0[2], b1[2];
         TL::dec(wc[i][n], lane, b0, b1);
-        mma16816(acc[n][0], ac[i], b0);
-        mma16816(acc[n][1], ac[i], b1);
+        exl3::mma(acc[n][0], ac[i], b0);
+        exl3::mma(acc[n][1], ac[i], b1);
       }
   }
 #pragma unroll
@@ -437,8 +437,8 @@ __device__ __forceinline__ void gu_run(const ExpArgs& a, const int4 it, unsigned
           if (m < NM) {
             uint32_t af[4];
             ldsm4(af, A0 + (mat * kRows + m * 16 + (lane & 15)) * kAS + i * 16 + (lane >> 4) * 8);
-            mma16816(acc[m][mat][0], af, b0);
-            mma16816(acc[m][mat][1], af, b1);
+            exl3::mma(acc[m][mat][0], af, b0);
+            exl3::mma(acc[m][mat][1], af, b1);
           }
       }
       if (more) {
@@ -558,8 +558,8 @@ __global__ void __launch_bounds__(256, 2) k_dn(const ExpArgs a) {
         ldsm4(af, A + (m * 16 + (lane & 15)) * kAS + i * 16 + (lane >> 4) * 8);
 #pragma unroll
         for (int n = 0; n < 2; ++n) {
-          mma16816(acc[m][n][0], af, b[n][0]);
-          mma16816(acc[m][n][1], af, b[n][1]);
+          exl3::mma(acc[m][n][0], af, b[n][0]);
+          exl3::mma(acc[m][n][1], af, b[n][1]);
         }
       }
     }

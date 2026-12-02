@@ -4,6 +4,15 @@
 
 namespace hy4 {
 
+// HY4_EXACT_P=1 (gate diagnostics only): attention P as bf16 hi + lo (model.cc)
+bool exact_p();
+// the DFly2 layer that reads target layer L's cache and IndexPool selection (−1: none)
+inline int dfly_k(int L) {
+  for (int k = 0; k < kDflyLayers; k++)
+    if (kDflyTarget[k] == L) return k;
+  return -1;
+}
+
 // MLA attention, both kinds (and the DFly layers, which are DSA-shaped). hq: heads this rank attends with (DSA 32 over
 // its own positions, SWA its 32); ho: heads it keeps for W_UV · gate · o_proj (DSA 16 = heads 16r …, SWA 32).
 struct Engine::AttnW {

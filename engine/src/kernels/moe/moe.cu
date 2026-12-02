@@ -2,7 +2,7 @@
 //
 // Kernel structure after TensorFold @73acccd (Apache-2.0): zig/kernels/cuda/exl3_experts.cu, exl3_grouped.cuh
 // (per-lane trellis loads, decode into the two B fragments, 16-row member tiles, smem fixed-order epilogue),
-// exl3_decode.cuh (fwht128, 4 values a lane). EXL3 decode: kernels/exl3/exl3_dq.cuh (after ExLlamaV3, MIT,
+// exl3_decode.cuh (fwht128, 4 values a lane). EXL3 decode: kernels/expert/fmt_exl3.cuh (after ExLlamaV3, MIT,
 // Copyright (c) 2025 Turboderp).
 //
 // Flow of moe_experts (P = 16·T (token, slot) pairs, pair p = 16·t + k):
@@ -28,7 +28,7 @@
 #include <vector>
 
 #include "core/log.h"
-#include "kernels/exl3/exl3_dq.cuh"
+#include "kernels/expert/fmt_exl3.cuh"
 #include "kernels/moe_common/plan.cuh"
 #include "kernels/moe_common/route.cuh"
 #include "kernels/moe_common/sync.cuh"
@@ -46,54 +46,44 @@ constexpr int kNtD = kLatent / 16;       // 96 column tiles of down
 constexpr int kDecMax = 32;              // T ≤ kDecMax → decode kernels
 constexpr int kRowsDec = 16, kRowsPf = 64;
 constexpr int kChunk = 512;              // plan: pairs per counting block
-constexpr float kHad = 0.088388347648f;  // 1/√128 (tools/ref/exl3_ref.py HAD_SCALE)
 constexpr int kAS = 136;                 // smem A row stride (halves): 272 B, conflict-free ldmatrix
 
 // ---- device helpers -------------------------------------------------------------------------------------------
-__device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
-  asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
-}
-__device__ __forceinline__ uint32_t ldw(const uint32_t* p) {  // weight stream: read once, no L1 allocation
-  uint32_t v;
-  asm volatile("ld.global.nc.L1::no_allocate.b32 %0, [%1];\n" : "=r"(v) : "l"(p));
-  return v;
-}
+// EXL3 format policy (common kernels/expert/fmt_exl3.cuh): f16 MMA, weight-stream loads, Hadamard rotation, the
+// expert tiles by bitrate (Tile<K2>) and their pair loads
+using exl3::fwht128;
+using exl3::kHad;
+using exl3::ldw;
+using exl3::load4;
+using exl3::load_tiles;
+using exl3::Pair;
+using exl3::Tile;
+static_assert(Tile<6>::kW == moe_tile_words(6) && Tile<7>::kW == moe_tile_words(7) && Tile<8>::kW == moe_tile_words(8),
+              "moe.h tile sizes");
 __device__ __forceinline__ uint32_t ld32(const half* p) { return *reinterpret_cast<const uint32_t*>(p); }
-
-// K 4 tile: lane L holds word L; its windows span words L−1, L (exl3_dq.cuh lane_start<4>: word L−1, offset 20)
-__device__ __forceinline__ void dec4(uint32_t w, int lane, uint32_t (&b0)[2], uint32_t (&b1)[2]) {
-  const uint32_t ww[2] = {__shfl_sync(0xffffffffu, w, (lane + 31) & 31), w};
-  exl3::lane_frag<4>(ww, lane, b0, b1);
-}
-#include "kernels/moe/moe_tile.cuh"  // Tile<K2>: the expert kernels' tile format (K 4: dec4, K 3.5, K 3)
-
-// Unnormalized WHT of 128 fp32 values, lane l holds 4l..4l+3: strides 1, 2 in-lane, then 4 … 64 (xor 1 … 16);
-// lower index gets lo + hi, upper lo − hi (tools/ref/exl3_ref.py fwht order)
-__device__ __forceinline__ void fwht128(float (&v)[4], int lane) {
-  const float a = __fadd_rn(v[0], v[1]), b = __fsub_rn(v[0], v[1]), c = __fadd_rn(v[2], v[3]), d = __fsub_rn(v[2], v[3]);
-  v[0] = __fadd_rn(a, c), v[1] = __fadd_rn(b, d), v[2] = __fsub_rn(a, c), v[3] = __fsub_rn(b, d);
+// Tests (moe_tile_dequant): warp w decodes tile 8·blockIdx + w of a packed tgu / td buffer (tiles of kW words back to
+// back) through dec() and stores it row-major [16 k][16 n] fp16 from the B-fragment layout (b0: k 2(L%4) + {0, 1},
+// k + 8 | n L/4; b1: n + 8) — the values the expert kernels multiply, for a bitwise check against exl3_ref.wprime
+template <int K2>
+__global__ void __launch_bounds__(256) k_tile_dq(const uint32_t* __restrict__ w, int n, half* __restrict__ out) {
+  using TL = Tile<K2>;
+  const int tile = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+  if (tile >= n) return;  // warp-uniform
+  uint32_t b0[2], b1[2];
+  TL::dec(w[size_t(tile) * TL::kW + TL::word(lane)], lane, b0, b1);
+  half* o = out + size_t(tile) * 256;
+  const int r = 2 * (lane & 3), c = lane >> 2;
+  const uint32_t v[4] = {b0[0], b0[1], b1[0], b1[1]};
 #pragma unroll
-  for (int m = 1; m < 32; m <<= 1)
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const float o = __shfl_xor_sync(0xffffffffu, v[j], m);
-      v[j] = (lane & m) ? __fsub_rn(o, v[j]) : __fadd_rn(v[j], o);
-    }
+  for (int q = 0; q < 4; ++q) {
+    const half2 h = *reinterpret_cast<const half2*>(&v[q]);
+    const int rr = r + (q & 1) * 8, cc = c + (q >> 1) * 8;
+    o[rr * 16 + cc] = __low2half(h);
+    o[(rr + 1) * 16 + cc] = __high2half(h);
+  }
 }
-__device__ __forceinline__ void ld4(const bf16* p, float (&v)[4]) {
-  const uint2 u = *reinterpret_cast<const uint2*>(p);
-  const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
-  const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
-  v[0] = a.x, v[1] = a.y, v[2] = b.x, v[3] = b.y;
-}
-__device__ __forceinline__ void ld4(const half* p, float (&v)[4]) {
-  const uint2 u = *reinterpret_cast<const uint2*>(p);
-  const float2 a = __half22float2(*reinterpret_cast<const half2*>(&u.x));
-  const float2 b = __half22float2(*reinterpret_cast<const half2*>(&u.y));
-  v[0] = a.x, v[1] = a.y, v[2] = b.x, v[3] = b.y;
-}
+
+
 __device__ __forceinline__ uint2 pack_h4(const float (&v)[4]) {  // fp16(v · 2^-3.5), 4 values
   const half2 a = __floats2half2_rn(__fmul_rn(v[0], kHad), __fmul_rn(v[1], kHad));
   const half2 b = __floats2half2_rn(__fmul_rn(v[2], kHad), __fmul_rn(v[3], kHad));
@@ -109,8 +99,8 @@ __device__ __forceinline__ float bf16r(float x) { return __bfloat162float(__floa
 template <class XT>
 __device__ __forceinline__ uint2 rot4(const XT* x, const half* suh, int lane) {
   float v[4], s[4];
-  ld4(x + 4 * lane, v);
-  ld4(suh + 4 * lane, s);
+  load4(x + 4 * lane, v);
+  load4(suh + 4 * lane, s);
 #pragma unroll
   for (int j = 0; j < 4; ++j) v[j] = __fmul_rn(v[j], s[j]);
   fwht128(v, lane);
@@ -123,9 +113,9 @@ __device__ __forceinline__ void gu_finish(float (&g)[4], float (&u)[4], int lane
   fwht128(g, lane);
   fwht128(u, lane);
   float sg[4], su[4], sd[4], a[4];
-  ld4(svg + 4 * lane, sg);
-  ld4(svu + 4 * lane, su);
-  ld4(sud + 4 * lane, sd);
+  load4(svg + 4 * lane, sg);
+  load4(svu + 4 * lane, su);
+  load4(sud + 4 * lane, sd);
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     const float gg = fminf(bf16r(__fmul_rn(__fmul_rn(g[j], kHad), sg[j])), kSwigluLimit);
@@ -140,7 +130,7 @@ __device__ __forceinline__ void gu_finish(float (&g)[4], float (&u)[4], int lane
 __device__ __forceinline__ void dn_finish(float (&y)[4], int lane, const half* svd, float wk, bf16* o) {
   fwht128(y, lane);
   float sv[4];
-  ld4(svd + 4 * lane, sv);
+  load4(svd + 4 * lane, sv);
 #pragma unroll
   for (int j = 0; j < 4; ++j) y[j] = __fmul_rn(__fmul_rn(__fmul_rn(y[j], kHad), sv[j]), wk);
   *reinterpret_cast<uint2*>(o + 4 * lane) = pack_b4(y);
@@ -486,8 +476,8 @@ __global__ void __launch_bounds__(256) k_gu_dec(const ExpArgs a) {
       for (int m = 0; m < 2; ++m) {
         uint32_t b0[2], b1[2];
         TL::dec(wc[i][m], lane, b0, b1);
-        mma16816(acc[m][0], ac[i][m], b0);
-        mma16816(acc[m][1], ac[i][m], b1);
+        exl3::mma(acc[m][0], ac[i][m], b0);
+        exl3::mma(acc[m][1], ac[i][m], b1);
       }
   }
 #pragma unroll
@@ -555,8 +545,8 @@ __global__ void __launch_bounds__(256) k_dn_dec(const ExpArgs a) {
       for (int n = 0; n < 2; ++n) {
         uint32_t b0[2], b1[2];
         TL::dec(wc[i][n], lane, b0, b1);
-        mma16816(acc[n][0], ac[i], b0);
-        mma16816(acc[n][1], ac[i], b1);
+        exl3::mma(acc[n][0], ac[i], b0);
+        exl3::mma(acc[n][1], ac[i], b1);
       }
   }
 #pragma unroll
@@ -653,8 +643,8 @@ __global__ void __launch_bounds__(256, 2) k_gu_pf(const ExpArgs a) {
           if (m >= nm) break;
           uint32_t af[4];
           ldsm4(af, A + (m * 16 + (lane & 15)) * kAS2 + i * 16 + (lane >> 4) * 8);
-          mma16816(acc[m][mat][0], af, b0);
-          mma16816(acc[m][mat][1], af, b1);
+          exl3::mma(acc[m][mat][0], af, b0);
+          exl3::mma(acc[m][mat][1], af, b1);
         }
       }
     __syncthreads();
@@ -747,8 +737,8 @@ __global__ void __launch_bounds__(256, 2) k_dn_pf(const ExpArgs a) {
         ldsm4(af, A + (m * 16 + (lane & 15)) * kAS + i * 16 + (lane >> 4) * 8);
 #pragma unroll
         for (int n = 0; n < 2; ++n) {
-          mma16816(acc[m][n][0], af, b[n][0]);
-          mma16816(acc[m][n][1], af, b[n][1]);
+          exl3::mma(acc[m][n][0], af, b[n][0]);
+          exl3::mma(acc[m][n][1], af, b[n][1]);
         }
       }
     }
@@ -793,7 +783,7 @@ __global__ void __launch_bounds__(kLatent / 4) k_comb(const bf16* __restrict__ o
     const int p = t * kTopK + k;
     if (!valid_e(ids[p])) continue;
     float v[4];
-    ld4(o + size_t(p) * kLatent + c, v);
+    load4(o + size_t(p) * kLatent + c, v);
 #pragma unroll
     for (int j = 0; j < 4; ++j) acc[j] = __fadd_rn(acc[j], v[j]);
   }

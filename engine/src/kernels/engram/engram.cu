@@ -2,7 +2,7 @@
 #include "kernels/engram/engram.h"
 
 #include "core/log.h"
-#include "kernels/exl3/exl3_dq.cuh"
+#include "kernels/expert/fmt_exl3.cuh"
 
 namespace hy4 {
 namespace {

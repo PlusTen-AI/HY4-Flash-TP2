@@ -191,8 +191,8 @@ __device__ __forceinline__ void gu_unit(const Args& A, int j, int m0, int nt, in
       for (int m = 0; m < NM; ++m) {
         uint32_t b0[2], b1[2];
         TL::dec(wc[i][m], lane, b0, b1);
-        mma16816(acc[m][0], ac[i][m], b0);
-        mma16816(acc[m][1], ac[i][m], b1);
+        exl3::mma(acc[m][0], ac[i][m], b0);
+        exl3::mma(acc[m][1], ac[i][m], b1);
       }
   }
 #pragma unroll
@@ -285,8 +285,8 @@ __device__ __forceinline__ void dn_unit(const Args& A, int j, int t0, int lane, 
       for (int n = 0; n < NM; ++n) {
         uint32_t b0[2], b1[2];
         TL::dec(wc[i][n], lane, b0, b1);
-        mma16816(acc[n][0], ac[i], b0);
-        mma16816(acc[n][1], ac[i], b1);
+        exl3::mma(acc[n][0], ac[i], b0);
+        exl3::mma(acc[n][1], ac[i], b1);
       }
   }
 #pragma unroll

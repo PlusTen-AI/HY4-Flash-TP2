@@ -22,7 +22,7 @@ built-in DFly2 drafter, two-rail RDMA between them. No quality is traded for spe
 
 ```
 ┌──────────────────────────────────────────────────────────────────┬───────────────────────┐
-│ Hy4 flash on 2x DGX Spark · 131K-token context                   │            plus 1.1.0 │
+│ Hy4 flash on 2x DGX Spark · 131K-token context                   │            plus 1.2.0 │
 ├──────────────────────────────────────────────────────────────────┼───────────────────────┤
 │ one agent writing                                                │            66.1 tok/s │
 │   code · JSON · counting                                         │    76 · 87 · 98 tok/s │
@@ -46,7 +46,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.1.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.2.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash) (`1e3e400`) as quantized by
 [`turboderp/Hy4-flash-exl3`](https://huggingface.co/turboderp/Hy4-flash-exl3) (EXL3, three branches: see
 [Weights](#weights)) at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7
@@ -313,7 +313,7 @@ markers are control tokens.
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists 83 numbered patches, one line each, 80 on by
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 84 numbered patches, one line each, 79 on by
 default. The base implementation always stays; a patch adds a variant and has an off switch. A patch that changes
 arithmetic must be bitwise equal to the base (patch_check); the DFly2 ones change only the drafts or how many are
 verified, never the output distribution. Prefill kernels that sum in their own order (P1308, P2025) pass the reference
@@ -324,9 +324,11 @@ model-only 4000s); each renumbered line of patches.def ends with its earlier num
 | --- | --- |
 | 1–168 | The common layer: two-rail RDMA all-reduce, all-gathers, the small-call path and copy-engine staging, prefill GEMM tiles, a lossless 12-bit copy of bf16 weights, small-step linears, block verification, prefill in lanes, the KV pool, prefix checkpoints, copy drafts |
 | 201–383, 530–531 | Step CUDA graphs (cut in parts, more of them cached), verify lengths by cost, prefill lanes and sequence-parallel projections, a paced L2 prefetch under the collectives, decode PDL, up to 16 sequences a step |
-| 670–673, 772 | The common layer's grouped linears and layer-program switches (Hy4's step does not take these paths) |
-| 751–759 | The drafting graph and its L2 prefetch; decode side streams (attention, shared expert, Engram, router, kv_a, IndexPool and the SWA ring) |
+| 670–671, 772–773 | The common layer's grouped linears, small-step linears up to 64 rows and another decode-linear PDL order (Hy4's step does not take these paths) |
+| 672–673 | The common frame's layer-program switches: side ops chained on their stream, a whole op's all-reduce lane by lane |
+| 751–759 | The drafting graph and its L2 prefetch; decode side streams (attention, shared expert, Engram, router, IndexPool and the SWA ring) |
 | 803 | The DFly2 confidence gate |
+| 900 | Kernel choices by shape from the model's measured table (`engine/src/model/tune_table.h`): among candidates with the same bits, the faster tile, warp count or GEMM path; other shapes keep the rule (Hy4's table is empty: none of its calls takes a family the table covers) |
 | 1300–1312 | EXL3 linears: decode launches (PDL, cluster-free splits, deep groups, finish, paired launches, epilogues, two-tile loads), prefill tiles (P1308 in its own order), mid-size row kernels |
 | 2020–2026 | The DSA / SWA attention core: prefill partials (P2025: one online softmax, the prefill rule), decode, verify-block rows |
 | 2114–2118 | IndexPool: prefill selection by a sampled bound, prefill projection and scores, long-context scores, verify-block rows |

@@ -40,7 +40,7 @@ namespace hy4 {
 //   suh_gu fp16 [512][2][1536] (gate, up), svh_gu fp16 [512][2][768] (columns 768r…), suh_d fp16 [512][768] (rows
 //   768r…), svh_d fp16 [512][1536]
 // k2 = 2·K of the layer's expert trellises (all 512 × 3 the same; the loader reads it from the trellis width 8·k2):
-// 8 (K 4), 7 (K 3.5, mul1 half-integer rate) or 6 (K 3) — kernels/moe/moe_tile.cuh.
+// 8 (K 4), 7 (K 3.5, mul1 half-integer rate) or 6 (K 3) — kernels/expert/fmt_exl3.cuh Tile.
 struct MoeW {
   const half* router = nullptr;  // gate.weight fp16 [512, 3072] (replicated)
   const float* bias = nullptr;   // gate.e_score_correction_bias fp32 [512]

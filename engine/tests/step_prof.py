@@ -30,6 +30,15 @@ the source rows step(DECODE) (the binding's kind table picks the kernels: e.g. G
 
 --seqs 1,4,8,16 (concurrency, engine/tests/conc_prof.py): max(seqs) slots, each prefilled to --ctx, then draft rounds
 over the first B slots for each B (rounds, phases, parts, verify widths, the verify_ms table).
+
+The group profile (engine/tests/group_prof.py: --steps / --verify / --prefill-at / --nsys; the modes above skipped):
+  XX_TREE=<t> tools/tp2.sh prof python3 engine/tests/step_prof.py --ctx 64,9400 [--steps 32] [--verify 8 --vseqs 1,4]
+      [--ab-verify '+p,-q;+r'] [--experts] [--prefill-at 0,131072 [--pf-rows 4096,8192] [--lanes 1,2] [--ab-pf S]]
+      [--nsys] [--full]
+at each --ctx (several: each in turn): plain decode steps through run() and B-sequence verify steps (kind VERIFY), wall
+and staged by stage group (MODEL: server/model.py PROF_GROUPS) + the top lines; prefill chunks at positions (fills from
+0, wall and staged; or patch sets, wall only); an nsys window. Its --verify / --pf-rows / --ab-verify are what --rows
+and --ab are here (verify widths of one sequence; patch groups off / on with a bitwise check).
 MODEL: the per-token cache bytes of the pool line come from server/model.py TOKEN_BYTES."""
 import argparse
 import collections
@@ -50,8 +59,8 @@ import torch  # noqa: E402
 
 SV = settings.defaults(ROOT)[0]["server"]  # (serve.toml < serve.model.toml: this model's serving defaults)
 ap = argparse.ArgumentParser()
-ap.add_argument("--ctx", type=int, default=8192)
-ap.add_argument("--rows", default="1,2,4,6")
+ap.add_argument("--ctx", default="8192", help="prefill length (the group profile: several, e.g. 64,9400)")
+ap.add_argument("--rows", default=None, help="verify widths (default 1,2,4,6; the group profile: --verify)")
 ap.add_argument("--reps", type=int, default=8)
 ap.add_argument("--model", default=f"/models/{names.CKPT}")
 ap.add_argument("--table", default="/work/cache/table.tsv")
@@ -76,6 +85,26 @@ ap.add_argument("--no-draft", "--no-mtp", dest="no_draft", action="store_true",
 ap.add_argument("--seqs", default="", help="concurrency profile: B values (e.g. 1,4,8,16); the other modes are skipped")
 ap.add_argument("--variants", default="base=", help="--seqs: 'name=+patch,-patch;…' (each on top of the defaults)")
 ap.add_argument("--staged-variant", default="", help="--seqs: also the staged parts under this variant at the largest B")
+# the group profile (engine/tests/group_prof.py; its docstring)
+ap.add_argument("--steps", type=int, default=None, help="group profile: plain decode steps (run) a measurement, also the "
+                "--verify and --nsys repeats (default 32)")
+ap.add_argument("--verify", default="", help="group profile: N-row verify steps at each --ctx, e.g. 8")
+ap.add_argument("--vseqs", default="1", help="--verify steps over this many sequences of N rows each (several: 1,4)")
+ap.add_argument("--ab-verify", default="", help="--verify also with these patch sets, ';'-separated (e.g. "
+                "'+f8_mid32;-dsa_select_pf'), timed the same way")
+ap.add_argument("--experts", action="store_true", help="after the --verify timings: the drafter, then the verify step's "
+                "distinct routed experts a layer (the binding's expert_count / expert_take)")
+ap.add_argument("--prefill-at", default="", help="group profile: one prefill chunk of each --pf-rows size at these "
+                "positions, wall and staged")
+ap.add_argument("--pf-rows", default="", help="--prefill-at chunk sizes (rows; default --chunk), e.g. 4096,8192")
+ap.add_argument("--lanes", default="", help="--prefill-at chunks also with the lanes variable = L, e.g. 1,2")
+ap.add_argument("--lanes-env", default="", help="the variable --lanes sets (default XX_ + server/model.py LANES_ENV, "
+                "else XX_PF_LANES)")
+ap.add_argument("--ab-pf", default="", help="prefill chunks with the defaults and these patch sets, ';'-separated, wall "
+                "only (replaces the --prefill-at timings)")
+ap.add_argument("--ab-rounds", type=int, default=3, help="--ab-pf rounds")
+ap.add_argument("--nsys", action="store_true", help="group profile: one nsys window instead (NVTX decode / prefill)")
+ap.add_argument("--full", action="store_true", help="group profile: every stage line (name:line ms calls)")
 a = ap.parse_args()
 R0 = a.rank == 0
 
@@ -85,12 +114,28 @@ def say(*x):
         print(*x, flush=True)
 
 
-ROWS = [int(x) for x in a.rows.split(",")]
+a.ctxs = [int(x) for x in a.ctx.split(",") if x]
+if a.steps is not None or a.verify or a.prefill_at or a.nsys:  # the group profile
+    if a.rows is not None or a.ab or a.ab_env or a.pf or a.pf_ab or a.seqs:
+        raise SystemExit("the group profile (--steps / --verify / --prefill-at / --nsys) takes --verify N, --pf-rows R, "
+                         "--ab-verify S — not --rows / --ab / --ab-env / --pf / --pf-ab / --seqs")
+    import group_prof  # noqa: E402
+    group_prof.main(a, say)
+    sys.exit(0)
+if a.vseqs != "1" or a.ab_verify or a.experts or a.pf_rows or a.lanes or a.ab_pf or a.full:
+    raise SystemExit("--vseqs / --ab-verify / --experts / --pf-rows / --lanes / --ab-pf / --full: the group profile's "
+                     "(with --steps / --verify / --prefill-at / --nsys)")
+if len(a.ctxs) != 1:
+    raise SystemExit("--ctx: one length here (several: the group profile — --steps / --verify / --prefill-at)")
+a.ctx = a.ctxs[0]
+ROWS = [int(x) for x in (a.rows or "1,2,4,6").split(",")]
 if a.seqs:
     import conc_prof  # noqa: E402
     conc_prof.main(a, say)
     sys.exit(0)
 PF = sorted(int(x) for x in a.pf.split(",")) if a.pf else []
+if PF and "pf_lanes" not in settings.patch_names(ROOT):  # (the binding stops on a patch name it does not have)
+    raise SystemExit("--pf: this engine has no pf_lanes (P260, patches.def) — its prefill chunks: --prefill-at")
 CH = a.chunk
 DRAFTS = 0 if a.no_draft else M.DRAFTS
 CTX = max([a.ctx_max, a.ctx] + [p + CH for p in PF]) + 64

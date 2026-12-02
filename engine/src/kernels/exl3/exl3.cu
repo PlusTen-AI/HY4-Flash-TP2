@@ -17,7 +17,7 @@
 
 #include "core/log.h"
 #include "kernels/exl3/exl3.h"
-#include "kernels/exl3/exl3_common.cuh"
+#include "kernels/expert/fmt_exl3.cuh"
 #include "model/patches.h"
 
 namespace hy4 {

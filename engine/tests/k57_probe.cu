@@ -3,7 +3,7 @@
 // mode 0 full (tile_words + lane_frag + 2 MMA, A = zeros), 1 loads + tile_words (words XORed), 2 loads only.
 #include <cuda_fp16.h>
 
-#include "kernels/exl3/exl3_common.cuh"
+#include "kernels/expert/fmt_exl3.cuh"
 
 namespace {
 using namespace hy4::exl3;

@@ -58,13 +58,7 @@ constexpr long kPagesAlign = 8192;  // IndexPool pages likewise (× 8448 B = 33 
 constexpr size_t kRowB = size_t(kKvRow) * 2;
 constexpr int kSlab = kAttnSlab;
 constexpr int kVh = kVocabHalf;
-constexpr int kDflyLayerIdx[kDflyLayers] = {25, 29, 33, 37, 41};
 constexpr int kDecRowsMax = 128;  // P530 conc_rows: decode / verify steps take the decode path up to this many rows
-int dfly_k(int L) {
-  for (int k = 0; k < kDflyLayers; k++)
-    if (kDflyLayerIdx[k] == L) return k;
-  return -1;
-}
 
 // HY4_SYNC (debugging, also the binding's sync_mode): core/stage.h's mode from the environment at load — 1 = synchronize
 // after every stage of a step and name the first stage whose kernel failed; 2 = that, and add each stage's wall time
@@ -73,15 +67,14 @@ int dfly_k(int L) {
   if (const char* e = std::getenv("HY4_SYNC")) set_sync_mode(std::atoi(e));
   return true;
 }();
-// P2412 ihc_norm (forward, decode / verify): the sublayer's post-all-reduce RMSNorm left to the next ihc_pre_norm
-bool g_defer_a = false, g_defer_f = false;
+}  // namespace
+
 // HY4_EXACT_P=1 (gate diagnostics only, not a serving option): attention P as bf16 hi + lo instead of bf16 (attn.h
 // exact_p) — separates FlashMLA's P rounding point from everything else when comparing with the fp32 reference
 bool exact_p() {
   static const bool on = [] { const char* e = std::getenv("HY4_EXACT_P"); return e && *e == '1'; }();
   return on;
 }
-}  // namespace
 
 #define CHK(what) chk_stage(s_, what, __LINE__)
 
@@ -353,22 +346,13 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   const auto t0 = std::chrono::steady_clock::now();
   CUDA_CHECK(cudaSetDevice(0));
   CUDA_CHECK(cudaStreamCreateWithFlags(&s_, cudaStreamNonBlocking));
-  CUDA_CHECK(cudaStreamCreateWithFlags(&s2_, cudaStreamNonBlocking));
-  CUDA_CHECK(cudaStreamCreateWithFlags(&s3_, cudaStreamNonBlocking));
-  CUDA_CHECK(cudaStreamCreateWithFlags(&s4_, cudaStreamNonBlocking));
-  CUDA_CHECK(cudaStreamCreateWithFlags(&s5_, cudaStreamNonBlocking));
-  CUDA_CHECK(cudaStreamCreateWithFlags(&s6_, cudaStreamNonBlocking));
-  CUDA_CHECK(cudaEventCreateWithFlags(&ev_pfj_, cudaEventDisableTiming));
-  CUDA_CHECK(cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming));
-  CUDA_CHECK(cudaEventCreateWithFlags(&ev_cut_, cudaEventDisableTiming));
-  for (auto& e : ev_side_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
-  for (auto& e : in_ev_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
   if (c_.slots < 1 || c_.ctx < 64 || c_.max_rows < 1 || c_.logit_rows < c_.slots)
     qlog::fail("engine", "config: slots %d ctx %d max_rows %d logit_rows %d", c_.slots, c_.ctx, c_.max_rows,
                c_.logit_rows);
   qlog::info("engine", "rank%d · patches: %s", c_.rank, patch::active().c_str());
   w_ = std::make_unique<Weights>(c_.model_dir, c_.table, c_.rank);
   comm_ = std::make_unique<Comm>(c_.rank, c_.head_ip, c_.port);
+  pc_ = std::make_unique<CommP>(*comm_);
   exl3_init();
   const int MR = c_.max_rows, LR = c_.logit_rows, S = c_.slots;
 
@@ -397,9 +381,8 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   if (lm_.out != kVh) qlog::fail("load", "lm_head: %d vocabulary rows a rank, expected %d", lm_.out, kVh);
   xws_bytes_ = std::max(xws_bytes_, exl3_ws_bytes(lm_, std::max(LR, kDflyBlock * S)));
   grow_xws();
-  // the side streams' own EXL3 workspaces (P1301's decode partials; side work only at M ≤ 64)
-  CUDA_CHECK(cudaMalloc(&xws2_, std::max<size_t>(xws_side_, 256)));
-  CUDA_CHECK(cudaMalloc(&xws4_, std::max<size_t>(xws_side_, 256)));
+  // the side streams' own EXL3 workspaces (P1301's decode partials; side work only on the decode path)
+  for (int k = 1; k <= kSides; k++) CUDA_CHECK(cudaMalloc(&sws_[k], std::max<size_t>(xws_side_, 256)));
 
   // ---- caches ----
   cap_pos_ = long(c_.ctx) + kKvSlack;
@@ -453,20 +436,14 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   cand_ = dmalloc<IdxCand>(size_t(MR) * kIdxList), cand2_ = dmalloc<IdxCand>(size_t(2) * MR * kIdxList);
   d_idx_ = dmalloc<int>(size_t(MR) * kIdxTop), d_hash_ = dmalloc<int>(size_t(4) * MR * 16);
   d_mids_ = dmalloc<int>(size_t(MR) * kTopK);
-  d_lseq_ = dmalloc<IdxSeq>(kPfMaxLanes);
-  {  // the step's host inputs in one block (P201: one copy up to the end of the rows used)
-    size_t o = 0;
-    auto at = [&](size_t n) { const size_t a = o; o += (n + 15) & ~size_t(15); return a; };
-    const size_t oi = at(size_t(S) * sizeof(IdxSeq)), os = at(size_t(S + 1) * 4), ol = at(size_t(S) * 8),
-                 olr = at(size_t(LR) * 4), ost = at(size_t(LR) * 4), oid = at(size_t(MR) * 4),
-                 oar = at(size_t(MR) * sizeof(AttnRow));
-    in_d_ = dmalloc<uint8_t>(o);
-    for (auto& h : in_h_) CUDA_CHECK(cudaHostAlloc(&h, o, cudaHostAllocDefault));
-    d_iseq_ = reinterpret_cast<IdxSeq*>(in_d_ + oi), d_starts_ = reinterpret_cast<int*>(in_d_ + os);
-    d_look_ = reinterpret_cast<int*>(in_d_ + ol), d_lrows_ = reinterpret_cast<int*>(in_d_ + olr);
-    d_st_ = reinterpret_cast<int*>(in_d_ + ost), d_ids_ = reinterpret_cast<int*>(in_d_ + oid);
-    d_arow_ = reinterpret_cast<AttnRow*>(in_d_ + oar);  // (last: a copy ends at its row M)
-  }
+  // the step's host inputs in one block (core/step.h StepInputs; P201: one copy up to the end of the rows used)
+  si_.init({size_t(S) * sizeof(IdxSeq), size_t(S + 1) * 4, size_t(S) * 8, size_t(LR) * 4, size_t(LR) * 4,
+            size_t(kPfMaxLanes) * sizeof(IdxSeq), size_t(MR) * 4, size_t(MR) * sizeof(AttnRow)});
+  d_iseq_ = reinterpret_cast<IdxSeq*>(si_.at(0)), d_starts_ = reinterpret_cast<int*>(si_.at(1));
+  d_look_ = reinterpret_cast<int*>(si_.at(2)), d_lrows_ = reinterpret_cast<int*>(si_.at(3));
+  d_st_ = reinterpret_cast<int*>(si_.at(4)), d_lseq_ = reinterpret_cast<IdxSeq*>(si_.at(5));
+  d_ids_ = reinterpret_cast<int*>(si_.at(6));
+  d_arow_ = reinterpret_cast<AttnRow*>(si_.at(7));  // (last: a copy ends at its row M)
   ep4_ = dmalloc<bf16>(size_t(4) * LR * kEngramProjN);
   {
     const size_t aw = attn_core_ws_bytes(MR, 32, kAttnMaxList);
@@ -482,7 +459,9 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   src_h_ = dmalloc<bf16>(size_t(S) * kHidden), src_sel_ = dmalloc<int>(size_t(S) * kDflyLayers * kIdxTop);
   sel_st_ = dmalloc<int>(size_t(kDflyLayers) * LR * kIdxTop);
   kt_st_ = dmalloc<bf16>(size_t(12) * LR * kIdxDim);
-  CUDA_CHECK(cudaDeviceSynchronize());
+  build_program();
+  prog_.init(pc_.get(), s_, {16, 16, 8, 12, 3, 230});  // P350 windows (MiB): FFN, attention o, DSA candidates, DSA
+  CUDA_CHECK(cudaDeviceSynchronize());                // partials; delay µs; GB/s (HY4_L2PF)
   malloc_trim(0);
   size_t fr = 0, tot = 0;
   CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
@@ -503,6 +482,10 @@ Engine::~Engine() {
   }
   if (eng_ready_) engram_hash_free(ehash_);
   dfl_.reset();
+  spec_.reset();
+  prog_.destroy();
+  graphs_.clear();
+  si_.destroy();
   if (moe_) moe_scratch_free(moe_);
   for (void* p : arena_) cudaFree(p);
   for (auto* p : dkv_) cudaFree(p);
@@ -512,23 +495,13 @@ Engine::~Engine() {
   for (void* p : std::initializer_list<void*>{R_, inp_, aout_, fout_, zb_, cqr_, cq_, kvr_, krow_, q_, q576_, o_, g_,
                                               y_, kt_, hw_, qi_, q8_, ex_, ep_, g1_, u1_, a1_, xl_, yl_, post_a_,
                                               post_f_, ihc_ws_, part_, recv_, idx_y_, wq_, z32_, mw_, cand_, cand2_,
-                                              in_d_, ep4_, xws2_, xws4_, d_lseq_, d_idx_, d_hash_, d_mids_, xws_, aws_, iws_, Rg_, fg_,
+                                              ep4_, sws_[1], sws_[2], sws_[3], sws_[4], d_idx_, d_hash_, d_mids_, xws_, aws_, iws_, Rg_, fg_,
                                               hbuf_, pg_, lgh_, lg_, src_h_, src_sel_, sel_st_, kt_st_, mem_d_,
                                               d_taps_, tap_r_, tap_a_, tap_f_, tap_e_, tap_h_, tap_route_, tap_sel_})
     if (p) cudaFree(p);
-  for (auto* h : in_h_)
-    if (h) cudaFreeHost(h);
-  for (auto& g : graphs_) {
-    if (g.exec) cudaGraphExecDestroy(g.exec);
-    for (cudaGraphExec_t x : g.more) cudaGraphExecDestroy(x);
-  }
-  for (cudaEvent_t e : ev_side_)
-    if (e) cudaEventDestroy(e);
-  for (cudaEvent_t e : {ev_fork_, ev_cut_, ev_pfj_, in_ev_[0], in_ev_[1]})
-    if (e) cudaEventDestroy(e);
+  pc_.reset();
   comm_.reset();
-  for (cudaStream_t x : {s2_, s3_, s4_, s5_, s6_, s_})
-    if (x) cudaStreamDestroy(x);
+  if (s_) cudaStreamDestroy(s_);
 }
 
 // ---- Engram ---------------------------------------------------------------------------------------------------------
@@ -825,746 +798,28 @@ void Engine::set_taps(const std::vector<int>& rows) {
   tap_route_ = dmalloc<int>(size_t(kLayers) * n * kTopK), tap_sel_ = dmalloc<int>(size_t(12) * n * kIdxTop);
   CUDA_CHECK(cudaMemset(tap_route_, 0xff, size_t(kLayers) * n * kTopK * 4));
 }
-void Engine::dbg_keep(const char* name, const void* src, int width) {
-  if (!dbg_on_ || taps_.empty()) return;
+void Engine::dbg_keep(int layer, const char* name, const void* src, int width, cudaStream_t s) {
+  if (taps_.empty() || layer != dbg_layer) return;
   void* p = nullptr;
   CUDA_CHECK(cudaMalloc(&p, taps_.size() * size_t(width)));
-  gather_rows(src, width, d_taps_, int(taps_.size()), p, width, width, s_);
+  gather_rows(src, width, d_taps_, int(taps_.size()), p, width, width, s);
   dbg_.push_back(Dbg{name, p, width});
 }
-void Engine::tap(void* dst, const void* src, long ld, int width) {
-  gather_rows(src, ld, d_taps_, int(taps_.size()), dst, width, width, s_);
-}
-
-// ---- side streams (P754–P756) ---------------------------------------------------------------------------------------
-void Engine::side_fork(cudaStream_t t) {
-  CUDA_CHECK(cudaEventRecord(ev_fork_, s_));
-  CUDA_CHECK(cudaStreamWaitEvent(t, ev_fork_, 0));
-}
-void Engine::side_mark(cudaStream_t t, int k) { CUDA_CHECK(cudaEventRecord(ev_side_[k], t)); }
-// In a captured graph (P201 step, P751 draft): an external event record on t (an event-record node, not a kernel) as
-// t's last node, so a programmatic launch that depends on t's work takes an ordinary edge from it instead of a second
-// programmatic edge beside its own stream's predecessor's — with two programmatic in-edges a kernel read rows its
-// predecessors had not finished in some replays (the DSA gate → attn_out join: cold prefill of 33–35 rows, 6 different
-// last rows in 6 runs; engine/tests/sched_exact.py). The rule (base core/program's Sides::cut): a cut at the end of
-// every side chain joined right before a programmatic launch (P380 attention / IndexPool kernels, P1300 EXL3, P2411 iHC,
-// P077 collectives), and on t before a fork whose first launch is programmatic while t's last node is a kernel. A cut
-// delays its join by up to ~10 µs when the side work ends after the main work. Eager: nothing.
-void Engine::side_cut(cudaStream_t t) {
-  cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
-  CUDA_CHECK(cudaStreamIsCapturing(t, &st));
-  if (st == cudaStreamCaptureStatusActive) CUDA_CHECK(cudaEventRecordWithFlags(ev_cut_, t, cudaEventRecordExternal));
-}
-void Engine::side_wait(int k) { CUDA_CHECK(cudaStreamWaitEvent(s_, ev_side_[k], 0)); }
-
-// P350 l2pf: called on s_ right before a collective — s5_ forks there and prefetches, paced, the weights read next
-// (window kPfFfn: layer pf_L_ + 1's first ones, after the last layer the head; kPfAttn: layer pf_L_'s FFN; kPfCand /
-// kPfPart: its DSA attention output), up to the window's budget. Loads into L2 only. s_ joins s5_ at the forward's end.
-void Engine::l2pf(int w) {
-  if (!l2pf_ || pf_L_ < 0 || l2pf_cfg_[w] <= 0) return;
-  if (w == kPfFfn && pf_L_ + 1 == part_L1_ && part_L1_ < kLayers) return;  // (P383: the part ends — it would wait)
-  Layer& l = *L_[pf_L_];
-  L2Range r[kL2pfMax];
-  int n = 0;
-  auto add = [&](const void* p, size_t b) {
-    if (p && n < kL2pfMax) r[n++] = L2Range{p, b};
-  };
-  auto mat = [&](const Exl3Mat& m) { add(m.trellis, size_t(m.in) * m.out * m.K / 8); };
-  if (w == kPfFfn && pf_L_ + 1 < kLayers) {
-    Layer& x = *L_[pf_L_ + 1];
-    add(x.ha.fn, size_t(x.ha.nm) * kHcDim * 4);
-    mat(x.a.qa), mat(x.a.kva);
-    if (x.a.dsa) add(x.a.idx.proj_nk, size_t(kHidden) * kIdxProjN * 2), mat(x.a.iq);
-    mat(x.a.qb);
-  } else if (w == kPfFfn) {
-    add(head_.fn, size_t(head_.nm) * kHcDim * 4), mat(lm_);
-  } else if (w == kPfAttn) {
-    add(l.hf.fn, size_t(l.hf.nm) * kHcDim * 4);
-    if (!l.f.dense) mat(l.f.ldown), add(l.f.moe.router, size_t(kExperts) * kHidden * 2);
-    mat(l.f.gate), mat(l.f.up), mat(l.f.down), mat(l.f.lup);
-  } else {
-    const size_t uv = size_t(l.a.uv.heads) * kVDim * kKvLora * 2;
-    if (w == kPfCand) add(l.a.uv.uv_hi, uv), add(l.a.uv.uv_lo, uv);
-    mat(l.a.o);
-  }
-  side_fork(s5_);
-  l2_prefetch(r, n, size_t(l2pf_cfg_[w] * double(1 << 20)), (long long)(l2pf_cfg_[4] * 1e3), l2pf_cfg_[5], s5_);
-  CUDA_CHECK(cudaEventRecord(ev_pfj_, s5_));
-  pf_out_ = true;
-}
-
-// ---- one layer --------------------------------------------------------------------------------------------------------
-// IndexPool of DSA layer d over the step's rows (x = inp_, c_q = cq_) → d_idx_ [M][2048], the same on both ranks
-void Engine::indexpool(AttnW& a, int d, int M, int B, int max_pos) {
-  if (side_dec_) {  // P759: proj + pool issued on s6_ at the attention's start (attention())
-    exl3_linear(a.iq, cq_, M, kQLora, qi_, s_, xws_);
-    side_wait(9);
-  } else {
-    idx_proj(inp_, M, a.idx, idx_y_, kt_, hw_, s_);
-    idx_pool(kt_, d_iseq_, B, M, a.idx, ic_[d], s_);
-  }
-  if (kt_keep_) CUDA_CHECK(cudaMemcpyAsync(kt_st_ + size_t(d) * c_.logit_rows * kIdxDim, kt_,
-                                           size_t(M) * kIdxDim * 2, cudaMemcpyDeviceToDevice, s_));
-  if (!side_dec_) exl3_linear(a.iq, cq_, M, kQLora, qi_, s_, xws_);
-  idx_query(qi_, hw_, d_iseq_, B, M, a.idx, q8_, wq_, s_);
-  idx_select(q8_, wq_, d_iseq_, B, M, max_pos, ic_[d], cand_, iws_, iws_bytes_, s_);
-  CHK("idx score select");
-  l2pf(kPfCand);
-  comm_->all_gather_f32(reinterpret_cast<float*>(cand_), reinterpret_cast<float*>(cand2_), size_t(M) * kIdxList * 2,
-                        s_);
-  CHK("idx cand gather");
-  idx_merge(cand2_, 2, d_iseq_, B, M, d_idx_, s_);
-  CHK("indexpool");
-}
-
-// DSA attention core of M rows (x the attention input, c_q in cq_, list [M][ld]) → out (after post_proj_norm). Rows'
-// own keys are stored in the cache by attn_prep (this rank's positions); each rank attends with all 32 heads over its
-// positions, the two ranks' partials are merged for this rank's 16 heads.
-void Engine::attn_dsa(AttnW& a, int d, int M, const bf16* x, const int* list, int ld, const AttnRow* rows, bf16* out,
-                      bool side) {
-  const AttnCache c{dkv_[d], drows_, 0, 2, c_.rank};
-  if (side) {
-    side_wait(0);
-  } else {
-    exl3_linear(a.qb, cq_, M, kQLora, q_, s_, xws_);
-    attn_q_absorb(q_, a.uk, rows, M, kDsaTheta, q576_, s_);
-    CHK("dsa qb absorb");
-  }
-  dbg_keep("q", q_, 32 * kQkDim * 2);
-  dbg_keep("q576", q576_, 32 * kKvRow * 2);
-  attn_core(q576_, 32, 0, 32, a.sink, list, ld, nullptr, rows, M, c, nullptr, nullptr, part_, aws_, s_, exact_p());
-  CHK("attn core");
-  const int r = c_.rank;
-  l2pf(kPfPart);
-  comm_->all_gather_f32(part_ + size_t(1 - r) * M * kSlab, recv_, size_t(M) * kSlab, s_);
-  CHK("dsa part gather");
-  attn_merge2(part_ + size_t(r) * M * kSlab, recv_ + size_t(1 - r) * M * kSlab, a.sink + 16 * r, M, o_, nullptr, s_);
-  CHK("attn merge");
-  if (side) side_wait(1);
-  else exl3_linear(a.gate, x, M, kHidden, g_, s_, xws_);
-  attn_out(o_, a.uv, g_, 16 * kVDim, M, y_, 16 * kVDim, s_);
-  exl3_linear(a.o, y_, M, 16 * kVDim, zb_, s_, xws_);
-  CHK("dsa gate out o");
-  dbg_keep("o", o_, 16 * kKvLora * 2);
-  dbg_keep("g", g_, 16 * kVDim * 2);
-  dbg_keep("y", y_, 16 * kVDim * 2);
-  dbg_keep("zpart", zb_, kHidden * 2);
-  l2pf(kPfAttn);
-  comm_->all_reduce_bf16(zb_, size_t(M) * kHidden, s_);
-  CHK("dsa o ar");
-  dbg_keep("z", zb_, kHidden * 2);
-  if (!g_defer_a) rmsnorm(zb_, nullptr, a.ppn, M, kHidden, kEps, out, nullptr, s_);
-  CHK("attn out");
-}
-
-void Engine::attention(Layer& l, int L, int M, int B, int max_pos) {
-  AttnW& a = l.a;
-  // P754 attn_side: the pieces that do not wait for the attention core run on s2_ under the main chain — SWA: the
-  // gate projection (input only) under q / kv / the core; DSA: q_b + absorb (c_q) under the IndexPool selection and
-  // its candidate all-gather, then the gate under the core and the (o, lse) exchange. The same kernels on the same
-  // operands: the same bits.
-  const bool side = side_attn_;
-  if (side && !a.dsa) {
-    side_fork(s2_);
-    exl3_linear(a.gate, inp_, M, kHidden, g_, s2_, xws2_);
-    side_cut(s2_);  // (joined right before attn_out's programmatic launch)
-    side_mark(s2_, 1);
-  }
-  if (side_dec_ && a.dsa) {  // P759 dec_side: IndexPool proj + pool (the layer input only) on s6_, joined in indexpool()
-    side_fork(s6_);
-    idx_proj(inp_, M, a.idx, idx_y_, kt_, hw_, s6_);
-    idx_pool(kt_, d_iseq_, B, M, a.idx, ic_[dsa_of_[L]], s6_);
-    side_cut(s6_);  // (joined right before idx_query's programmatic launch)
-    side_mark(s6_, 9);
-  }
-  if (exl3_linear2(a.qa, a.kva, inp_, M, kHidden, cqr_, kvr_, s_, xws_)) {  // P1305 exl3_pair: one launch, same bits
-  } else if (side_kva_) {  // P758 kva_side: kv_a (input only) on s4_ beside q_a
-    side_cut(s4_);  // (s4_ may end with P757's router kernel; kv_a's launch is programmatic)
-    side_fork(s4_);
-    exl3_linear(a.kva, inp_, M, kHidden, kvr_, s4_, xws4_);
-    side_cut(s4_);  // (joined right before attn_prep's programmatic launch)
-    side_mark(s4_, 7);
-    exl3_linear(a.qa, inp_, M, kHidden, cqr_, s_, xws_);
-    side_wait(7);
-  } else {
-    exl3_linear(a.qa, inp_, M, kHidden, cqr_, s_, xws_);
-    exl3_linear(a.kva, inp_, M, kHidden, kvr_, s_, xws_);
-  }
-  if (a.dsa) CHK("dsa qa kva");
-  else CHK("swa qa kva");
-  if (a.dsa) {
-    const int d = dsa_of_[L];
-    const AttnCache c{dkv_[d], drows_, 0, 2, c_.rank};
-    attn_prep(cqr_, kQLora, a.qan, cq_, kQLora, kvr_, 640, a.kvan, d_arow_, M, kDsaTheta, c, krow_, s_);
-    CHK("dsa prep");
-    if (side) {
-      side_fork(s2_);
-      exl3_linear(a.qb, cq_, M, kQLora, q_, s2_, xws2_);
-      attn_q_absorb(q_, a.uk, d_arow_, M, kDsaTheta, q576_, s2_);
-      side_cut(s2_);  // (joined right before attn_core's programmatic launch)
-      side_mark(s2_, 0);
-      exl3_linear(a.gate, inp_, M, kHidden, g_, s2_, xws2_);
-      side_cut(s2_);  // (joined right before attn_out's programmatic launch)
-      side_mark(s2_, 1);
-    }
-    dbg_keep("inp", inp_, kHidden * 2);
-    dbg_keep("cqr", cqr_, kQLora * 2);
-    dbg_keep("cq", cq_, kQLora * 2);
-    dbg_keep("kvr", kvr_, 640 * 2);
-    dbg_keep("krow", krow_, kKvRow * 2);
-    indexpool(a, d, M, B, max_pos);
-    if (!taps_.empty()) tap(tap_sel_ + size_t(d) * taps_.size() * kIdxTop, d_idx_, kIdxTop * 4, kIdxTop * 4);
-    const int k = dfly_k(L);
-    if (k >= 0 && n_st_)
-      gather_rows(d_idx_, kIdxTop * 4, d_st_, n_st_, sel_st_ + size_t(k) * c_.logit_rows * kIdxTop, kIdxTop * 4,
-                  kIdxTop * 4, s_);
-    attn_dsa(a, d, M, inp_, d_idx_, kIdxTop, d_arow_, aout_, side);
-  } else {
-    const AttnCache c{skv_[swa_of_[L]], ring_, ring_, 1, 0};
-    attn_prep(cqr_, kQLora, a.qan, cq_, kQLora, kvr_, 640, a.kvan, d_arow_, M, kSwaTheta, c, krow_, s_);
-    if (side_dec_) {  // P759: the ring store on s6_ beside q_b … the core, joined after the o all-reduce (before the
-      side_fork(s6_);  // next prep rewrites krow_). The core reads the step rows from krow_ and only older rows from the
-      attn_ring_store(krow_, d_arow_, M, c, s6_);  // ring: 511 + M ≤ ring_ (M ≤ logit_rows), no slot written and read
-      side_cut(s6_);  // (joined right before the next iHC pre's programmatic launch, P2412)
-      side_mark(s6_, 10);
-    }
-    exl3_linear(a.qb, cq_, M, kQLora, q_, s_, xws_);
-    attn_q_absorb(q_, a.uk, d_arow_, M, kSwaTheta, q576_, s_);
-    CHK("swa prep qb absorb");
-    attn_core(q576_, 32, 0, 32, a.sink, nullptr, 0, krow_, d_arow_, M, c, o_, nullptr, nullptr, aws_, s_, exact_p());
-    if (!side_dec_) attn_ring_store(krow_, d_arow_, M, c, s_);
-    CHK("swa core");
-    if (side) side_wait(1);
-    else exl3_linear(a.gate, inp_, M, kHidden, g_, s_, xws_);
-    attn_out(o_, a.uv, g_, 32 * kVDim, M, y_, 32 * kVDim, s_);
-    exl3_linear(a.o, y_, M, 32 * kVDim, zb_, s_, xws_);
-    CHK("swa gate out o");
-    l2pf(kPfAttn);
-    comm_->all_reduce_bf16(zb_, size_t(M) * kHidden, s_);
-    if (side_dec_) side_wait(10);
-    CHK("swa o ar");
-    if (!g_defer_a) rmsnorm(zb_, nullptr, a.ppn, M, kHidden, kEps, aout_, nullptr, s_);
-    CHK("swa out");
-  }
-}
-
-void Engine::ffn(Layer& l, int M) {
-  FfnW& f = l.f;
-  if (f.dense) {
-    exl3_linear(f.gate, inp_, M, kHidden, g1_, s_, xws_);
-    exl3_linear(f.up, inp_, M, kHidden, u1_, s_, xws_);
-    silu_mul(g1_, u1_, size_t(M) * f.gate.out, a1_, s_);
-    exl3_linear(f.down, a1_, M, f.down.in, zb_, s_, xws_);
-    CHK("dense mlp");
-    dbg_keep("finp", inp_, kHidden * 2);
-    dbg_keep("g1", g1_, f.gate.out * 2);
-    dbg_keep("u1", u1_, f.gate.out * 2);
-    dbg_keep("a1", a1_, f.gate.out * 2);
-    dbg_keep("fzpart", zb_, kHidden * 2);
-    l2pf(kPfFfn);
-    comm_->all_reduce_bf16(zb_, size_t(M) * kHidden, s_);
-    CHK("dense ar");
-    dbg_keep("fz", zb_, kHidden * 2);
-    if (!g_defer_f) rmsnorm(zb_, nullptr, f.norm, M, kHidden, kEps, fout_, nullptr, s_);
-    dbg_keep("fout", fout_, kHidden * 2);
-    CHK("dense ffn");
-    return;
-  }
-  // shared expert (this rank's 768) + yl · latent_up: z = bf16(bf16(shared partial) + yl @ up), one rounding (addmm).
-  // P755 shared_side: the shared expert (input only) on s2_ under the router, the latent down and the experts.
-  // P1305 + P1306: gate + up as one launch, silu in its finish; P1306: down's bf16 rounding in its finish (same bits)
-  auto shared = [&](cudaStream_t t, void* ws) {
-    if (!exl3_linear2_silu(f.gate, f.up, inp_, M, kHidden, a1_, t, ws)) {
-      exl3_linear(f.gate, inp_, M, kHidden, g1_, t, ws);
-      exl3_linear(f.up, inp_, M, kHidden, u1_, t, ws);
-      silu_mul(g1_, u1_, size_t(M) * f.gate.out, a1_, t);
-    }
-    if (!exl3_linear_round(f.down, a1_, M, f.down.in, z32_, t, ws)) {
-      exl3_linear(f.down, a1_, M, f.down.in, z32_, t, ws);
-      f32_round_bf16(z32_, size_t(M) * kHidden, t);
-    }
-  };
-  if (side_ffn_) {
-    side_fork(s2_);
-    shared(s2_, xws2_);
-    side_cut(s2_);  // (joined right before the latent up's programmatic launch, P1300)
-    side_mark(s2_, 2);
-  }
-  if (side_route_) {  // P757 route_side: the router (input only) on s4_ beside the latent down
-    side_fork(s4_);
-    moe_route(f.moe, moe_, inp_, M, d_mids_, mw_, s4_);
-    side_mark(s4_, 8);
-    exl3_linear(f.ldown, inp_, M, kHidden, xl_, s_, xws_);
-    side_wait(8);
-  } else {
-    moe_route(f.moe, moe_, inp_, M, d_mids_, mw_, s_);
-    exl3_linear(f.ldown, inp_, M, kHidden, xl_, s_, xws_);
-  }
-  CHK("moe route latent");
-  moe_experts(f.moe, moe_, xl_, d_mids_, mw_, M, yl_, s_);
-  CHK("moe experts");
-  if (side_ffn_) side_wait(2);
-  else shared(s_, xws_);
-  CHK("moe shared");
-  if (!exl3_linear_acc_bf16(f.lup, yl_, M, kLatent, z32_, zb_, s_, xws_)) {  // P1306: the bf16 copy in the finish
-    exl3_linear_acc(f.lup, yl_, M, kLatent, z32_, s_, xws_);
-    f32_to_bf16(z32_, size_t(M) * kHidden, zb_, s_);
-  }
-  CHK("moe latent up");
-  l2pf(kPfFfn);
-  comm_->all_reduce_bf16(zb_, size_t(M) * kHidden, s_);
-  CHK("moe ar");
-  if (!g_defer_f) rmsnorm(zb_, nullptr, f.norm, M, kHidden, kEps, fout_, nullptr, s_);
-  CHK("moe combine norm");
-}
-
-void Engine::engram_layer(int e, int M) {
-  EngramL& E = *eng_[e];
-  const int* h = d_hash_ + size_t(e) * M * 16;
-  if (eng_early_) {  // P756: this layer's projection made on s3_ at the step start
-    bf16* p = ep4_ + size_t(e) * M * kEngramProjN;
-    if (!eng_joined_) side_wait(3 + e);  // (P383: else s3_ was joined at the end of the graph's first part)
-    comm_->all_reduce_bf16(p, size_t(M) * kEngramProjN, s_);
-    engram_update(E.gate, R_, p, h, M, s_);
-    CHK("engram");
-    return;
-  }
-  engram_lookup(E.tab, E.head_norm, h, c_.rank, M, ex_, nullptr, s_);
-  CHK("engram lookup");
-  engram_proj(E.proj, ex_, M, ep_, s_);
-  CHK("engram proj");
-  comm_->all_reduce_bf16(ep_, size_t(M) * kEngramProjN, s_);
-  CHK("engram ar");
-  engram_update(E.gate, R_, ep_, h, M, s_);
-  CHK("engram update");
-}
-
-// The step's device work (inputs on the device): embed … the logits all-gather into lg_. Every launch is sized by
-// (M, B, R, n_st_, max_pos) and the step's patch flags only, so a captured graph replays it for any step of that shape.
-void Engine::forward(int M, int B, int R, int max_pos, int L0, int L1) {
-  const size_t nt = taps_.size();
-  part_L1_ = L1;
-  if (L0 == 0) {  // (P383: the step graph's first part)
-    eng_joined_ = false;
-    embed(emb_, emb_signs_, d_ids_, M, R_, nullptr, s_);
-    engram_hash(ehash_, d_ids_, M, d_starts_, B, d_look_, d_hash_, s_);
-    CHK("embed + hash");
-  }
-  if (eng_early_ && L0 == 0) {  // P756 engram_early: every Engram layer's lookup + projection (hashes only) on s3_
-    side_fork(s3_);
-    for (int e = 0; e < int(eng_.size()); e++) {
-      EngramL& E = *eng_[e];
-      engram_lookup(E.tab, E.head_norm, d_hash_ + size_t(e) * M * 16, c_.rank, M, ex_, nullptr, s3_);
-      engram_proj(E.proj, ex_, M, ep4_ + size_t(e) * M * kEngramProjN, s3_);
-      side_cut(s3_);  // (joined right before the layer's all-reduce, a programmatic launch with P077)
-      side_mark(s3_, 3 + e);
-    }
-  }
-  const bf16* fprev = L0 > 0 ? fout_ : nullptr;
-  // P2412 (decode / verify): without taps — each sublayer's output norm done by the next iHC pre (not before an Engram
-  // layer's post or the head)
-  const bool dn = !nt && M <= 64 && patch::on(patch::ihc_pdl) && patch::on(patch::ihc_norm);
-  if (L0 > 0) g_defer_f = dn && L_[L0]->engram < 0;  // (P383: as layer L0 − 1's FFN in the previous part left it)
-  for (int L = L0; L < L1; L++) {
-    chk_layer(L);
-    pf_L_ = L;
-    Layer& l = *L_[L];
-    dbg_on_ = nt && L == dbg_layer;
-    if (l.engram >= 0) {
-      if (fprev) ihc_post(R_, fprev, post_f_, M, s_);
-      if (nt && L > 0) tap(tap_r_ + size_t(L - 1) * nt * kHcDim, R_, kHcDim * 2, kHcDim * 2);
-      engram_layer(l.engram, M);
-      if (nt) tap(tap_e_ + size_t(l.engram) * nt * kHcDim, R_, kHcDim * 2, kHcDim * 2);
-      ihc_pre(l.ha, R_, nullptr, nullptr, M, ihc_ws_, post_a_, inp_, s_);
-    } else if (g_defer_f) {
-      ihc_pre_norm(l.ha, R_, zb_, L_[L - 1]->f.norm, fout_, post_f_, M, ihc_ws_, post_a_, inp_, s_);
-    } else {
-      ihc_pre(l.ha, R_, fprev, post_f_, M, ihc_ws_, post_a_, inp_, s_);
-      if (nt && L > 0) tap(tap_r_ + size_t(L - 1) * nt * kHcDim, R_, kHcDim * 2, kHcDim * 2);
-    }
-    CHK("ihc pre attn");
-    g_defer_a = dn;
-    attention(l, L, M, B, max_pos);
-    g_defer_a = false;
-    if (nt) tap(tap_a_ + size_t(L) * nt * kHidden, aout_, kHidden * 2, kHidden * 2);
-    if (dn) ihc_pre_norm(l.hf, R_, zb_, l.a.ppn, aout_, post_a_, M, ihc_ws_, post_f_, inp_, s_);
-    else ihc_pre(l.hf, R_, aout_, post_a_, M, ihc_ws_, post_f_, inp_, s_);
-    CHK("ihc pre ffn");
-    g_defer_f = dn && L + 1 < kLayers && L_[L + 1]->engram < 0;
-    ffn(l, M);
-    if (nt) {
-      tap(tap_f_ + size_t(L) * nt * kHidden, fout_, kHidden * 2, kHidden * 2);
-      if (!l.f.dense) tap(tap_route_ + size_t(L) * nt * kTopK, d_mids_, kTopK * 4, kTopK * 4);
-    }
-    if (dbg_on_) dbg_keep("aout", aout_, kHidden * 2);
-    dbg_on_ = false;
-    fprev = fout_;
-  }
-  g_defer_f = false;
-  if (L1 < kLayers) {  // P383: a part of the step graph ends here — every side stream joined back into s_
-    if (eng_early_ && !eng_joined_) side_wait(3 + int(eng_.size()) - 1), eng_joined_ = true;  // (s3_'s last event)
-    if (pf_out_) {
-      CUDA_CHECK(cudaStreamWaitEvent(s_, ev_pfj_, 0));
-      pf_out_ = false;
-    }
-    pf_L_ = -1, part_L1_ = kLayers;
-    return;
-  }
-  chk_layer(kLayers);
-  // head: the logit rows only (hc_head → model.norm → lm_head, fp32)
-  if (nt) {
-    ihc_post(R_, fout_, post_f_, M, s_);
-    tap(tap_r_ + size_t(kLayers - 1) * nt * kHcDim, R_, kHcDim * 2, kHcDim * 2);
-    gather_rows(R_, kHcDim * 2, d_lrows_, R, Rg_, kHcDim * 2, kHcDim * 2, s_);
-    ihc_head(head_, Rg_, nullptr, nullptr, R, ihc_ws_, hbuf_, s_);
-  } else {
-    gather_rows(R_, kHcDim * 2, d_lrows_, R, Rg_, kHcDim * 2, kHcDim * 2, s_);
-    gather_rows(fout_, kHidden * 2, d_lrows_, R, fg_, kHidden * 2, kHidden * 2, s_);
-    gather_rows(post_f_, 16, d_lrows_, R, pg_, 16, 16, s_);
-    ihc_head(head_, Rg_, fg_, pg_, R, ihc_ws_, hbuf_, s_);
-  }
-  exl3_linear(lm_, hbuf_, R, kHidden, lgh_, s_, xws_);
-  const AgPiece pc{lgh_, lg_, (long long)kVh * 4, (long long)kVocab * 4, 0, (long long)kVh * 4, kVh * 4};
-  comm_->all_gather_rows(&pc, 1, R, s_);
-  CHK("head + lm_head");
-  if (pf_out_) {  // P350: s5_ joined
-    CUDA_CHECK(cudaStreamWaitEvent(s_, ev_pfj_, 0));
-    pf_out_ = false;
-  }
-  pf_L_ = -1;
-}
-
-// P201 step_graph: the step's forward as a CUDA graph per shape. idx_select's grids are sized by max_pos (any value ≥
-// every row's position gives the same lists: each row selects among its own groups), so the graph takes max_pos
-// rounded up to a bucket of kGraphBucket positions — one capture per shape and bucket.
-namespace {
-constexpr int kGraphs = 32, kGraphBucket = 2048;
-constexpr int kGraphsBig = 256;  // P531 graph_cache
-// P383 graph_split: the step graph in parts cut before these layers (HY4_GRAPH_SPLIT "a,b,…", read each step: tests
-// switch it in-process). cudaGraphLaunch of the whole ~2000-node step costs ~1.2 ms of host time before its first
-// kernel starts (measured, torch.profiler); in parts only the first (≈100 nodes) is exposed, the later launches run
-// on the host under the earlier parts. Part ends join every side stream (s3_'s Engram work at the first one's end).
-std::vector<int> graph_cuts() {
-  std::vector<int> c;
-  if (!patch::on(patch::graph_split)) return c;
-  const char* e = std::getenv("HY4_GRAPH_SPLIT");
-  std::string t = e && *e ? e : "2,10,24";
-  for (size_t i = 0; i <= t.size();) {
-    const size_t j = std::min(t.find(',', i), t.size());
-    const int L = j > i ? std::atoi(t.substr(i, j - i).c_str()) : 0;
-    if (L > (c.empty() ? 0 : c.back()) && L < kLayers) c.push_back(L);
-    i = j + 1;
-  }
-  return c;
-}
-}  // namespace
-void Engine::run_graph(int M, int B, int R, int max_pos) {
-  const int mp = int(std::min<long>(long(max_pos) | (kGraphBucket - 1), cap_pos_ - 1));
-  // (patches switched in-process: tests; P350 budgets too)
-  const long pid = long(std::hash<std::string>{}(patch::active() + (l2pf_ ? l2pf_env_ : std::string())));
-  const long fl = side_attn_ | side_ffn_ << 1 | eng_early_ << 2 | side_route_ << 3 | side_kva_ << 4 | kt_keep_ << 5 |
-                 long(l2pf_) << 6 | long(side_dec_) << 7;
-  const std::vector<int> cuts = graph_cuts();  // P383
-  std::vector<long> key{M, B, R, n_st_, fl, mp, pid};
-  for (int L : cuts) key.push_back(L);
-  auto it = std::find_if(graphs_.begin(), graphs_.end(), [&](const GraphEnt& g) { return g.key == key; });
-  if (it == graphs_.end()) {  // first time: eagerly (one-time setups of the kernels happen outside a capture)
-    if (int(graphs_.size()) >= (patch::on(patch::graph_cache) ? kGraphsBig : kGraphs)) {
-      auto lru = std::min_element(graphs_.begin(), graphs_.end(),
-                                  [](const GraphEnt& a, const GraphEnt& b) { return a.used < b.used; });
-      if (lru->exec) CUDA_CHECK(cudaGraphExecDestroy(lru->exec));  // (a launch in flight completes first)
-      for (cudaGraphExec_t x : lru->more) CUDA_CHECK(cudaGraphExecDestroy(x));
-      graphs_.erase(lru);
-    }
-    graphs_.push_back(GraphEnt{key, nullptr, {}, ++graph_tick_, false});
-    forward(M, B, R, max_pos);
-    return;
-  }
-  it->used = ++graph_tick_;
-  if (!it->made) {
-    const auto t0 = std::chrono::steady_clock::now();
-    size_t nodes = 0;
-    std::vector<int> b{0};  // P383: the parts' first layers (one part without the patch)
-    b.insert(b.end(), cuts.begin(), cuts.end());
-    b.push_back(kLayers);
-    for (size_t p = 0; p + 1 < b.size(); p++) {
-      cudaGraph_t g = nullptr;
-      cudaGraphExec_t x = nullptr;
-      CUDA_CHECK(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal));
-      forward(M, B, R, mp, b[p], b[p + 1]);
-      CUDA_CHECK(cudaStreamEndCapture(s_, &g));
-      CUDA_CHECK(cudaGraphInstantiate(&x, g, 0));
-      size_t n = 0;
-      CUDA_CHECK(cudaGraphGetNodes(g, nullptr, &n));
-      CUDA_CHECK(cudaGraphDestroy(g));
-      nodes += n;
-      if (p == 0) it->exec = x;
-      else it->more.push_back(x);
-    }
-    it->made = true;
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    graph_ms_ += ms, graph_n_++;
-    if ((graph_n_ & (graph_n_ - 1)) == 0)
-      qlog::info("graph", "rank%d · step graph %ld (M %d, B %d, R %d, max_pos ≤ %d): %zu nodes, %.1f ms (%.0f ms in all)",
-                 c_.rank, graph_n_, M, B, R, mp, nodes, ms, graph_ms_);
-  }
-  CUDA_CHECK(cudaGraphLaunch(it->exec, s_));
-  for (cudaGraphExec_t x : it->more) CUDA_CHECK(cudaGraphLaunch(x, s_));
-}
-
-// ---- P260 pf_lanes ----------------------------------------------------------------------------------------------------
-// A one-sequence prefill step (M ≥ kPfLaneMin rows) in lanes lane_[k] … lane_[k + 1] − 1, each a sub-step of the chunk
-// as a later prefill chunk would run it (d_arow_ holds lane-relative AttnRows, d_lseq_ the lanes' IdxSeqs): it writes
-// its keys / IndexPool pages / tail and ring rows before the next lane attends. Every collective is asynchronous (P075
-// tickets on the comm stream, in issue order) and joined only where its rows are read. Per layer:
-//   A (lane by lane): join the previous FFN's all-reduce, its norm; Engram layers: iHC post, lookup, projection →
-//     all-reduce (all lanes first, then each lane joins it: update); iHC pre; q_a, kv_a, prep; SWA: the whole attention
-//     → o_proj all-reduce; DSA: the indexer → the candidates' all-gather
-//   DSA B (lane by lane): join the candidates, merge, q_b, absorb, core → the partials' all-gather
-//   DSA C (lane by lane): join the partials, merge2, gate, W_UV, o_proj → all-reduce
-//   D (lane by lane): join the attention all-reduce, post_proj_norm, iHC pre of the FFN
-//   E: the FFN front on all rows (dense gate / up; MoE router, latent down, experts, shared expert — the experts read
-//     their weights once a chunk), then lane by lane the dense down / latent up → all-reduce (joined in the next A).
-// The same kernels on the same operands as forward() (row-wise, batch-invariant): the same bits.
-namespace {
-constexpr int kPfLaneMin = 1024, kPfLaneRows = 1024;
-}
-int Engine::ag_async(const void* send, void* recv, size_t bytes) {  // (Comm::ag_flat's rows of ≤ 1 MiB)
-  size_t w = bytes;
-  int m = 1;
-  while (w > (size_t(1) << 20) && w % 32 == 0) w /= 2, m *= 2;
-  const AgPiece q{send, recv, (long long)w, (long long)w, 0, (long long)bytes, int(w)};
-  return comm_->all_gather_rows_async(&q, 1, m, s_);
-}
-
-void Engine::forward_lanes(int M, int R, int max_pos) {
-  const int nl = int(lane_.size()) - 1, r = c_.rank;
-  int tf[kPfMaxLanes], te[kPfMaxLanes], tc[kPfMaxLanes], tp[kPfMaxLanes], ta[kPfMaxLanes];
-  int tq[kPfMaxLanes], tg[kPfMaxLanes];
-  std::fill(tf, tf + kPfMaxLanes, -1);
-  // P261 pf_sp: the replicated per-row projections (q_a, kv_a; router, latent down) for this rank's half of each lane
-  // (rows o + r·h … o + r·h + h − 1, h = n / 2), the halves all-gathered in place (the owner's bytes)
-  bool sp = patch::on(patch::pf_sp);
-  for (int k = 0; k < nl; k++) sp = sp && (lane_[k + 1] - lane_[k]) % 2 == 0;
-  auto half = [&](int k) { return (lane_[k + 1] - lane_[k]) / 2; };
-  auto own = [&](int k) { return size_t(lane_[k]) + size_t(r) * half(k); };  // this rank's first row of lane k
-  auto sp_gather = [&](int k, std::initializer_list<std::pair<void*, int>> parts) {  // (buffer, bytes a row)
-    AgPiece pc[kAgMaxPieces];
-    int np = 0;
-    const int h = half(k);
-    for (const auto& [buf, w] : parts) {
-      uint8_t* b = static_cast<uint8_t*>(buf) + size_t(lane_[k]) * w;
-      pc[np++] = AgPiece{b + size_t(r) * h * w, b, w, w, 0, (long long)h * w, w};
-    }
-    return comm_->all_gather_rows_async(pc, np, h, s_);
-  };
-  embed(emb_, emb_signs_, d_ids_, M, R_, nullptr, s_);
-  engram_hash(ehash_, d_ids_, M, d_starts_, 1, d_look_, d_hash_, s_);
-  CHK("embed + hash");
-  const bf16* fnorm = nullptr;  // the previous layer's FFN norm weight (its output all-reduces: tf)
-  auto tail = [&](int k) {      // the previous FFN's output of lane k → fout_
-    if (!fnorm) return;
-    const size_t o = lane_[k];
-    comm_->join(tf[k], s_), tf[k] = -1;
-    rmsnorm(zb_ + o * kHidden, nullptr, fnorm, lane_[k + 1] - lane_[k], kHidden, kEps, fout_ + o * kHidden, nullptr, s_);
-  };
-  for (int L = 0; L < kLayers; L++) {
-    chk_layer(L);
-    Layer& l = *L_[L];
-    AttnW& a = l.a;
-    FfnW& f = l.f;
-    const bool first = L == 0;
-    const int d = a.dsa ? dsa_of_[L] : -1;
-    const AttnCache c = a.dsa ? AttnCache{dkv_[d], drows_, 0, 2, c_.rank} : AttnCache{skv_[swa_of_[L]], ring_, ring_, 1, 0};
-    const float theta = a.dsa ? kDsaTheta : kSwaTheta;
-    const int qn = a.qb.out, gn = a.gate.out, ho = a.dsa ? 16 : 32;
-    EngramL* E = l.engram >= 0 ? eng_[l.engram].get() : nullptr;
-    const int* hs = E ? d_hash_ + size_t(l.engram) * M * 16 : nullptr;
-    if (E) {  // (the lookups + projections and their all-reduces were issued in the previous layer's FFN: engram_at)
-      for (int k = 0; k < nl; k++) {
-        const size_t o = lane_[k];
-        const int n = lane_[k + 1] - lane_[k];
-        tail(k);
-        if (!first) ihc_post(R_ + o * kHcDim, fout_ + o * kHidden, post_f_ + o * 4, n, s_);
-      }
-      CHK("pl engram");
-    }
-    // A (a1: up to q_a / kv_a, a2: the rest; P261: a1 of lane k + 1 before a2 of lane k, under the halves' gather)
-    auto a1 = [&](int k) {
-      const size_t o = lane_[k];
-      const int n = lane_[k + 1] - lane_[k];
-      bf16* x = inp_ + o * kHidden;
-      if (E) {
-        comm_->join(te[k], s_);
-        engram_update(E->gate, R_ + o * kHcDim, ep_ + o * kEngramProjN, hs + o * 16, n, s_);
-        ihc_pre(l.ha, R_ + o * kHcDim, nullptr, nullptr, n, ihc_ws_, post_a_ + o * 4, x, s_);
-      } else {
-        tail(k);
-        ihc_pre(l.ha, R_ + o * kHcDim, first ? nullptr : fout_ + o * kHidden, post_f_ + o * 4, n, ihc_ws_,
-                post_a_ + o * 4, x, s_);
-      }
-      if (sp) {
-        const size_t q0 = own(k);
-        exl3_linear(a.qa, inp_ + q0 * kHidden, half(k), kHidden, cqr_ + q0 * kQLora, s_, xws_);
-        exl3_linear(a.kva, inp_ + q0 * kHidden, half(k), kHidden, kvr_ + q0 * 640, s_, xws_);
-        tq[k] = sp_gather(k, {{cqr_, kQLora * 2}, {kvr_, 640 * 2}});
-      } else {
-        exl3_linear(a.qa, x, n, kHidden, cqr_ + o * kQLora, s_, xws_);
-        exl3_linear(a.kva, x, n, kHidden, kvr_ + o * 640, s_, xws_);
-      }
-    };
-    auto a2 = [&](int k) {
-      const size_t o = lane_[k];
-      const int n = lane_[k + 1] - lane_[k];
-      const AttnRow* ar = d_arow_ + o;
-      bf16* x = inp_ + o * kHidden;
-      if (sp) comm_->join(tq[k], s_);
-      attn_prep(cqr_ + o * kQLora, kQLora, a.qan, cq_ + o * kQLora, kQLora, kvr_ + o * 640, 640, a.kvan, ar, n, theta, c,
-                krow_ + o * kKvRow, s_);
-      if (a.dsa) {
-        const IdxSeq* sq = d_lseq_ + k;
-        idx_proj(x, n, a.idx, idx_y_ + o * kIdxProjN, kt_ + o * kIdxDim, hw_ + o * kIdxHeads, s_);
-        idx_pool(kt_ + o * kIdxDim, sq, 1, n, a.idx, ic_[d], s_);
-        bf16* qi = qi_ + o * kIdxHeads * kIdxDim;
-        exl3_linear(a.iq, cq_ + o * kQLora, n, kQLora, qi, s_, xws_);
-        idx_query(qi, hw_ + o * kIdxHeads, sq, 1, n, a.idx, q8_ + o * kIdxHeads * kIdxDim, wq_ + o * kIdxHeads, s_);
-        idx_select(q8_ + o * kIdxHeads * kIdxDim, wq_ + o * kIdxHeads, sq, 1, n, max_pos, ic_[d], cand_ + o * kIdxList,
-                   iws_, iws_bytes_, s_);
-        tc[k] = ag_async(cand_ + o * kIdxList, cand2_ + 2 * o * kIdxList, size_t(n) * kIdxList * sizeof(IdxCand));
-      } else {
-        bf16 *q = q_ + o * qn, *q576 = q576_ + o * 32 * kKvRow, *ob = o_ + o * 32 * kKvLora, *g = g_ + o * gn;
-        bf16 *y = y_ + o * 32 * kVDim, *z = zb_ + o * kHidden;
-        exl3_linear(a.qb, cq_ + o * kQLora, n, kQLora, q, s_, xws_);
-        attn_q_absorb(q, a.uk, ar, n, kSwaTheta, q576, s_);
-        attn_core(q576, 32, 0, 32, a.sink, nullptr, 0, krow_ + o * kKvRow, ar, n, c, ob, nullptr, nullptr, aws_, s_,
-                  exact_p());
-        attn_ring_store(krow_ + o * kKvRow, ar, n, c, s_);
-        exl3_linear(a.gate, x, n, kHidden, g, s_, xws_);
-        attn_out(ob, a.uv, g, 32 * kVDim, n, y, 32 * kVDim, s_);
-        exl3_linear(a.o, y, n, 32 * kVDim, z, s_, xws_);
-        ta[k] = comm_->all_reduce_bf16_async(z, size_t(n) * kHidden, s_);
-      }
-    };
-    if (sp)  // every lane's front first: the halves' gathers (queued behind the previous FFN's) run under it
-      for (int k = 0; k < nl; k++) a1(k);
-    for (int k = 0; k < nl; k++) {
-      if (!sp) a1(k);
-      a2(k);
-    }
-    CHK("pl attn A");
-    if (a.dsa) {
-      for (int k = 0; k < nl; k++) {  // B
-        const size_t o = lane_[k];
-        const int n = lane_[k + 1] - lane_[k];
-        const AttnRow* ar = d_arow_ + o;
-        bf16 *q = q_ + o * qn, *q576 = q576_ + o * 32 * kKvRow;
-        float* pb = part_ + 2 * o * kSlab;
-        comm_->join(tc[k], s_);
-        idx_merge(cand2_ + 2 * o * kIdxList, 2, d_lseq_ + k, 1, n, d_idx_ + o * kIdxTop, s_);
-        exl3_linear(a.qb, cq_ + o * kQLora, n, kQLora, q, s_, xws_);
-        attn_q_absorb(q, a.uk, ar, n, kDsaTheta, q576, s_);
-        attn_core(q576, 32, 0, 32, a.sink, d_idx_ + o * kIdxTop, kIdxTop, nullptr, ar, n, c, nullptr, nullptr, pb, aws_,
-                  s_, exact_p());
-        tp[k] = ag_async(pb + size_t(1 - r) * n * kSlab, recv_ + 2 * o * kSlab, size_t(n) * kSlab * 4);
-      }
-      const int kd = dfly_k(L);
-      if (kd >= 0 && n_st_)
-        gather_rows(d_idx_, kIdxTop * 4, d_st_, n_st_, sel_st_ + size_t(kd) * c_.logit_rows * kIdxTop, kIdxTop * 4,
-                    kIdxTop * 4, s_);
-      CHK("pl dsa B");
-      for (int k = 0; k < nl; k++) {  // C
-        const size_t o = lane_[k];
-        const int n = lane_[k + 1] - lane_[k];
-        const float* pb = part_ + 2 * o * kSlab;
-        const float* rb = recv_ + 2 * o * kSlab;
-        bf16 *ob = o_ + o * ho * kKvLora, *g = g_ + o * gn, *y = y_ + o * ho * kVDim, *z = zb_ + o * kHidden;
-        comm_->join(tp[k], s_);
-        attn_merge2(pb + size_t(r) * n * kSlab, rb + size_t(1 - r) * n * kSlab, a.sink + 16 * r, n, ob, nullptr, s_);
-        exl3_linear(a.gate, inp_ + o * kHidden, n, kHidden, g, s_, xws_);
-        attn_out(ob, a.uv, g, 16 * kVDim, n, y, 16 * kVDim, s_);
-        exl3_linear(a.o, y, n, 16 * kVDim, z, s_, xws_);
-        ta[k] = comm_->all_reduce_bf16_async(z, size_t(n) * kHidden, s_);
-      }
-      CHK("pl dsa C");
-    }
-    for (int k = 0; k < nl; k++) {  // D
-      const size_t o = lane_[k];
-      const int n = lane_[k + 1] - lane_[k];
-      comm_->join(ta[k], s_);
-      rmsnorm(zb_ + o * kHidden, nullptr, a.ppn, n, kHidden, kEps, aout_ + o * kHidden, nullptr, s_);
-      ihc_pre(l.hf, R_ + o * kHcDim, aout_ + o * kHidden, post_a_ + o * 4, n, ihc_ws_, post_f_ + o * 4,
-              inp_ + o * kHidden, s_);
-      if (sp && !f.dense) {  // P261: router + latent down of this rank's half, gathered under the next lanes
-        const size_t q0 = own(k);
-        moe_route(f.moe, moe_, inp_ + q0 * kHidden, half(k), d_mids_ + q0 * kTopK, mw_ + q0 * kTopK, s_);
-        exl3_linear(f.ldown, inp_ + q0 * kHidden, half(k), kHidden, xl_ + q0 * kLatent, s_, xws_);
-        tg[k] = sp_gather(k, {{d_mids_, kTopK * 4}, {mw_, kTopK * 4}, {xl_, kLatent * 2}});
-      }
-    }
-    CHK("pl attn D");
-    // E (next layer Engram: its lookups + projections — hashes only — and their all-reduces under this FFN)
-    if (L + 1 < kLayers && L_[L + 1]->engram >= 0) {
-      EngramL& X = *eng_[L_[L + 1]->engram];
-      const int* hx = d_hash_ + size_t(L_[L + 1]->engram) * M * 16;
-      for (int k = 0; k < nl; k++) {
-        const size_t o = lane_[k];
-        const int n = lane_[k + 1] - lane_[k];
-        engram_lookup(X.tab, X.head_norm, hx + o * 16, r, n, ex_ + o * kEngramRankK, nullptr, s_);
-        engram_proj(X.proj, ex_ + o * kEngramRankK, n, ep_ + o * kEngramProjN, s_);
-        te[k] = comm_->all_reduce_bf16_async(ep_ + o * kEngramProjN, size_t(n) * kEngramProjN, s_);
-      }
-    }
-    if (f.dense) {
-      exl3_linear(f.gate, inp_, M, kHidden, g1_, s_, xws_);
-      exl3_linear(f.up, inp_, M, kHidden, u1_, s_, xws_);
-      silu_mul(g1_, u1_, size_t(M) * f.gate.out, a1_, s_);
-    } else if (sp) {  // P261: the shared expert first (under the last halves' gather), then the experts
-      exl3_linear(f.gate, inp_, M, kHidden, g1_, s_, xws_);
-      exl3_linear(f.up, inp_, M, kHidden, u1_, s_, xws_);
-      silu_mul(g1_, u1_, size_t(M) * f.gate.out, a1_, s_);
-      exl3_linear(f.down, a1_, M, f.down.in, z32_, s_, xws_);
-      f32_round_bf16(z32_, size_t(M) * kHidden, s_);
-      for (int k = 0; k < nl; k++) comm_->join(tg[k], s_);
-      moe_experts(f.moe, moe_, xl_, d_mids_, mw_, M, yl_, s_);
-    } else {  // (ffn()'s order: router, latent down, experts, shared expert)
-      moe_route(f.moe, moe_, inp_, M, d_mids_, mw_, s_);
-      exl3_linear(f.ldown, inp_, M, kHidden, xl_, s_, xws_);
-      moe_experts(f.moe, moe_, xl_, d_mids_, mw_, M, yl_, s_);
-      exl3_linear(f.gate, inp_, M, kHidden, g1_, s_, xws_);
-      exl3_linear(f.up, inp_, M, kHidden, u1_, s_, xws_);
-      silu_mul(g1_, u1_, size_t(M) * f.gate.out, a1_, s_);
-      exl3_linear(f.down, a1_, M, f.down.in, z32_, s_, xws_);
-      f32_round_bf16(z32_, size_t(M) * kHidden, s_);
-    }
-    CHK("pl ffn front");
-    for (int k = 0; k < nl; k++) {
-      const size_t o = lane_[k];
-      const int n = lane_[k + 1] - lane_[k];
-      bf16* z = zb_ + o * kHidden;
-      if (f.dense) {
-        exl3_linear(f.down, a1_ + o * f.down.in, n, f.down.in, z, s_, xws_);
-      } else {
-        exl3_linear_acc(f.lup, yl_ + o * kLatent, n, kLatent, z32_ + o * kHidden, s_, xws_);
-        f32_to_bf16(z32_ + o * kHidden, size_t(n) * kHidden, z, s_);
-      }
-      tf[k] = comm_->all_reduce_bf16_async(z, size_t(n) * kHidden, s_);
-    }
-    CHK("pl ffn out");
-    fnorm = f.norm;
-  }
-  chk_layer(kLayers);
-  for (int k = 0; k < nl; k++) tail(k);
-  gather_rows(R_, kHcDim * 2, d_lrows_, R, Rg_, kHcDim * 2, kHcDim * 2, s_);
-  gather_rows(fout_, kHidden * 2, d_lrows_, R, fg_, kHidden * 2, kHidden * 2, s_);
-  gather_rows(post_f_, 16, d_lrows_, R, pg_, 16, 16, s_);
-  ihc_head(head_, Rg_, fg_, pg_, R, ihc_ws_, hbuf_, s_);
-  exl3_linear(lm_, hbuf_, R, kHidden, lgh_, s_, xws_);
-  const AgPiece pc{lgh_, lg_, (long long)kVh * 4, (long long)kVocab * 4, 0, (long long)kVh * 4, kVh * 4};
-  comm_->all_gather_rows(&pc, 1, R, s_);
-  CHK("head + lm_head");
+void Engine::tap(void* dst, const void* src, long ld, int width, cudaStream_t s) {
+  gather_rows(src, ld, d_taps_, int(taps_.size()), dst, width, width, s);
 }
 
 // ---- the step ---------------------------------------------------------------------------------------------------------
+namespace {
+constexpr int kGraphs = 32, kGraphsBig = 256;  // P201 step graphs kept (P531 graph_cache: kGraphsBig)
+constexpr int kGraphBucket = 2048;
+constexpr int kPfLaneMin = 1024, kPfLaneRows = 1024;
+}  // namespace
+
+bf16* Engine::ep_of(int e) const {  // (decode-path steps: each layer its own rows, so the lookups may run early)
+  return M_ <= c_.logit_rows ? ep4_ + size_t(e) * M_ * kEngramProjN : ep_;
+}
+
 const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                           const std::vector<int>& ss, bool all_logits, const std::vector<int>& rows) {
   const int M = int(ids.size()), B = int(slot.size());
@@ -1608,73 +863,59 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   if (int(st.size()) > c_.logit_rows) st.clear();  // (a verify never has more rows than logit_rows)
   n_st_ = int(st.size());
   const size_t nt = taps_.size();
-  // speed patches for decode / verify steps (M ≤ 64: the EXL3 linears need no workspace, so streams can share it)
-  // (P530 conc_rows: decode / verify steps — by step kind, never a prefill chunk — up to min(logit_rows, 128) rows;
-  // the side streams' workspaces are sized for that many. Steps of ≤ 64 rows as before, whatever their kind)
+  // the scheduling (core/step.h decode_path; P530 conc_rows: decode / verify steps — by step kind, never a prefill
+  // chunk — up to min(logit_rows, 128) rows, the side streams' workspaces sized for that many; ≤ 64 rows whatever the
+  // kind): the decode path's side streams, prefetches and step graph; else one prefill sequence in lanes; else eager
   const bool dec_kind = verify_ || M == B;  // a verify (spec_round / spec_copy) or one row a sequence
-  const bool small = (M <= std::min(c_.logit_rows, 4 * kExl3Fused) ||
-                      (patch::on(patch::conc_rows) && dec_kind && M <= std::min(c_.logit_rows, kDecRowsMax))) &&
-                     !sync_mode();
-  side_attn_ = small && patch::on(patch::attn_side);
-  side_ffn_ = small && patch::on(patch::shared_side);
-  eng_early_ = small && patch::on(patch::engram_early);
-  side_route_ = small && patch::on(patch::route_side);
-  side_kva_ = small && patch::on(patch::kva_side);
-  side_dec_ = small && patch::on(patch::dec_side);
-  l2pf_ = small && patch::on(patch::l2pf);
-  if (l2pf_) {  // HY4_L2PF "ffn,attn,cand,part MiB[,delay µs[,GB/s]]" (read each step: tests switch it in-process)
-    const char* e = std::getenv("HY4_L2PF");
-    if (e && l2pf_env_ != e) {
-      l2pf_env_ = e;
-      std::string t(e);
-      size_t i = 0;
-      for (int k = 0; k < 6 && i <= t.size(); k++) {
-        const size_t j = std::min(t.find(',', i), t.size());
-        if (j > i) l2pf_cfg_[k] = std::atof(t.substr(i, j - i).c_str());
-        i = j + 1;
+  PMode pm;
+  bool graph = false;
+  lanes_.clear();
+  if (!nt && decode_path(M, dec_kind, std::min(c_.logit_rows, 4 * kExl3Fused), patch::on(patch::conc_rows),
+                         std::min(c_.logit_rows, kDecRowsMax))) {
+    pm.sides = true, pm.nside = kSides;
+    pm.l2pf = patch::on(patch::l2pf);
+    if (pm.l2pf) prog_.l2().configure(std::getenv("HY4_L2PF"));  // "ffn,attn,cand,part MiB[,delay µs[,GB/s]]"
+    if (patch::on(patch::graph_split)) {  // P383: parts cut before these layers (read each step: tests switch it)
+      const char* e = std::getenv("HY4_GRAPH_SPLIT");
+      pm.cuts = parse_cuts(e && *e ? e : "2,10,24", kLayers);
+    }
+    graph = patch::on(patch::step_graph);
+  } else if (B == 1 && M >= kPfLaneMin && !nt && !kt_keep_ && !verify_ && !sync_mode() && patch::on(patch::pf_lanes)) {
+    // P260 pf_lanes: one prefill sequence of ≥ kPfLaneMin rows in lanes (multiples of 256 rows): lane-relative AttnRows
+    // (each lane a sub-step: r0 0, p0 / pend its first / last position) and one IdxSeq a lane
+    const char* e = std::getenv("HY4_PF_LANES");
+    const int want = std::clamp(e && *e ? std::atoi(e) : std::clamp(M / kPfLaneRows, 2, 4), 1, kPfMaxLanes);
+    lanes_.plan(M, want, 256);
+    if (!lanes_.empty()) {
+      pm.lanes = &lanes_, pm.sp = patch::on(patch::pf_sp);
+      for (int k = 0; k < lanes_.n(); k++) {
+        const int a0 = lanes_.off(k), a1 = a0 + lanes_.rows(k);
+        for (int i = a0; i < a1; i++) ar[i] = AttnRow{pos[i], slot[0], 0, pos[a0], pos[a1 - 1]};
       }
     }
   }
-  const bool graph = small && !nt && patch::on(patch::step_graph);
-  // P260 pf_lanes: one prefill sequence of ≥ kPfLaneMin rows in lanes (multiples of 256 rows): lane-relative AttnRows
-  // (each lane a sub-step: r0 0, p0 / pend its first / last position) and one IdxSeq a lane
-  lane_.clear();
   std::vector<IdxSeq> lsq;
-  if (B == 1 && M >= kPfLaneMin && !nt && !kt_keep_ && !verify_ && patch::on(patch::pf_lanes)) {
-    const char* e = std::getenv("HY4_PF_LANES");
-    const int want = std::clamp(e && *e ? std::atoi(e) : std::clamp(M / kPfLaneRows, 2, 4), 1, kPfMaxLanes);
-    const int w = (M / want + 255) / 256 * 256;
-    for (int o = 0; o < M; o += w) lane_.push_back(o);
-    lane_.push_back(M);
-    if (lane_.size() < 3) lane_.clear();
-    for (size_t k = 0; k + 1 < lane_.size(); k++) {
-      const int a0 = lane_[k], a1 = lane_[k + 1];
-      for (int i = a0; i < a1; i++) ar[i] = AttnRow{pos[i], slot[0], 0, pos[a0], pos[a1 - 1]};
-      lsq.push_back(IdxSeq{slot[0], pos[a0], 0, a1 - a0});
-    }
-  }
-  struct Up {
-    void* d;
-    const void* h;
-    size_t n;
-  };
-  const Up up[] = {{d_ids_, ids.data(), size_t(M) * 4},          {d_arow_, ar.data(), size_t(M) * sizeof(AttnRow)},
-                   {d_iseq_, is.data(), size_t(B) * sizeof(IdxSeq)}, {d_starts_, ss.data(), size_t(B + 1) * 4},
-                   {d_look_, look.data(), size_t(B) * 8},            {d_lrows_, lr.data(), size_t(R) * 4},
-                   {d_st_, st.data(), size_t(n_st_) * 4}};
-  if (graph) {  // P201: one copy from pinned memory
-    const int k = in_k_;
-    in_k_ ^= 1;
-    CUDA_CHECK(cudaEventSynchronize(in_ev_[k]));  // (that buffer's previous copy: two steps ago)
-    for (const Up& u : up)
-      if (u.n) std::memcpy(in_h_[k] + (static_cast<uint8_t*>(u.d) - in_d_), u.h, u.n);
-    const size_t n = size_t(reinterpret_cast<uint8_t*>(d_arow_) - in_d_) + size_t(M) * sizeof(AttnRow);
-    CUDA_CHECK(cudaMemcpyAsync(in_d_, in_h_[k], n, cudaMemcpyHostToDevice, s_));
-    CUDA_CHECK(cudaEventRecord(in_ev_[k], s_));
-  } else {
-    for (const Up& u : up)
-      if (u.n) CUDA_CHECK(cudaMemcpyAsync(u.d, u.h, u.n, cudaMemcpyHostToDevice, s_));
-  }
+  for (int k = 0; k < lanes_.n(); k++)
+    lsq.push_back(IdxSeq{slot[0], pos[lanes_.off(k)], 0, lanes_.rows(k)});
+  // idx_select's grids are sized by max_pos (any value ≥ every row's position gives the same lists: each row selects
+  // among its own groups), so a graph takes max_pos rounded up to a bucket of kGraphBucket positions
+  if (graph) max_pos = int(std::min<long>(long(max_pos) | (kGraphBucket - 1), cap_pos_ - 1));
+  M_ = M, B_ = B, NR_ = R, maxpos_ = max_pos;
+  // P2412 (decode / verify, no taps): each sublayer's output norm done by the next iHC pre (not before an Engram layer's
+  // post or the head)
+  dn_ = !nt && M <= 64 && patch::on(patch::ihc_pdl) && patch::on(patch::ihc_norm);
+  const StepInputs::Up up[] = {{d_iseq_, is.data(), size_t(B) * sizeof(IdxSeq)},
+                               {d_starts_, ss.data(), size_t(B + 1) * 4},
+                               {d_look_, look.data(), size_t(B) * 8},
+                               {d_lrows_, lr.data(), size_t(R) * 4},
+                               {d_st_, st.data(), size_t(n_st_) * 4},
+                               {d_lseq_, lsq.data(), lsq.size() * sizeof(IdxSeq)},
+                               {d_ids_, ids.data(), size_t(M) * 4},
+                               {d_arow_, ar.data(), size_t(M) * sizeof(AttnRow)}};
+  if (graph)  // P201: one copy from pinned memory, up to the end of the step's rows
+    si_.send_pinned(up, 8, size_t(reinterpret_cast<uint8_t*>(d_arow_) - si_.base()) + size_t(M) * sizeof(AttnRow), s_);
+  else
+    si_.send(up, 8, s_);
   // Step kind → the kernels' numerics class (11-28 rule: by kind, never by M): a decode / verify step keeps the decode
   // bits at any M (attn_core without P2025, EXL3 without P1304 / P1308); a prefill chunk takes the prefill-rule
   // kernels from 65 rows as before. Host state read at launch (a captured graph keeps it: only decode-kind steps are
@@ -1683,11 +924,19 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   exl3_dec_step(dec_kind);
   chk_begin(s_);
   chk_layer(-1);
-  if (!lsq.empty())
-    CUDA_CHECK(cudaMemcpyAsync(d_lseq_, lsq.data(), lsq.size() * sizeof(IdxSeq), cudaMemcpyHostToDevice, s_));
-  if (graph) run_graph(M, B, R, max_pos);
-  else if (!lane_.empty()) forward_lanes(M, R, max_pos);
-  else forward(M, B, R, max_pos);
+  const auto& P = prog_.plan(M, pm);
+  if (graph) {
+    const long pid = long(std::hash<std::string>{}(pm.l2pf ? prog_.l2().env() : std::string()));  // (P350 budgets)
+    const size_t nodes =
+        graphs_.run({M, B, R, n_st_, long(kt_keep_), max_pos, pid, prog_.key(P)}, prog_.parts(P),
+                    patch::on(patch::graph_cache) ? kGraphsBig : kGraphs, s_, [&] { prog_.exec(P); },
+                    [&](int q) { prog_.exec(P, q); });
+    if (nodes && (graphs_.made() & (graphs_.made() - 1)) == 0)
+      qlog::info("graph", "rank%d · step graph %ld (M %d, B %d, R %d, max_pos ≤ %d): %zu nodes, %.1f ms (%.0f ms in all)",
+                 c_.rank, graphs_.made(), M, B, R, max_pos, nodes, graphs_.last_ms(), graphs_.all_ms());
+  } else {
+    prog_.exec(P);
+  }
   if (nt) {  // hidden of the tapped rows that got logits
     std::vector<int> hi;
     for (int t : taps_) {

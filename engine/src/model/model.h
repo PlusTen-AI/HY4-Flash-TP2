@@ -22,8 +22,11 @@
 #include "core/cache.h"  // KvFull
 #include "core/comm.h"
 #include "core/common.h"
-#include "core/spec.h"   // SpecSeq, SpecStats
+#include "core/lanes.h"
+#include "core/program.h"
+#include "core/spec.h"   // SpecSeq, SpecStats, Spec, SpecTarget
 #include "core/stage.h"  // ProfLine, set_sync_mode, prof_take, chk_*
+#include "core/step.h"
 #include "core/weights.h"
 #include "kernels/attn/attn.h"
 #include "kernels/engram/engram.h"
@@ -164,7 +167,7 @@ class Engine {
   const float* draft_logits(int* rows) const;  // the last drafting's logits [5][B][V] (tests)
   SpecStats spec_stats(bool reset);
   // per sequence of the last spec_round / spec_copy, the drafts (copied tokens) it verified (iface 1 spec_verified)
-  const std::vector<int>& spec_verified() const { return verified_; }
+  const std::vector<int>& spec_verified() const;
 
   struct AttnW;
   struct FfnW;
@@ -260,7 +263,6 @@ class Engine {
   int* d_st_ = nullptr;     // rows stashed (step-local) [logit_rows]
   int n_st_ = 0;
   bool verify_ = false;     // the step is a verify: all its rows stashed
-  std::vector<int> verified_;  // spec_verified()
   bool kt_keep_ = false;    // P168 long copy rounds: the step's raw IndexPool keys kept (kt_st_)
   bf16* kt_st_ = nullptr;   // [12][logit_rows][128]
   void keep_source(int slot, int lrow_index, int stash_index, long pos);
@@ -270,86 +272,45 @@ class Engine {
   int* d_taps_ = nullptr;
   bf16 *tap_r_ = nullptr, *tap_a_ = nullptr, *tap_f_ = nullptr, *tap_e_ = nullptr, *tap_h_ = nullptr;
   int *tap_route_ = nullptr, *tap_sel_ = nullptr;
-  void tap(void* dst, const void* src, long ld, int width);
+  void tap(void* dst, const void* src, long ld, int width, cudaStream_t s);
   std::vector<Dbg> dbg_;
-  bool dbg_on_ = false;
-  void dbg_keep(const char* name, const void* src, int width);
+  void dbg_keep(int layer, const char* name, const void* src, int width, cudaStream_t s);
 
-  // one layer's parts (rows of the step: M; seqs B)
-  void attention(Layer& l, int L, int M, int B, int max_pos);
-  // side: q576_ (after event 0) and g_ (after event 1) come from the side stream (P754 attn_side, model.cc attention)
-  void attn_dsa(AttnW& a, int d, int M, const bf16* x, const int* list, int ld, const AttnRow* rows, bf16* out,
-                bool side = false);
-  void indexpool(AttnW& a, int d, int M, int B, int max_pos);
-  void ffn(Layer& l, int M);
-  void engram_layer(int e, int M);
-
-  // ---- step speed patches (model.cc; patches.def P201–P756) -------------------------------------------------------
-  // the step's device work after the inputs are on the device (embed … the logits all-gather): eager or captured
-  void forward(int M, int B, int R, int max_pos, int L0 = 0, int L1 = kLayers);  // (P383: layers L0 … L1 − 1)
-  void run_graph(int M, int B, int R, int max_pos);  // P201 (below)
-  // P260 pf_lanes (model.cc): a one-sequence prefill step in lanes, its collectives asynchronous (P075 tickets)
-  static constexpr int kPfMaxLanes = 8;
-  std::vector<int> lane_;     // this step's lane bounds [0 … nl] (empty: no lanes)
-  IdxSeq* d_lseq_ = nullptr;  // [kPfMaxLanes] the lanes' sequences (device)
-  void forward_lanes(int M, int R, int max_pos);
-  int ag_async(const void* send, void* recv, size_t bytes);  // all-gather of a flat block as P076's rows, async
-  // side streams: work of a decode / verify step (M ≤ 64: no EXL3 workspace) independent of the main chain on s_ —
-  // s2_ the attention / shared-expert pieces, s3_ the early Engram work. side_fork(t): t waits for what s_ queued so
-  // far; side_mark(t, k): event k at t's end; side_wait(k): s_ waits for event k (0 q576, 1 gate, 2 shared expert,
-  // 3 + e Engram layer e, 7 kv_a, 8 router, 9 P759's IndexPool proj + pool, 10 its SWA ring store); s4_ P757 / P758's
-  // short pieces, s6_ P759's. Each event is waited for before it is recorded again.
-  cudaStream_t s2_ = nullptr, s3_ = nullptr, s4_ = nullptr, s6_ = nullptr;
-  void *xws2_ = nullptr, *xws4_ = nullptr;  // s2_'s / s4_'s EXL3 workspaces (xws_side_ bytes: M ≤ 64)
+  // ---- the step on core's frame (model/layer.cc: the op table; core/program.h) ----------------------------------
+  // The layer program: per layer kind the kernel calls in forward order; the frame derives the decode path's side
+  // streams (P754–P757, P759 each an op's gate; P756 the Engram lookups `early`), its L2 prefetch windows (P350), the
+  // step graph (P201, P531) in parts (P383), and the prefill lanes (P260) with sequence parallel (P261).
+  std::unique_ptr<PComm> pc_;
+  Program prog_;
+  GraphCache graphs_;
+  StepInputs si_;
+  Lanes lanes_;
+  static constexpr int kSides = 4;  // side streams (1 attention pieces / shared expert, 2 router, 3 P759, 4 Engram)
+  void* sws_[kSides + 1] = {};      // the side streams' EXL3 workspaces (decode-path rows)
   size_t xws_side_ = 0;
-  cudaEvent_t ev_fork_ = nullptr, ev_side_[11] = {}, ev_cut_ = nullptr;
-  void side_fork(cudaStream_t t);
-  void side_mark(cudaStream_t t, int k);
-  void side_cut(cudaStream_t t);  // (model.cc: a non-kernel graph node at t's end before a join or fork into a PDL launch)
-  void side_wait(int k);
-  bool side_attn_ = false, side_ffn_ = false, eng_early_ = false;  // this step's P754 / P755 / P756
-  bool side_route_ = false, side_kva_ = false;                      // P757 / P758
-  bool side_dec_ = false;                                           // P759 dec_side
-  bool eng_joined_ = false;  // P383: s3_'s Engram work joined at the end of the step graph's first part
-  int part_L1_ = kLayers;    // P383: the end of the part forward() makes (no P350 prefetch across a part's end)
-  // P350 l2pf: paced L2 prefetches of the coming weights on s5_ in the collective windows (l2pf(): fork from s_ before
-  // the collective; s_ joins s5_ once at the forward's end); l2pf_mb_ the window budgets (HY4_L2PF), pf_L_ the layer
-  cudaStream_t s5_ = nullptr;
-  cudaEvent_t ev_pfj_ = nullptr;
-  bool l2pf_ = false, pf_out_ = false;
-  int pf_L_ = -1;  // (−1 outside forward(): dfly.cc's attn_dsa calls prefetch nothing)
-  double l2pf_cfg_[6] = {16, 16, 8, 12, 3, 230};  // MiB: FFN, attention o, DSA candidates, DSA partials; delay µs; GB/s
-  std::string l2pf_env_;
-  enum { kPfFfn, kPfAttn, kPfCand, kPfPart };
-  void l2pf(int window);
-  // The step's host inputs (ids, rows, sequences, look-back, logit / stash rows) live in one device block (in_d_, fixed
-  // offsets). P201 steps send them as one copy from pinned memory (two buffers, alternating; each reused after its
-  // previous copy ended, so a graph never reads host memory); other steps copy each array from its std::vector.
-  uint8_t* in_d_ = nullptr;
-  uint8_t* in_h_[2] = {nullptr, nullptr};
-  cudaEvent_t in_ev_[2] = {nullptr, nullptr};
-  int in_k_ = 0;
-  // P756 engram_early: the 4 Engram layers' lookups + projections at the step start on s3_ (event 3 + e each)
-  bf16* ep4_ = nullptr;  // [4][logit_rows][kEngramProjN]
-  // P201 step_graph: one CUDA graph per step shape (M, B, R, stashed rows, P168 key copy, side patches, max_pos
-  // bucket), captured the second time the shape comes, replayed after; at most kGraphs kept (least recently used out)
-  struct GraphEnt {
-    std::vector<long> key;
-    cudaGraphExec_t exec = nullptr;
-    std::vector<cudaGraphExec_t> more;  // P383 graph_split: the step's later parts (launched after exec)
-    long used = 0;
-    bool made = false;  // false: seen once (ran eagerly)
-  };
-  std::vector<GraphEnt> graphs_;
-  long graph_tick_ = 0;
-  double graph_ms_ = 0;  // capture + instantiate time so far (log)
-  long graph_n_ = 0;
+  bf16* ep4_ = nullptr;             // [4][logit_rows][kEngramProjN]: the Engram projections of a decode-path step
+  IdxSeq* d_lseq_ = nullptr;        // [kPfMaxLanes] the lanes' sequences (device)
+  static constexpr int kPfMaxLanes = 8;
+  int M_ = 0, B_ = 0, NR_ = 0, maxpos_ = 0;  // the step: rows, sequences, logit rows, max position (graph: bucketed)
+  bool dn_ = false;                 // P2412: the sublayers' output norms folded into the next iHC pre
+  struct Bufs {
+    int R, INP, AOUT, FOUT, ZB, PA, PF, CQR, KVR, CQ, KROW, Q, Q576, O, G, Y, KT, HW, QI, Q8, WQ, CAND, CAND2, IDX,
+        PART, RECV, HASH, EP, MIDS, MW, XL, YL, Z32, A1, HEAD, MLA, IDXC, SWAN, SWAO;
+  } b_{};
+  void build_program();  // layer.cc
+  void* ws(int sid) const { return sid ? sws_[sid] : xws_; }
+  bf16* ep_of(int e) const;  // an Engram layer's projection rows of this step
 
   // DFly (model/dfly.cc)
   static void dfly_delete(Dfly* d);
   std::unique_ptr<Dfly, void (*)(Dfly*)> dfl_{nullptr, &dfly_delete};
+  std::unique_ptr<Spec> spec_;  // the rounds (core/spec.h): verify, accept, commit, draft
+  SpecTarget target();
   void dfly_forward(const std::vector<SpecSeq*>& seqs);
   void dfly_load_head();  // P3203 draft_head (dfly.cc)
+  // a draft layer's DSA attention (q_b + absorb done by the caller when side: the gate then comes from side stream 0)
+  void dfly_attn(AttnW& a, int d, int M, const bf16* x, const int* list, int ld, const AttnRow* rows, bf16* out,
+                 bool side);
   void spec_commit(const std::vector<SpecSeq*>& seqs, const std::vector<int>& p0, const std::vector<int>& n,
                    const std::vector<int>& keep);
 };

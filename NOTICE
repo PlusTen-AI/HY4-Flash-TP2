@@ -9,11 +9,11 @@ Tencent Hy License 1.0 (server/proto/LICENSE.Tencent-Hy, a copy of the checkpoin
 
 This product includes code ported from or written after:
   ExLlamaV3 (https://github.com/turboderp-org/exllamav3, dev @ 2d79ab5), MIT License, Copyright (c) 2025 Turboderp —
-    the EXL3 format and its decode: tools/ref/exl3_ref.py, engine/src/kernels/exl3/exl3_dq.cuh, and the tiling of
-    engine/src/kernels/exl3/exl3_tiled.cuh, p320_pf.cuh, p510_pf2.cuh, exl3_common.cuh (each file says so).
+    the EXL3 format and its decode: tools/ref/exl3_ref.py, engine/src/kernels/expert/fmt_exl3.cuh, and the tiling of
+    engine/src/kernels/exl3/exl3_tiled.cuh, p320_pf.cuh, p510_pf2.cuh (each file says so).
   TensorFold (https://github.com/ashhart/TensorFold @ 73acccd), Apache-2.0 — EXL3 kernels on GB10: the structure of
-    engine/src/kernels/exl3/exl3.cu, exl3_common.cuh, exl3_dq.cuh (lane form), exl3_tiled.cuh, p320_pf.cuh,
-    p510_pf2.cuh and engine/src/kernels/moe/moe.cu (each file says so).
+    engine/src/kernels/exl3/exl3.cu, exl3_tiled.cuh, p320_pf.cuh, p510_pf2.cuh, engine/src/kernels/expert/fmt_exl3.cuh
+    (lane form, rotation) and engine/src/kernels/moe/moe.cu (each file says so).
   DeepSeekV4.1-Flash-Pico, MIT License, Copyright (c) 2026 Andy Shu — the host NUMA-node pinned regions of the RDMA
     zero-copy puts (engine/src/kernels/comm/rdma_ar.cu zc_alloc), the ring transport of more than two nodes
     (engine/src/kernels/comm/ring.{h,cu}: its all-exchange with neighbour relays, buffer sets and flow control —

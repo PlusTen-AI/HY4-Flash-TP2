@@ -22,7 +22,8 @@ batch- and chunk-size-invariant, but not decode's last bits; they are held to th
 
 ## TP = 2
 
-[tools/tensor_table.py](../tools/tensor_table.py) is the placement; `engine/src/model/model.cc` the step. The server
+[tools/tensor_table.py](../tools/tensor_table.py) is the placement; `engine/src/model/layer.cc` the step's op table on the
+common frame (core/program: side streams, prefetch windows, step graphs, prefill lanes derived from it). The server
 calls the engine through the common layer's fixed interface ([iface.md](iface.md): `init(cfg)` → the engine's facts;
 every step names its kind — Hy4's binding keeps 0.2.2's rule: the step's shape picks the kernels, one row a sequence
 the decode ones, any other the prefill ones, whose steps of ≤ 64 rows are the decode chain; a verify step is a verify

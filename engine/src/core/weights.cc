@@ -112,34 +112,40 @@ int split_dim(const std::string& tp) {  // d<k> / col / row → k, else −1
   if (tp.size() >= 2 && tp[0] == 'd' && std::isdigit(static_cast<unsigned char>(tp[1]))) return std::stoi(tp.substr(1));
   return -1;
 }
-}  // namespace
+std::vector<int64_t> parse_seg(const std::string& name, const std::string& tp, int world) {  // seg:n0,n1,… (each % W)
+  std::vector<int64_t> n;
+  for (auto& s : split(tp.substr(4), ',')) n.push_back(std::stoll(s));
+  bool ok = !n.empty();
+  for (auto x : n) ok = ok && x > 0 && x % world == 0;
+  if (!ok) qlog::fail("weights", "%s: bad rule %s (world %d)", name.c_str(), tp.c_str(), world);
+  return n;
+}
+bool is_csf(const std::string& tp) { return tp.rfind("csf:", 0) == 0; }
 
-std::vector<Weights::Extent> Weights::extents(const std::string& name) const {
-  const auto& ti = info(name);
-  const std::string& tp = ti.tp;
-  const int r = rank_, W = world_;
-  const uint64_t isz = dtype_size(ti.dtype);
-  std::vector<Extent> e;
+// The rules on one tensor of `shape` / `nbytes` (items of `isz` bytes): the stored tensor, or a decoded csf plane.
+std::vector<Weights::Extent> rule_extents(const std::string& name, const std::string& tp,
+                                          const std::vector<int64_t>& shape, uint64_t nbytes, uint64_t isz, int r, int W) {
+  std::vector<Weights::Extent> e;
   if (tp == "rep") {
-    e.push_back({0, ti.nbytes, 0});
+    e.push_back({0, nbytes, 0});
   } else if (tp.rfind("own:", 0) == 0) {
-    if (std::stoi(tp.substr(4)) == r) e.push_back({0, ti.nbytes, 0});
+    if (std::stoi(tp.substr(4)) == r) e.push_back({0, nbytes, 0});
   } else if (int k = split_dim(tp); k >= 0) {
-    if (k >= int(ti.shape.size()) || ti.shape[k] % W)
-      qlog::fail("weights", "%s: %s on shape of rank %zu", name.c_str(), tp.c_str(), ti.shape.size());
+    if (k >= int(shape.size()) || shape[k] % W)
+      qlog::fail("weights", "%s: %s on shape of rank %zu", name.c_str(), tp.c_str(), shape.size());
     uint64_t outer = 1, inner = isz;
-    for (int i = 0; i < k; i++) outer *= ti.shape[i];
-    for (size_t i = k + 1; i < ti.shape.size(); i++) inner *= ti.shape[i];
-    const uint64_t dk = ti.shape[k], h = dk / W * inner;
+    for (int i = 0; i < k; i++) outer *= shape[i];
+    for (size_t i = k + 1; i < shape.size(); i++) inner *= shape[i];
+    const uint64_t dk = shape[k], h = dk / W * inner;
     for (uint64_t o = 0; o < outer; o++) e.push_back({o * dk * inner + r * h, h, o * h});
   } else if (tp.rfind("heads:", 0) == 0) {
     std::vector<Field> fl;
     const int64_t G = parse_heads(name, tp, &fl);
     int64_t per = 0;
     for (auto& f : fl) per += f.rows;
-    if (ti.shape.size() != 2 || G * per != ti.shape[0] || G % W)
-      qlog::fail("weights", "%s: %s does not fit dim0 %lld", name.c_str(), tp.c_str(), (long long)ti.shape[0]);
-    const uint64_t rb = ti.nbytes / ti.shape[0];
+    if (shape.size() != 2 || G * per != shape[0] || G % W)
+      qlog::fail("weights", "%s: %s does not fit dim0 %lld", name.c_str(), tp.c_str(), (long long)shape[0]);
+    const uint64_t rb = nbytes / shape[0];
     uint64_t dst = 0;
     int64_t foff = 0;
     for (auto& f : fl) {
@@ -149,34 +155,114 @@ std::vector<Weights::Extent> Weights::extents(const std::string& name) const {
     }
   } else if (tp.rfind("rng:", 0) == 0) {
     auto b = parse_rng(name, tp, W);
-    if (ti.shape.empty() || b[W] != ti.shape[0]) qlog::fail("weights", "%s: %s ≠ dim0", name.c_str(), tp.c_str());
-    const uint64_t rb = ti.nbytes / ti.shape[0];
+    if (shape.empty() || b[W] != shape[0]) qlog::fail("weights", "%s: %s ≠ dim0", name.c_str(), tp.c_str());
+    const uint64_t rb = nbytes / shape[0];
     e.push_back({uint64_t(b[r]) * rb, uint64_t(b[r + 1] - b[r]) * rb, 0});
+  } else if (tp.rfind("seg:", 0) == 0) {
+    const auto n = parse_seg(name, tp, W);
+    int64_t sum = 0;
+    for (auto x : n) sum += x;
+    if (shape.empty() || sum != shape[0])
+      qlog::fail("weights", "%s: %s ≠ dim0 (sum %lld)", name.c_str(), tp.c_str(), (long long)sum);
+    const uint64_t rb = nbytes / shape[0];
+    uint64_t dst = 0;
+    int64_t base = 0;
+    for (auto x : n) {
+      const int64_t h = x / W;
+      e.push_back({uint64_t(base + r * h) * rb, uint64_t(h) * rb, dst});
+      dst += uint64_t(h) * rb;
+      base += x;
+    }
   } else {
     qlog::fail("weights", "%s: unknown tp rule %s", name.c_str(), tp.c_str());
   }
   return e;
 }
 
-std::vector<int64_t> Weights::local_shape(const std::string& name) const {
-  const auto& ti = info(name);
-  std::vector<int64_t> s = ti.shape;
-  const std::string& tp = ti.tp;
+std::vector<int64_t> rule_shape(const std::string& name, const std::string& tp, std::vector<int64_t> s, int r, int W) {
   if (tp.rfind("own:", 0) == 0) {
-    if (std::stoi(tp.substr(4)) != rank_) s.assign(1, 0);
+    if (std::stoi(tp.substr(4)) != r) s.assign(1, 0);
   } else if (int k = split_dim(tp); k >= 0) {
-    s[k] /= world_;
+    s[k] /= W;
   } else if (tp.rfind("heads:", 0) == 0) {
     std::vector<Field> fl;
     const int64_t G = parse_heads(name, tp, &fl);
     int64_t rows = 0;
-    for (auto& f : fl) rows += f.rows * (f.all ? G : G / world_);
+    for (auto& f : fl) rows += f.rows * (f.all ? G : G / W);
     s[0] = rows;
   } else if (tp.rfind("rng:", 0) == 0) {
-    auto b = parse_rng(name, tp, world_);
-    s[0] = b[rank_ + 1] - b[rank_];
+    auto b = parse_rng(name, tp, W);
+    s[0] = b[r + 1] - b[r];
+  } else if (tp.rfind("seg:", 0) == 0) {
+    int64_t rows = 0;
+    for (auto x : parse_seg(name, tp, W)) rows += x / W;
+    s[0] = rows;
   }
   return s;
+}
+
+// csf: fixed u8 [G, 16 + 8C] (per row group: 16 base bytes, then 16 rows × C/2 bytes of 4-bit deltas, even column in
+// the low nibble; scale = base + delta as a plain byte add on the E4M3 bit patterns) + exceptions u32 [E]
+// ((byte << 24) | flat index, written over the plane) → E4M3 bytes [16G, C]
+std::vector<uint8_t> csf_expand(const std::string& name, const uint8_t* fixed, int64_t groups, int64_t width,
+                                const uint32_t* exc, int64_t n_exc) {
+  const int64_t rows = 16 * groups, cols = (width - 16) / 8, half = cols / 2;
+  std::vector<uint8_t> out(rows * cols);
+  for (int64_t g = 0; g < groups; g++) {
+    const uint8_t* fg = fixed + g * width;
+    for (int i = 0; i < 16; i++) {
+      const uint8_t base = fg[i];
+      const uint8_t* p = fg + 16 + i * half;
+      uint8_t* o = out.data() + (16 * g + i) * cols;
+      for (int64_t j = 0; j < half; j++) {
+        o[2 * j] = uint8_t(base + (p[j] & 15));
+        o[2 * j + 1] = uint8_t(base + (p[j] >> 4));
+      }
+    }
+  }
+  for (int64_t e = 0; e < n_exc; e++) {
+    const uint32_t at = exc[e] & 0xFFFFFF;
+    if (at >= out.size()) qlog::fail("weights", "%s: csf exception at %u ≥ %zu", name.c_str(), at, out.size());
+    out[at] = uint8_t(exc[e] >> 24);
+  }
+  return out;
+}
+std::string csf_pre(const std::string& name) { return name.substr(0, name.rfind('.')); }  // <x> of <x>.nvfp4_csf_*
+}  // namespace
+
+std::vector<int64_t> Weights::csf_dims(const std::string& name) const {
+  const auto& fi = info(csf_pre(name) + ".nvfp4_csf_fixed");
+  if (fi.shape.size() != 2 || fi.shape[1] < 16 || (fi.shape[1] - 16) % 16)
+    qlog::fail("weights", "%s: not a csf fixed plane [G, 16 + 8C]", name.c_str());
+  return {16 * fi.shape[0], (fi.shape[1] - 16) / 8};
+}
+
+std::vector<uint8_t> Weights::csf_plane(const std::string& name, uint64_t* read) const {
+  const std::string pre = csf_pre(name);
+  const auto d = csf_dims(name);
+  const auto& fi = info(pre + ".nvfp4_csf_fixed");
+  auto fx = raw(pre + ".nvfp4_csf_fixed");
+  auto ex = raw(pre + ".nvfp4_csf_exceptions");
+  if (read) *read += fx.size() + ex.size();
+  auto dec = csf_expand(name, fx.data(), fi.shape[0], fi.shape[1], reinterpret_cast<const uint32_t*>(ex.data()),
+                        int64_t(ex.size() / 4));
+  if (int64_t(dec.size()) != d[0] * d[1]) qlog::fail("weights", "%s: csf plane size", name.c_str());
+  return dec;
+}
+
+std::vector<Weights::Extent> Weights::extents(const std::string& name) const {
+  const auto& ti = info(name);
+  if (is_csf(ti.tp)) {
+    const auto d = csf_dims(name);
+    return rule_extents(name, ti.tp.substr(4), d, uint64_t(d[0] * d[1]), 1, rank_, world_);
+  }
+  return rule_extents(name, ti.tp, ti.shape, ti.nbytes, dtype_size(ti.dtype), rank_, world_);
+}
+
+std::vector<int64_t> Weights::local_shape(const std::string& name) const {
+  const auto& ti = info(name);
+  if (is_csf(ti.tp)) return rule_shape(name, ti.tp.substr(4), csf_dims(name), rank_, world_);
+  return rule_shape(name, ti.tp, ti.shape, rank_, world_);
 }
 
 uint64_t Weights::local_bytes(const std::string& name) const {
@@ -201,8 +287,9 @@ struct Unit {
   int fd;
   uint64_t off, len;  // absolute file span
   uint8_t* direct;    // destination of the whole span, or null
-  uint8_t* base;      // slice destination (scatter)
+  uint8_t* base;      // slice destination (scatter; csf: the job's dst)
   std::vector<Weights::Extent> ex;  // scatter: src relative to the span start, dst relative to base
+  const std::string* csf = nullptr;  // a csf job: its tensor name (the pair read whole and decoded, then split)
 };
 void pread_full(int fd, uint8_t* dst, uint64_t len, uint64_t off, const std::string& file) {
   for (uint64_t done = 0; done < len;) {
@@ -218,6 +305,11 @@ uint64_t Weights::read_many(const std::vector<Job>& jobs) const {
   std::vector<const std::string*> ufile;
   for (auto& j : jobs) {
     const auto& ti = info(j.name);
+    if (is_csf(ti.tp)) {
+      units.push_back({-1, 0, 0, nullptr, static_cast<uint8_t*>(j.dst), {}, &j.name});
+      ufile.push_back(&ti.file);
+      continue;
+    }
     const int fd = fds_.at(ti.file);
     auto ex = extents(j.name);
     std::sort(ex.begin(), ex.end(), [](auto& a, auto& b) { return a.src < b.src; });
@@ -254,6 +346,13 @@ uint64_t Weights::read_many(const std::vector<Job>& jobs) const {
     std::vector<uint8_t> buf;
     for (size_t i; (i = next.fetch_add(1)) < units.size();) {
       const Unit& u = units[i];
+      if (u.csf) {
+        uint64_t n = 0;
+        const auto dec = csf_plane(*u.csf, &n);
+        for (auto& x : extents(*u.csf)) std::memcpy(u.base + x.dst, dec.data() + x.src, x.len);
+        bytes += n;
+        continue;
+      }
       if (u.direct) {
         pread_full(u.fd, u.direct, u.len, u.off, *ufile[i]);
       } else {

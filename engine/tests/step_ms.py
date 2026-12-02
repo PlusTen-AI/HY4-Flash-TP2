@@ -14,7 +14,7 @@ import statistics
 import sys
 import time
 
-PATCHES = ["step_graph", "attn_side", "shared_side", "engram_early", "route_side", "kva_side"]
+PATCHES = ["step_graph", "attn_side", "shared_side", "engram_early", "route_side"]
 ap = argparse.ArgumentParser()
 ap.add_argument("--ctx", type=int, default=8192)
 ap.add_argument("--rows", default="1,6")

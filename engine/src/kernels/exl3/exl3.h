@@ -2,7 +2,7 @@
 //
 //   xh = fp16( H128(fp32(x) · fp32(suh)) · 0.088388347648 )      per 128-block of k (tools/ref/exl3_ref.py rotate_in)
 //   y  = H128( xh @ W' ) · 0.088388347648 · fp32(svh)              per 128-block of n, fp32
-// W' (fp16, [in, out]) is decoded from the trellis in registers (exl3_dq.cuh lane_frag); the MMA is
+// W' (fp16, [in, out]) is decoded from the trellis in registers (kernels/expert/fmt_exl3.cuh lane_frag); the MMA is
 // mma.m16n8k16 f16 × f16 → f32. Butterflies: fp32, strides 1, 2, … 64 ascending (the reference's order).
 //
 // Numerics contract (batch invariance, bitwise): a row's output depends only on that row and the shape. The k tiles
@@ -92,7 +92,7 @@ bool exl3_linear_acc_bf16(const Exl3Mat& w, const bf16* x, int M, int ldx, float
 // The MMA operand xh [M, in] fp16 (row stride in), as every path computes it
 void exl3_rotate(const Exl3Mat& w, const bf16* x, int M, int ldx, half* xh, cudaStream_t s);
 void exl3_rotate(const Exl3Mat& w, const float* x, int M, int ldx, half* xh, cudaStream_t s);
-// W' [in, out] fp16 row-major (tests). how: 0 lane_frag (the GEMMs' decode), 1 state<K>, 2 dq4<K> / dq2x2<7> (exl3_dq.cuh)
+// W' [in, out] fp16 row-major (tests). how: 0 lane_frag (the GEMMs' decode), 1 state<K>, 2 dq4<K> / dq2x2<7> (fmt_exl3.cuh)
 void exl3_reconstruct(const Exl3Mat& w, half* wp, cudaStream_t s, int how = 0);
 
 // Shared-memory opt-ins for every kernel instantiation; call once before any graph capture (calls do it lazily too)

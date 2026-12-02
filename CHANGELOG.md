@@ -2,6 +2,18 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.0 — 2026-12-02
+- the step on the common frame (core/program, stage, spec, lanes): `engine/src/model/layer.cc` holds an op table per layer kind; the frame runs decode as a program (side streams, the L2 prefetch windows, CUDA graphs in parts), prefill lanes with the sequence-parallel residual, the DFly2 rounds (core/spec) and the drafter's side stream and graphs; Hy4's hand wiring (its forward and lane loops, graph cache, side forks, round loop) is gone. The side-stream patches (P754–P757, P759) are op gates, P201 / P531 the frame's graph cache, P383 its graph cuts, P350 its prefetch windows (`HY4_L2PF` unchanged), P260 / P261 its lanes; the KV cache and prefix checkpoints stay Hy4's; the Engram lookups and their all-reduce stay at the layer's start in decode
+- P758 `kva_side` retired: the q_a ‖ kv_a pair (P1305 at 1–16 rows, P1311 at 17–128) takes every decode row first, so it never ran — one op `attn.qkva`; `HY4_PATCHES` naming it is an unknown-patch error; 84 patches, 79 on (P759 below)
+- the EXL3 format code (trellis decode, f16 MMA, Hadamard rotation, expert tiles) in the common expert library (`engine/src/kernels/expert/fmt_exl3.cuh`) and iHC in the mhc library (`ihc_lib`, Hy4's shape as a policy) — the same instructions as 1.1.0's kernels, the same bits
+- the common layer: the weights loader's rules as functions (the same slices); P900 `tune` (new, on; Hy4's table has no rows — none of its calls takes a library family the table covers); P773 `lin_pdl_async` (new, off)
+- fix (common communication): an all-gather over NCCL or the ring (P076 `rdma_gather` off, or more than two nodes) grew its scratch by free + malloc while a captured CUDA graph still held the old buffer, so replaying that graph wrote freed memory; a grown scratch is now a new buffer and the old one stays until close. The default path (P076 on, two nodes) uses no scratch: unchanged
+- the same output: patch_check's golden stages are bitwise 1.1.0's (15 of 15); a server session passed (smoke, tools, thinking, prefix reuse, DFly2 drafts)
+- P759 `dec_side` off by default: on the frame its side placement (IndexPool projection, SWA ring store) cost 0.7–1.2 ms a verify step instead of saving 0.3–0.7; off, the same kernels on the main stream — same bits
+- speed (old hand-wired 1.1.0 → 1.2.0, TP2, 8K, one hold each): verify widths 1–6 rows, 1 sequence 27.58 / 31.90 / 35.18 / 37.53 / 40.48 / 42.92 → 27.73 / 32.03 / 35.01 / 37.90 / 40.65 / 43.05 ms, 4 sequences 40.32 / 51.31 / 61.99 / 69.40 / 78.51 / 82.66 → 40.48 / 51.26 / 61.99 / 69.81 / 78.06 / 82.86 ms (within noise); draft rounds c=1 49.96 → 49.79 ms, c=4 97.98 → 95.60 ms (−2.4 %); prefill 8192-row lanes 2944.2 → 2937.6 ms
+- tools: patch_screen also measures verify steps at 128K (W4), 8192-row chunks at 128K (W5) and drafting rounds of 1 / 4 sequences (W6); `tools/tp2.sh` removes a stopped build's or run's containers on both nodes; step_prof's group profile (`--steps`, `--verify`, `--prefill-at`, `--nsys`)
+- image `hy4-plus:d26bb85e` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.1.0 — 2026-12-02
 - kernels moved into the common layer's library (`engine/src/kernels/`: moe_common, latent, idxsel): one skeleton per family with this engine's policies (accumulation order, rounding, split rules) as constants — the same kernels and the same bits; each family was compared bit for bit with the old kernel on random inputs and timed (no slowdown)
 - the same output: patch_check's golden stages are bitwise 1.0.0's (15 of 15)

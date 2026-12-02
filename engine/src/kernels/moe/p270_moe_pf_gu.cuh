@@ -43,9 +43,9 @@ __device__ __forceinline__ void gu_fin(float (&g)[4], float (&u)[4], int lane, c
   fwht_f(g, lane);
   fwht_f(u, lane);
   float sg[4], su[4], sd[4], a[4];
-  ld4(svg + 4 * lane, sg);
-  ld4(svu + 4 * lane, su);
-  ld4(sud + 4 * lane, sd);
+  load4(svg + 4 * lane, sg);
+  load4(svu + 4 * lane, su);
+  load4(sud + 4 * lane, sd);
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     const float gg = fminf(bf16r(__fmul_rn(__fmul_rn(g[j], kHad), sg[j])), kSwigluLimit);
@@ -73,7 +73,7 @@ __device__ __forceinline__ uint2 rot_raw(uint2 xr, uint2 sr, int lane) {
 }
 
 // NM = active 16-row m tiles of the item (compile-time: no per-MMA guards, no divergence wrappers around the MMAs);
-// K2 = the expert tile format (moe_tile.cuh)
+// K2 = the expert tile format (kernels/expert/fmt_exl3.cuh Tile)
 template <int K2, bool IL, int NM>
 __device__ __forceinline__ void run(const ExpArgs& a, const int4 it, unsigned char* smem, const int* rows,
                                     const int* xo) {
@@ -138,8 +138,8 @@ __device__ __forceinline__ void run(const ExpArgs& a, const int4 it, unsigned ch
           if (m < NM) {
             uint32_t af[4];
             ldsm4(af, A0 + (mat * kRows + m * 16 + (lane & 15)) * kAS + i * 16 + (lane >> 4) * 8);
-            mma16816(acc[m][mat][0], af, b0);
-            mma16816(acc[m][mat][1], af, b1);
+            exl3::mma(acc[m][mat][0], af, b0);
+            exl3::mma(acc[m][mat][1], af, b1);
           }
       }
       if (more) {
