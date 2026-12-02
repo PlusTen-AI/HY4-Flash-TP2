@@ -404,7 +404,7 @@ def patch_section():
             res.append(f"{key} {'=' if eq else 'DIFF'} {r[(False, 't')]:.2f} → {r[(True, 't')]:.2f} ms")
         check("5 " + name, same, " · ".join(res))
 
-    # P184 attn_core_pf: large-M attn_core, one CTA per (row, 32 heads) — section 3's prefill data, section 1c's SWA
+    # P2020 attn_core_pf: large-M attn_core, one CTA per (row, 32 heads) — section 3's prefill data, section 1c's SWA
     def fp(key):
         if key == "DSA part 4096@32K":
             return lambda: core(q32, 0, 32, LD["sink"], listp, E, rwp, sp0, 0, 2, 0, 2)
@@ -417,41 +417,9 @@ def patch_section():
         return lambda: core(qs, 0, 64, LS["sink"], E, krow, rws, ring, RING, 1, 0, 1)
     ab("attn_core_pf", fp, ("DSA part 4096@32K", "DSA final 4096@32K", "DSA final exact_p", "SWA 4096@32K",
                             "SWA 46 rows 64 heads"))
-    # P280 attn_pf2: after P184, two 16-head groups taking turns on the tensor cores — the same shapes
+    # P2021 attn_pf2: after P2020, two 16-head groups taking turns on the tensor cores — the same shapes
     ab("attn_pf2", fp, ("DSA part 4096@32K", "DSA final 4096@32K", "DSA final exact_p", "SWA 4096@32K",
                         "SWA 46 rows 64 heads"))
-
-    # P420 attn_pv16 (with P280): ≤ 16-key tiles skip the P·V k16 step of the padding keys — P280's shapes at 32K
-    # (above) and 4096 rows ending at 4K (lists < 2048, SWA windows from 0) and at 128K
-    def ctx_data(ctx):
-        p0 = ctx - NP
-        fl = (torch.randn(1, ctx, 576, device=dev) * 0.7).to(BF)
-        ps = list(range(p0, ctx))
-        li = torch.stack([dsa_list(p) for p in ps]).to(dev)
-        kr = fl[0, p0:].contiguous()
-        rg = torch.zeros(1, RING, 576, dtype=BF, device=dev)
-        for p in range(max(0, p0 - RING), p0):
-            rg[0, p % RING] = fl[0, p]
-        return dict(full=fl, sp0=split_cache(fl, 0), list=li, rows=dec_rows(ps), krow=kr, ring=rg,
-                    srows=rows_t([(p, 0, 0, p0, ctx - 1) for p in ps]))
-    CD = {"4K": ctx_data(NP), "128K": ctx_data(131072)}
-
-    def fp2(key):
-        if key.endswith("@32K") or key in ("DSA final exact_p", "SWA 46 rows 64 heads"):
-            return fp(key)
-        kind, at = key.rsplit(" ", 1)
-        d = CD[at.split("@")[1]]
-        if kind == "DSA part" or kind == "DSA part exact_p":
-            return lambda: core(q32, 0, 32, LD["sink"], d["list"], E, d["rows"], d["sp0"], 0, 2, 0, 2, xp="exact_p" in kind)
-        if kind == "DSA final":
-            return lambda: core(q32, 0, 32, LD["sink"], d["list"], E, d["rows"], d["full"], 0, 1, 0, 1)
-        return lambda: core(q32, 0, 32, LS["sink"], E, d["krow"], d["srows"], d["ring"], RING, 1, 0, 1)
-    m.set_patch("attn_pf2", True)
-    ab("attn_pv16", fp2, ("DSA part 4096@4K", "DSA part 4096@32K", "DSA part 4096@128K", "DSA part exact_p 4096@128K",
-                          "DSA final 4096@4K", "DSA final 4096@32K", "DSA final 4096@128K", "DSA final exact_p",
-                          "SWA 4096@4K", "SWA 4096@32K", "SWA 46 rows 64 heads"))
-    m.set_patch("attn_pv16", False)
-    del CD
 
     # kv_b 12-bit fit (P013's format: per row a 16-exponent window at the row's top; values below it are exceptions)
     for nm in ("DSA", "SWA"):

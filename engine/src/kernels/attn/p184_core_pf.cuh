@@ -1,4 +1,4 @@
-// p184_core_pf.cuh — P184 attn_core_pf: the large-M attn_core (base: attn.cu k_core<false, XP>, one CTA per (row,
+// p184_core_pf.cuh — P2020 attn_core_pf: the large-M attn_core (base: attn.cu k_core<false, XP>, one CTA per (row,
 // 16-head set)) with one CTA per (row, 32 heads), selected by patch::on(attn_core_pf). Included by attn.cu inside its
 // anonymous namespace (CoreP, the constants, helpers and the fold formulas).
 //

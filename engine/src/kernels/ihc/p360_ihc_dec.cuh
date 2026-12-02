@@ -1,9 +1,9 @@
 // p360_ihc_dec.cuh — the decode-size iHC boundary (T ≤ kMaxT; included by ihc.cu after the base kernels).
-// P360 ihc_pdl: k_stats / k_finish / k_post as programmatic dependents: each lets the next launch start at entry
+// P2411 ihc_pdl: k_stats / k_finish / k_post as programmatic dependents: each lets the next launch start at entry
 //   (griddepcontrol.launch_dependents), loads its constant weights (fn slice, sb, the norm weights), then waits
 //   (griddepcontrol.wait) before it reads its predecessor's outputs — so the statistics' fn loads run under the
 //   all-reduce's network wait and the finish is resident when the statistics end. The base's code otherwise.
-// P361 ihc_norm (with P360): the post-all-reduce RMSNorm folded into the statistics kernel (ihc_pre_norm): every
+// P2412 ihc_norm (with P2411): the post-all-reduce RMSNorm folded into the statistics kernel (ihc_pre_norm): every
 //   slice CTA recomputes its token's row norm of z in k_rmsnorm's order (384 threads' chains, the warp folds, the 12
 //   warp sums in order — emulated by one warp's 12 passes), y = bf16((z · rn) · w) for its own 8 h; the stream-0
 //   slices store y (the sublayer output buffer as rmsnorm wrote it). One launch fewer a boundary.

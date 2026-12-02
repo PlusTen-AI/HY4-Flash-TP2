@@ -43,14 +43,14 @@ struct FArgs {
   void* y;
   int ldx, M, in, out, S, T;  // T = k tiles per group
   long long ks, bs;           // words between k tiles / between 128-column blocks (layout)
-  float* z;                   // P185: the groups' partials [S][M][out] (else unused)
+  float* z;                   // P1301: the groups' partials [S][M][out] (else unused)
 };
 
 __device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;\n" ::: "memory"); }
 __device__ __forceinline__ void pdl_launch() { asm volatile("griddepcontrol.launch_dependents;\n" :::); }
 
-// PDL (P182): wait for the previous kernel after the weight prefetch, let the next one launch after the k loop.
-// NOCL (P185 exl3_nocl): launched without a cluster; CTA (nb, s) stores its group's fp32 partial rows to a.z
+// PDL (P1300): wait for the previous kernel after the weight prefetch, let the next one launch after the k loop.
+// NOCL (P1301 exl3_nocl): launched without a cluster; CTA (nb, s) stores its group's fp32 partial rows to a.z
 // [S][M][out] and finish_kernel (a programmatic dependent) sums them v = G0, v += G1, … and finishes — the same values
 // in the same order as the cluster's sum below, so the same bits. With it at M ≤ 8 (H8: rows 8–15 of the A fragments,
 // a1 / a3, are zeros) only {a0, a2} are kept in shared memory (half) and the kernel is bounded for MB CTAs an SM
@@ -160,8 +160,8 @@ __global__ void __launch_bounds__(kThreads, MB) fused_kernel(FArgs a) {
   if (S > 1) cl.sync();  // keep shared memory alive until every CTA has read it
 }
 
-// P185: row blockIdx.y·4 + warp of column block blockIdx.x: v = G0, v += G1, … (fixed order), then the output transform.
-// P301 exl3_fin (SN = S > 0): the S group loads unrolled (all in flight at once, the same adds in the same order), and
+// P1301: row blockIdx.y·4 + warp of column block blockIdx.x: v = G0, v += G1, … (fixed order), then the output transform.
+// P1303 exl3_fin (SN = S > 0): the S group loads unrolled (all in flight at once, the same adds in the same order), and
 // the next kernel allowed to launch at once (its weight prefetch under this one; it reads our output only after its
 // griddepcontrol.wait, i.e. after this grid completes) — same bits.
 template <int OUT, int SN = 0>
@@ -244,8 +244,8 @@ __global__ void __launch_bounds__(256) reconstruct_kernel(const uint32_t* t, hal
 }  // namespace hy4
 
 #include "kernels/exl3/exl3_tiled.cuh"  // tiled large-M kernel (tiled::launch), same chain
-#include "kernels/exl3/p320_pf.cuh"     // P320 exl3_pf (pf::run), same chain
-#include "kernels/exl3/p510_pf2.cuh"    // P510 exl3_pf2 (pf2::run), 64-k chains summed in fp32 (prefill rule)
+#include "kernels/exl3/p320_pf.cuh"     // P1304 exl3_pf (pf::run), same chain
+#include "kernels/exl3/p510_pf2.cuh"    // P1308 exl3_pf2 (pf2::run), 64-k chains summed in fp32 (prefill rule)
 
 namespace hy4 {
 namespace {
@@ -255,12 +255,12 @@ void check(const Exl3Mat& w) {
     qlog::fail("exl3", "unsupported shape %d→%d K %d", w.in, w.out, w.K);
 }
 
-// P185: the fused path at M ≤ kNoclRows of a split shape sums its groups by finish_kernel (no cluster), in ws; at
+// P1301: the fused path at M ≤ kNoclRows of a split shape sums its groups by finish_kernel (no cluster), in ws; at
 // M ≤ 8 the H8 kernel, bounded for kNoclCtas CTAs an SM (registers: K 8 ≤ 40, K 4 / 6 ≤ 48 — 40 spills K 6)
 constexpr int kNoclRows = kExl3Fused;
 template <int K>
 constexpr int kNoclCtas = K == 8 ? 6 : 5;
-constexpr int kDeepPf = 24, kDeepCtas = 48;  // P300 (one CTA an SM)
+constexpr int kDeepPf = 24, kDeepCtas = 48;  // P1302 (one CTA an SM)
 size_t nocl_bytes(const Exl3Mat& w, int M) {
   const int S = exl3_split(w.in, w.out);
   return S > 1 && M <= kNoclRows ? size_t(S) * M * w.out * sizeof(float) : 0;
@@ -269,10 +269,10 @@ size_t nocl_bytes(const Exl3Mat& w, int M) {
 }  // namespace
 }  // namespace hy4
 
-#include "kernels/exl3/p400_pair.cuh"  // P400 exl3_pair, P401 exl3_epi (p400::), same chain
-#include "kernels/exl3/p470_w2.cuh"    // P470 exl3_w2 (w2::), same chain
-#include "kernels/exl3/p540_mid.cuh"   // P540 exl3_mid (mid::), same chain
-#include "kernels/exl3/p543_fr.cuh"    // P543 / P544 (fr::): P540's mid kernel with the rotation in its prologue
+#include "kernels/exl3/p400_pair.cuh"  // P1305 exl3_pair, P1306 exl3_epi (p400::), same chain
+#include "kernels/exl3/p470_w2.cuh"    // P1307 exl3_w2 (w2::), same chain
+#include "kernels/exl3/p540_mid.cuh"   // P1309 exl3_mid (mid::), same chain
+#include "kernels/exl3/p543_fr.cuh"    // P1310 / P1311 (fr::): P1309's mid kernel with the rotation in its prologue
 
 namespace hy4 {
 namespace {
@@ -308,10 +308,10 @@ void launch_fused(const Exl3Mat& w, const XT* x, int M, int ldx, void* y, cudaSt
   cfg.numAttrs = na;
   if (nocl) {
     constexpr int PF = K == 8 ? kPf : 8, PF8 = 8, MB = kNoclCtas<K>;  // K 4 / 6: 8 tiles ahead (16 spill K 6)
-    // P300 exl3_deep: a K 7 / 8 grid of ≤ kDeepCtas CTAs (few columns: ≤ 1 an SM) keeps a whole group (≤ 24 tiles) in
+    // P1302 exl3_deep: a K 7 / 8 grid of ≤ kDeepCtas CTAs (few columns: ≤ 1 an SM) keeps a whole group (≤ 24 tiles) in
     // registers, all requested before griddepcontrol.wait — loads only, same bits
     const bool deep = h8 && K >= 7 && T <= kDeepPf && int(cfg.gridDim.x) <= kDeepCtas && patch::on(patch::exl3_deep);
-    // P470 exl3_w2: two tiles a warp load (p470_w2.cuh), same chain
+    // P1307 exl3_w2: two tiles a warp load (p470_w2.cuh), same chain
     if (w2::fits<K>(T, M, w.out, deep) && patch::on(patch::exl3_w2)) w2::launch<K, XT>(cfg, a, deep, pdl);
     else if (deep && pdl) CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, true, true, kDeepPf, true, 2>, a));
     else if (deep) CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, false, true, kDeepPf, true, 2>, a));
@@ -352,7 +352,7 @@ void rotate(const Exl3Mat& w, const XT* x, int M, int ldx, half* xh, cudaStream_
 }  // namespace
 }  // namespace hy4
 
-#include "kernels/exl3/p545_tk.cuh"  // P545 (tk::): the tiled 128-row kernel split by k groups, partials + finish
+#include "kernels/exl3/p545_tk.cuh"  // P1312 (tk::): the tiled 128-row kernel split by k groups, partials + finish
 
 namespace hy4 {
 namespace {
@@ -360,23 +360,23 @@ namespace {
 bool g_dec_step = false;  // exl3_dec_step: every call runs the decode chain's kernels (else M > 64: prefill kernels)
 int g_mid_force = 0;      // exl3_mid_variant (tests)
 
-// P540: the kernel of a decode-step call of 17 … 128 rows (shape and M only; every variant is the decode chain, so the
-// choice changes no bits): 1 mid (p540_mid.cuh: K-split CTAs, row blocks, partials + finish), 2 P320's 64-row
+// P1309: the kernel of a decode-step call of 17 … 128 rows (shape and M only; every variant is the decode chain, so the
+// choice changes no bits): 1 mid (p540_mid.cuh: K-split CTAs, row blocks, partials + finish), 2 P1304's 64-row
 // kernel, 3 the tiled 128-row kernel — the fastest of the three per shape class (test_exl3_mid.py --bench; only
 // out < 4096 may take 1: exl3_ws_bytes sizes its partials by that)
 int mid_variant(const Exl3Mat& w, int M) {
   if (g_mid_force) return g_mid_force == 4 && !tk::fits(w) ? 1 : g_mid_force;
   if (w.out >= 4096) return M > 4 * kExl3Fused && w.out >= 6144 ? 3 : 2;
-  if (w.out <= 1536 && M > 32 && patch::on(patch::exl3_mid_tk) && tk::fits(w)) return 4;  // P545
+  if (w.out <= 1536 && M > 32 && patch::on(patch::exl3_mid_tk) && tk::fits(w)) return 4;  // P1312
   return M > 4 * kExl3Fused && w.out > 1536 ? 2 : 1;
 }
-// P543: the mid kernel's call with the rotation in its prologue (≤ 32 rows, outputs of ≤ 768 or 1536 columns:
+// P1310: the mid kernel's call with the rotation in its prologue (≤ 32 rows, outputs of ≤ 768 or 1536 columns:
 // measured faster there; slower above 32 rows and for q_a / o / dense down)
 bool use_fr(const Exl3Mat& w, int M) {
   return patch::on(patch::exl3_mid_fr) && M <= 32 && (w.out <= 768 || w.out == 1536) &&
          w.in / 16 / exl3_split(w.in, w.out) * 512 <= fr::kMaxSmem;
 }
-// P544: this call of a P400 / P401 entry point runs the mid kernel (17 … 128 rows of a decode-chain call, its shape)
+// P1311: this call of a P1305 / P1306 entry point runs the mid kernel (17 … 128 rows of a decode-chain call, its shape)
 bool mid_ok(const Exl3Mat& w, int M, const void* ws) {
   return ws && M > kNoclRows && M <= mid::kMaxRows && (M <= 4 * kExl3Fused || g_dec_step) &&
          patch::on(patch::exl3_mid) && patch::on(patch::exl3_mid_pair) &&
@@ -391,7 +391,7 @@ void by_k(int K, F f) {  // f(std::integral_constant<int, K>)
   else if (K == 7) f(std::integral_constant<int, 7>{});
   else f(std::integral_constant<int, 8>{});
 }
-// P544 pair (ws: P543 the partials z0, z1; else xf0, xf1, z0, z1); z0 / z1 / S returned for the finish
+// P1311 pair (ws: P1310 the partials z0, z1; else xf0, xf1, z0, z1); z0 / z1 / S returned for the finish
 bool mid_pair(const Exl3Mat& a, const Exl3Mat& b, const bf16* x, int M, int ldx, void* ws, float*& z0, float*& z1,
               int& S, cudaStream_t st) {
   if (!mid_ok(a, M, ws) || !mid_ok(b, M, ws) || a.in != b.in || a.K != b.K ||
@@ -410,7 +410,7 @@ bool mid_pair(const Exl3Mat& a, const Exl3Mat& b, const bf16* x, int M, int ldx,
   uint32_t* f0 = reinterpret_cast<uint32_t*>(p);
   uint32_t* f1 = reinterpret_cast<uint32_t*>(p + mid::xf_bytes(a, M));
   z0 = reinterpret_cast<float*>(p + mid::xf_bytes(a, M) + mid::xf_bytes(b, M)), z1 = z0 + size_t(S) * M * a.out;
-  if (mid_variant(a, M) == 4 && mid_variant(b, M) == 4) {  // P545 pair: xh0, xh1, z0, z1
+  if (mid_variant(a, M) == 4 && mid_variant(b, M) == 4) {  // P1312 pair: xh0, xh1, z0, z1
     const tk::KArgs k0 = tk::prep(a, reinterpret_cast<half*>(f0), M, z0), k1 = tk::prep(b, reinterpret_cast<half*>(f1), M, z1);
     by_k(a.K, [&](auto k) { tk::launch2<decltype(k)::value>(a, b, x, ldx, k0, k1, st); });
     return true;
@@ -422,7 +422,7 @@ bool mid_pair(const Exl3Mat& a, const Exl3Mat& b, const bf16* x, int M, int ldx,
   by_k(a.K, [&](auto k) { mid::launch<decltype(k)::value, bf16>(r0, m0, &r1, &m1, st); });
   return true;
 }
-// P544 single (the _round / _acc_bf16 entry points): the GEMM of a mid-kernel call, partials returned for fin1
+// P1311 single (the _round / _acc_bf16 entry points): the GEMM of a mid-kernel call, partials returned for fin1
 bool mid_one(const Exl3Mat& w, const bf16* x, int M, int ldx, void* ws, FArgs& f, cudaStream_t st) {
   if (!mid_ok(w, M, ws)) return false;
   check(w);
@@ -432,7 +432,7 @@ bool mid_one(const Exl3Mat& w, const bf16* x, int M, int ldx, void* ws, FArgs& f
     f = fr::fargs(a);
     return true;
   }
-  if (mid_variant(w, M) == 4) {  // P545
+  if (mid_variant(w, M) == 4) {  // P1312
     tk::KArgs a;
     by_k(w.K, [&](auto k) { a = tk::run_gemm<decltype(k)::value, bf16>(w, x, M, ldx, st, ws); });
     f = FArgs{};
@@ -452,19 +452,19 @@ bool mid_one(const Exl3Mat& w, const bf16* x, int M, int ldx, void* ws, FArgs& f
 template <int K, class XT, int OUT>
 void run_k(const Exl3Mat& w, const XT* x, int M, int ldx, void* y, cudaStream_t st, void* ws) {
   if (ws && M > 4 * kExl3Fused && !g_dec_step) {
-    if (patch::on(patch::exl3_pf2) && pf2::takes(w)) {  // P510 (wide shapes): 64-k chains summed in fp32 (p510_pf2.cuh)
+    if (patch::on(patch::exl3_pf2) && pf2::takes(w)) {  // P1308 (wide shapes): 64-k chains summed in fp32 (p510_pf2.cuh)
       pf2::run<K, XT, OUT>(w, x, M, ldx, y, st, ws);
       return;
     }
-    if (patch::on(patch::exl3_pf)) {  // P320: 64-row tiles, rotation slabs under the GEMM (p320_pf.cuh), same chain
+    if (patch::on(patch::exl3_pf)) {  // P1304: 64-row tiles, rotation slabs under the GEMM (p320_pf.cuh), same chain
       pf::run<K, XT, OUT>(w, x, M, ldx, y, st, ws);
       return;
     }
     rotate(w, x, M, ldx, static_cast<half*>(ws), st);
     tiled::launch<K, OUT>(w, static_cast<const half*>(ws), M, y, st);
-  } else if (ws && mid::fits(w, M) && patch::on(patch::exl3_mid)) {  // P540 (17 … 128 rows), same chain
+  } else if (ws && mid::fits(w, M) && patch::on(patch::exl3_mid)) {  // P1309 (17 … 128 rows), same chain
     const int v = mid_variant(w, M);
-    if (v == 4 && tk::fits(w)) {  // P545
+    if (v == 4 && tk::fits(w)) {  // P1312
       tk::run<K, XT, OUT>(w, x, M, ldx, y, st, ws);
     } else if (v == 2) {
       pf::run<K, XT, OUT>(w, x, M, ldx, y, st, ws);
@@ -473,7 +473,7 @@ void run_k(const Exl3Mat& w, const XT* x, int M, int ldx, void* y, cudaStream_t 
       tiled::launch<K, OUT>(w, static_cast<const half*>(ws), M, y, st);
     } else {
       const fr::A1 a = use_fr(w, M) ? fr::make(w, x, M, ldx, static_cast<float*>(ws)) : fr::A1{};
-      if (a.mtc) {  // P543
+      if (a.mtc) {  // P1310
         fr::launch1<K, XT>(a, st);
         fr::finish<OUT>(a, y, st);
       } else {
@@ -510,15 +510,13 @@ int exl3_split(int in, int out) {
 
 size_t exl3_ws_bytes(const Exl3Mat& w, int M) {
   const size_t tiled = M > 4 * kExl3Fused ? size_t(M) * w.in * sizeof(half) : 0;
-  // P185's partials at any M ≤ this M; P540's A fragments (M ≤ 128)
-  // (P540's partials only for shapes its table may give the mid kernel (out < 4096) or P545 (out ≤ 8192))
+  // P1301's partials at any M ≤ this M; P1309's A fragments (M ≤ 128)
+  // (P1309's partials only for shapes its table may give the mid kernel (out < 4096) or P1312 (out ≤ 8192))
   return std::max({tiled, nocl_bytes(w, std::min(M, kNoclRows)), mid::ws_bytes(w, M, w.out <= 8192 || g_mid_force)});
 }
 
 void exl3_dec_step(bool on) { g_dec_step = on; }
 void exl3_mid_variant(int v) { g_mid_force = v; }
-static Exl3Hook g_hook = nullptr;  // (P590)
-void exl3_set_hook(Exl3Hook h) { g_hook = h; }
 
 void exl3_linear(const Exl3Mat& w, const bf16* x, int M, int ldx, float* y, cudaStream_t s, void* ws) {
   run<bf16, kF32>(w, x, M, ldx, y, s, ws);
@@ -527,7 +525,6 @@ void exl3_linear(const Exl3Mat& w, const float* x, int M, int ldx, float* y, cud
   run<float, kF32>(w, x, M, ldx, y, s, ws);
 }
 void exl3_linear(const Exl3Mat& w, const bf16* x, int M, int ldx, bf16* y, cudaStream_t s, void* ws) {
-  if (g_hook && g_hook(w, x, M, ldx, y, s)) return;  // (P590 draft_bf16: a bf16 twin)
   run<bf16, kBF16>(w, x, M, ldx, y, s, ws);
 }
 void exl3_linear(const Exl3Mat& w, const float* x, int M, int ldx, bf16* y, cudaStream_t s, void* ws) {
@@ -562,19 +559,19 @@ void exl3_reconstruct(const Exl3Mat& w, half* wp, cudaStream_t s, int how) {
 }
 
 size_t exl3_ws_bytes2(const Exl3Mat& a, const Exl3Mat& b, int M) {
-  const int m = std::min(M, mid::kMaxRows);  // P544's pair partials at 17 … 128 rows
+  const int m = std::min(M, mid::kMaxRows);  // P1311's pair partials at 17 … 128 rows
   const size_t pair = M > kNoclRows ? mid::xf_bytes(a, m) + mid::xf_bytes(b, m) +
                                           size_t(exl3_split(a.in, a.out)) * m * (a.out + b.out) * sizeof(float)
                                     : 0;
   return std::max(pair, nocl_bytes(a, std::min(M, kNoclRows)) + nocl_bytes(b, std::min(M, kNoclRows)));
 }
 
-// P400 / P401 (p400_pair.cuh): false = not taken, nothing launched
+// P1305 / P1306 (p400_pair.cuh): false = not taken, nothing launched
 bool exl3_linear2(const Exl3Mat& a, const Exl3Mat& b, const bf16* x, int M, int ldx, bf16* ya, bf16* yb,
                   cudaStream_t s, void* ws) {
   float *q0, *q1;
   int S0;
-  if (mid_pair(a, b, x, M, ldx, ws, q0, q1, S0, s)) {  // P544
+  if (mid_pair(a, b, x, M, ldx, ws, q0, q1, S0, s)) {  // P1311
     p400::finish2<false>(p400::F2{q0, q1, a.svh, b.svh, ya, yb, M, a.out, b.out, a.out / 128}, S0,
                          a.out / 128 + b.out / 128, s);
     return true;
@@ -585,7 +582,7 @@ bool exl3_linear2(const Exl3Mat& a, const Exl3Mat& b, const bf16* x, int M, int 
   check(a), check(b);
   float* z0 = static_cast<float*>(ws);
   float* z1 = z0 + size_t(S) * M * a.out;
-  if (w2::take(a, M, true) && w2::take(b, M, true))  // P470: its CTAs
+  if (w2::take(a, M, true) && w2::take(b, M, true))  // P1307: its CTAs
     w2::launch_pair<8>(p400::args(a, x, M, ldx, z0), p400::args(b, x, M, ldx, z1), M, s);
   else p400::launch2(p400::args(a, x, M, ldx, z0), p400::args(b, x, M, ldx, z1), M, s);
   p400::finish2<false>(p400::F2{z0, z1, a.svh, b.svh, ya, yb, M, a.out, b.out, a.out / 128}, S,
@@ -596,7 +593,7 @@ bool exl3_linear2_silu(const Exl3Mat& gate, const Exl3Mat& up, const bf16* x, in
                        cudaStream_t s, void* ws) {
   float *q0, *q1;
   int S0;
-  if (gate.out == up.out && mid_pair(gate, up, x, M, ldx, ws, q0, q1, S0, s)) {  // P544
+  if (gate.out == up.out && mid_pair(gate, up, x, M, ldx, ws, q0, q1, S0, s)) {  // P1311
     p400::finish2<true>(p400::F2{q0, q1, gate.svh, up.svh, act, nullptr, M, gate.out, up.out, gate.out / 128}, S0,
                         gate.out / 128, s);
     return true;
@@ -608,7 +605,7 @@ bool exl3_linear2_silu(const Exl3Mat& gate, const Exl3Mat& up, const bf16* x, in
   check(gate), check(up);
   float* z0 = static_cast<float*>(ws);
   float* z1 = z0 + size_t(S) * M * gate.out;
-  if (w2::take(gate, M, true) && w2::take(up, M, true))  // P470: its CTAs
+  if (w2::take(gate, M, true) && w2::take(up, M, true))  // P1307: its CTAs
     w2::launch_pair<8>(p400::args(gate, x, M, ldx, z0), p400::args(up, x, M, ldx, z1), M, s);
   else p400::launch2(p400::args(gate, x, M, ldx, z0), p400::args(up, x, M, ldx, z1), M, s);
   p400::finish2<true>(p400::F2{z0, z1, gate.svh, up.svh, act, nullptr, M, gate.out, up.out, gate.out / 128}, S,
@@ -617,14 +614,14 @@ bool exl3_linear2_silu(const Exl3Mat& gate, const Exl3Mat& up, const bf16* x, in
 }
 bool exl3_linear_round(const Exl3Mat& w, const bf16* x, int M, int ldx, float* y, cudaStream_t s, void* ws) {
   FArgs f;
-  if (mid_one(w, x, M, ldx, ws, f, s)) {  // P544
+  if (mid_one(w, x, M, ldx, ws, f, s)) {  // P1311
     p400::finish1<0>(f, y, nullptr, s);
     return true;
   }
   if (!patch::on(patch::exl3_epi) || !p400::fits(w, M, ws)) return false;
   check(w);
   const FArgs a = p400::args(w, x, M, ldx, static_cast<float*>(ws));
-  if (w2::take(w, M)) w2::launch1<8>(a, M, s);  // P470: its CTAs
+  if (w2::take(w, M)) w2::launch1<8>(a, M, s);  // P1307: its CTAs
   else p400::launch1(a, M, s);
   p400::finish1<0>(a, y, nullptr, s);
   return true;
@@ -632,14 +629,14 @@ bool exl3_linear_round(const Exl3Mat& w, const bf16* x, int M, int ldx, float* y
 bool exl3_linear_acc_bf16(const Exl3Mat& w, const bf16* x, int M, int ldx, float* y, bf16* yb, cudaStream_t s,
                           void* ws) {
   FArgs f;
-  if (mid_one(w, x, M, ldx, ws, f, s)) {  // P544
+  if (mid_one(w, x, M, ldx, ws, f, s)) {  // P1311
     p400::finish1<1>(f, y, yb, s);
     return true;
   }
   if (!patch::on(patch::exl3_epi) || !p400::fits(w, M, ws)) return false;
   check(w);
   const FArgs a = p400::args(w, x, M, ldx, static_cast<float*>(ws));
-  if (w2::take(w, M)) w2::launch1<8>(a, M, s);  // P470: its CTAs
+  if (w2::take(w, M)) w2::launch1<8>(a, M, s);  // P1307: its CTAs
   else p400::launch1(a, M, s);
   p400::finish1<1>(a, y, yb, s);
   return true;

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """test_moe_mid.py — kernels/moe at concurrent verify sizes (T = 12 … 128 rows) on one real layer, rank 0, K 4 (or
---model of the 3.5 set), P480 packing (as loaded):
+--model of the 3.5 set), P2712 packing (as loaded):
   bits  T = 1 … 128 × (real ×2, random, one shared 16-expert set), intermediates poisoned: yl of each --patches config
         bitwise vs the base (every MoE patch off) and vs the defaults
   time  router (route call) and the experts call, each one CUDA graph replay, L2 flushed before each, median over
@@ -40,7 +40,7 @@ if a.no_build and ext.stale("moe", SRC):
 m = ext.load("moe", SRC, log=a.log)
 dev = torch.device("cuda")
 E, TOPK, H, LAT, IR = 512, 16, 3072, 1536, 768
-MOE = ["moe_route_topk", "moe_pf_gu", "moe_pf_dncomb", "moe_route_pf", "moe_dec_q", "moe_quad_ld"]
+MOE = ["moe_route_topk", "moe_pf_gu", "moe_route_pf", "moe_dec_q", "moe_quad_ld"]
 from safetensors import safe_open  # noqa: E402
 
 idx = json.load(open(os.path.join(a.model, "model.safetensors.index.json")))["weight_map"]
@@ -60,7 +60,7 @@ X = {(mat, k): torch.stack([get(f"{pre}mlp.experts.{e}.{mat}_proj.{k}") for e in
 k2 = X["gate", "trellis"].shape[-1] // 8
 tgu, td = m.pack(0, X["gate", "trellis"], X["up", "trellis"], X["down", "trellis"])
 tgu, td = m.interleave(tgu, k2), m.interleave(td, k2)
-QW = (m.quad(tgu, k2, 96).to(dev), m.quad(td, k2, 48).to(dev)) if "moe_quad_ld" in a.patches else None  # P550 layout
+QW = (m.quad(tgu, k2, 96).to(dev), m.quad(td, k2, 48).to(dev)) if "moe_quad_ld" in a.patches else None  # P2713 layout
 tgu, td = tgu.to(dev), td.to(dev)
 sl = slice(0, IR)
 m.set_layer(get(pre + "mlp.gate.weight").to(dev).contiguous(),
@@ -105,7 +105,7 @@ def window(T, i, src="real"):
 
 
 def layout(q):
-    """P550 moe_quad_ld is a load-time layout: the layer's quad copy while it is on"""
+    """P2713 moe_quad_ld is a load-time layout: the layer's quad copy while it is on"""
     m.set_w(*(QW if q else (tgu, td)), True, bool(q))
 
 

@@ -1,4 +1,4 @@
-// p270_moe_pf_gu.cuh — P270 moe_pf_gu (included by moe.cu inside its anonymous namespace): prefill gate/up (T > 32)
+// p270_moe_pf_gu.cuh — P2709 moe_pf_gu (included by moe.cu inside its anonymous namespace): prefill gate/up (T > 32)
 // with the input rotation inside the kernel. No k_rot launch and no xh round trip (2 × 6 KB a pair written and read
 // back): each CTA rotates its item's rows itself (rot4's operations, fp16(H128(xl · suh) · 2^-3.5), from the bf16
 // latent in L2) into a shared double buffer, 128-wide k block b + 1 rotated between the MMAs of block b.

@@ -20,7 +20,7 @@ DRAFTER = "dfly"  # the binding's draft_init kind (model/dfly.cc: model.dfly_lay
 # a row (kernels/sample kPenMaxX), the SWA rings hold 512 + logit_rows rows
 VERIFY_ROWS = 64
 
-# P250 prob_draft: a sampling sequence's drafts are drawn from the drafter's own distribution (q), verified whole with
+# P3201 prob_draft: a sampling sequence's drafts are drawn from the drafter's own distribution (q), verified whole with
 # that q; a round's cap cuts only the emitted tokens (model/dfly.cc spec_round)
 PROB_DRAFTS = True
 
@@ -36,9 +36,9 @@ CHAT_THINKING = True
 
 
 def draft_args(S):
-    """draft_init's args from the settings S: P253's gate (decode.gate) and P254's draft head file as the container sees
+    """draft_init's args from the settings S: P803's gate (decode.gate) and P3203's draft head file as the container sees
     it (server/control.py, EXTRA_FILES below: mounts paths.draft_head at /draft/<file> and names it in HY4_DFLY_HEAD;
-    left out when the launcher found none — the engine then reads its default path next to the checkpoint, or P254 is
+    left out when the launcher found none — the engine then reads its default path next to the checkpoint, or P3203 is
     off). S None (tests): {} — the engine's own defaults (gate 0.25, the head next to the checkpoint)."""
     import os
     if S is None:
@@ -83,7 +83,7 @@ SHARED = {"ngram_embedding.safetensors": (64680645120, "879a78da57fffaf3b2f87aba
 NEED_MEM_GIB = 100
 WEIGHT_GLOBS = ("*.safetensors",)
 
-# P254 draft_head's file: an EXL3 K4 copy of tencent/Hy4-flash's lm_head (drafts only) — repo, commit, file, bytes,
+# P3203 draft_head's file: an EXL3 K4 copy of tencent/Hy4-flash's lm_head (drafts only) — repo, commit, file, bytes,
 # sha256; downloaded next to the checkpoint (server/control.py), mounted read-only for the engine
 DRAFT_HEAD = ("0xBakeer/TandemLLM-Hy4-flash-DFly2-B6-EXL3-3.0", "67e4c39f2db91f3d48f3b3c3e0036b6b3d52819e",
               "draft-head-lm_head-k4.safetensors", 185846172,

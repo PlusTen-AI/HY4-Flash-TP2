@@ -365,7 +365,7 @@ size_t kv_pool_init(double reserve_gib, double max_gib, bool warm) {
 }
 
 // iface 1 draft_init(kind, args) → facts: the DFly2 drafter (model.dfly_layers.*) on every rank. args (server/model.py
-// draft_args): "gate" (P253's threshold) and "head" (P254's draft head file) — the engine reads them as HY4_DFLY_GATE /
+// draft_args): "gate" (P803's threshold) and "head" (P3203's draft head file) — the engine reads them as HY4_DFLY_GATE /
 // HY4_DFLY_HEAD (a key left out keeps the environment's / the default)
 py::dict draft_init(const std::string& kind, const py::dict& args) {
   if (kind != "dfly") qlog::fail("engine", "draft_init: drafter %s (this engine: dfly)", kind.c_str());

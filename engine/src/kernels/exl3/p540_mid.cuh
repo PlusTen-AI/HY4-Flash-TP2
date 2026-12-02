@@ -1,8 +1,8 @@
-// p540_mid.cuh — P540 exl3_mid (included by exl3.cu after p470_w2.cuh): decode / verify calls of 17 … 128 rows
+// p540_mid.cuh — P1309 exl3_mid (included by exl3.cu after p470_w2.cuh): decode / verify calls of 17 … 128 rows
 // (kNoclRows < M ≤ kMaxRows) with a workspace, in a decode step (exl3_dec_step) or at M ≤ 64. The base runs the fused
 // cluster kernel there: one CTA per (column block, k group, 16-row tile), so every 16 rows stream the whole matrix
 // again from DRAM. exl3.cu's mid_variant picks per shape class and M one of three kernels that all run the decode
-// chain: P320's 64-row kernel, the tiled 128-row kernel, or this one (narrow outputs, where those have few CTAs):
+// chain: P1304's 64-row kernel, the tiled 128-row kernel, or this one (narrow outputs, where those have few CTAs):
 //   1. rot_kernel: xh of the M rows (rows past M up to the 16-row tile: zeros), stored in ws as the fused kernel's
 //      shared A fragments, [k tile][row tile][32 lanes] uint4 (rot128, the same fp16 values);
 //   2. kernel: grid (NB · RB · S), 8 warps; row blocks of ≤ 4 row tiles (≤ 64 rows), more of them for grids of few
@@ -11,10 +11,10 @@
 //      in registers) while the A fragments come through a cp.async ring in shared memory (CK k tiles a stage); per row
 //      tile one fp32 MMA chain from +0 over the k tiles ascending (the same mma.m16n8k16 with the same A and B
 //      registers as the base); each group's fp32 partial rows to ws;
-//   3. P185's finish_kernel (P301 form, a programmatic dependent): v = G0, v += G1, … in order, the output transform.
+//   3. P1301's finish_kernel (P1303 form, a programmatic dependent): v = G0, v += G1, … in order, the output transform.
 // Same chain, same order: same bits as every decode path (exl3.h). (A thread-block cluster sum through distributed
 // shared memory instead of 3 measured 1.3–2× slower for the narrow shapes; the GEMM as a programmatic dependent of the
-// rotation, its CTAs taken early, measured slower too.) PDL (P182 on): rot_kernel is a programmatic dependent (its
+// rotation, its CTAs taken early, measured slower too.) PDL (P1300 on): rot_kernel is a programmatic dependent (its
 // launch under the previous kernel's tail).
 #pragma once
 
@@ -42,7 +42,7 @@ constexpr int kSmem = ST * CK * MTX * 32 * 16;  // the A ring
 
 // CTA x = ((nb · RB) + rb) · S + s: column block nb, row block rb (row tiles rb · mtc …), k group s; the row blocks of
 // a column block run side by side (their weight reads after the first hit L2). Each CTA stores its group's fp32
-// partial rows to a.z [S][M][out]; P185's finish_kernel sums them v = G0, v += G1, … and finishes.
+// partial rows to a.z [S][M][out]; P1301's finish_kernel sums them v = G0, v += G1, … and finishes.
 template <int K, int PF>
 __device__ __forceinline__ void cta(const MArgs& a, int bx) {
   static_assert(PF % CK == 0, "chunks align with the prefetch window");
@@ -134,7 +134,7 @@ template <int K>
 __global__ void __launch_bounds__(NTH, MB) k1(MArgs a) {
   cta<K, PF>(a, int(blockIdx.x));
 }
-// P544 pairs: matrix 0's CTAs, then matrix 1's
+// P1311 pairs: matrix 0's CTAs, then matrix 1's
 template <int K>
 __global__ void __launch_bounds__(NTH, MB) k2(MArgs a0, MArgs a1, int n0) {
   if (int(blockIdx.x) < n0) cta<K, PF>(a0, int(blockIdx.x));
@@ -232,7 +232,7 @@ void run(const Exl3Mat& w, const XT* x, int M, int ldx, void* y, cudaStream_t st
   launch<K, XT>(r, a, nullptr, nullptr, st);
   const int S = a.S;
   float* zp = a.z;
-  cudaLaunchConfig_t f = {};  // P185's finish (P301 form), a programmatic dependent
+  cudaLaunchConfig_t f = {};  // P1301's finish (P1303 form), a programmatic dependent
   f.gridDim = dim3(w.out / 128, cdiv(M, 4));
   f.blockDim = dim3(128);
   f.stream = st;

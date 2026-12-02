@@ -1,19 +1,19 @@
-// p550_moe_quad_ld.cuh — P550 moe_quad_ld (included by moe.cu inside its anonymous namespace, after p410 / p270):
-// routed experts packed as tile quads, one 16-byte load a lane where P480 makes two 8-byte ones.
-// Why: a warp request of P480's pair is 256 B at K 4 but 224 B at K 3.5 / 192 B at K 3, and GB10's read rate follows
+// p550_moe_quad_ld.cuh — P2713 moe_quad_ld (included by moe.cu inside its anonymous namespace, after p410 / p270):
+// routed experts packed as tile quads, one 16-byte load a lane where P2712 makes two 8-byte ones.
+// Why: a warp request of P2712's pair is 256 B at K 4 but 224 B at K 3.5 / 192 B at K 3, and GB10's read rate follows
 // the requests, not the bytes (single GPU stream microbenchmark, 16 warps an SM: 224 B requests 202 GB/s whatever the
 // depth 4 … 16, 448 B 230, 256 B 226, 512 B 233) — K 3.5 experts took K 4's µs for 12 % fewer bytes.
-// Layout (moe_quad_pack, at load, from P480's interleaved pairs): tgu and td are both [kt][48 pairs][2W] (tgu pair j =
+// Layout (moe_quad_pack, at load, from P2712's interleaved pairs): tgu and td are both [kt][48 pairs][2W] (tgu pair j =
 // gate | up of column tile j, td pair j = down tiles 2j, 2j + 1); a quad = pair j at k tiles 2r and 2r + 1:
 //   quad (r, j) at (48 r + j)·4W words, word 4i + 2 kl + m = word i of tile m at k tile 2r + kl
 // so lane L's 16 bytes at quad + 4·word(L) are its words of both tiles at both k tiles: a warp request is 448 B (K 3.5),
 // 512 B (K 4), 384 B (K 3).
-// Kernels: copies of the paths' kernels with only the weight loads changed (two k tiles a load; P270's ring loads a quad
-// at odd steps, when both its slots are consumed) — P410's queue (gu_unit, dn_unit, k_dq, rotation units, k_prep with a
+// Kernels: copies of the paths' kernels with only the weight loads changed (two k tiles a load; P2709's ring loads a quad
+// at odd steps, when both its slots are consumed) — P2711's queue (gu_unit, dn_unit, k_dq, rotation units, k_prep with a
 // multi-chunk plan; its own counters sized for 128 rows) for every T ≤ 128 (T = 1 too: the layout is the model's),
-// P270's gate/up and k_dn_pf for T > 128 (then k_comb). Measured: P270's gate/up on quads is ~14 % slower than on pairs
+// P2709's gate/up and k_dn_pf for T > 128 (then k_comb). Measured: P2709's gate/up on quads is ~14 % slower than on pairs
 // at 48 … 128 rows (8-byte loads from quads ~4 %), hence the queue there; at ≥ 1024 rows it is level / faster. K 4 is
-// not packed (model.cc). The same words reach Tile<K2>::dec in the same chains and epilogues: same bits as P410 / P270 /
+// not packed (model.cc). The same words reach Tile<K2>::dec in the same chains and epilogues: same bits as P2711 / P2709 /
 // k_dn_pf / k_comb, which are bitwise the base's.
 #pragma once
 
@@ -38,9 +38,9 @@ struct Quad {
 };
 static_assert(kNtGU == 48 && kNtD / 2 == 48 && kKtGU % 2 == 0 && kKtD % 2 == 0, "48 pairs a k tile row");
 
-// ---- T ≤ 128: P410's queue ----------------------------------------------------------------------------------------
-// P410 up to kTMax rows (its 16-row items; its own counters and fp32 scratch, sized for 128 rows: MoeScratch q_c, q_s):
-// at 33 … 128 rows the experts carry ~2 … 5 rows each, decode work — P270's 64-row CTAs read the same bytes slower
+// ---- T ≤ 128: P2711's queue ----------------------------------------------------------------------------------------
+// P2711 up to kTMax rows (its 16-row items; its own counters and fp32 scratch, sized for 128 rows: MoeScratch q_c, q_s):
+// at 33 … 128 rows the experts carry ~2 … 5 rows each, decode work — P2709's 64-row CTAs read the same bytes slower
 constexpr int kTMax = 128;
 constexpr int kPMax = kTMax * kTopK;                    // 2048 pairs
 constexpr int kItemsMax = kPMax / kRowsDec + kExperts;  // ≥ items (moe_experts' bound)
@@ -366,7 +366,7 @@ void run_dec(const Args& A, cudaStream_t s) {
   CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_dq<K2>, A));
 }
 
-// ---- T > 32: P270's gate/up, k_dn_pf -------------------------------------------------------------------------------
+// ---- T > 32: P2709's gate/up, k_dn_pf -------------------------------------------------------------------------------
 // p270::run<K2, true, NM> with quad loads: the 8-slot ring refilled a quad at odd steps (slots i − 1, i both consumed)
 template <int K2, int NM>
 __device__ __forceinline__ void gu_run(const ExpArgs& a, const int4 it, unsigned char* smem, const int* rows,

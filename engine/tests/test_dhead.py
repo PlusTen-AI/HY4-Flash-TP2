@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """test_dhead.py — kernels/dhead on one GPU:
-1. P395 dhead_groups / dhead_gfinish (the correction gate / up: hidden-half groups of the 5 steps ahead, each step its
+1. P3207 dhead_groups / dhead_gfinish (the correction gate / up: hidden-half groups of the 5 steps ahead, each step its
    embedding-half groups + the finish) == exl3_linear's bf16 output bitwise, real hidden_correction tensors (rank-0
    slices), B = 1, 2, 3; µs a step (--bench, GPU lock): exl3_linear gate + up vs the step part, and the ahead part
-2. P394 argpart + pick (two vocabulary halves, as two ranks) == torch.argmax on rows with ties across the halves,
+2. P3206 argpart + pick (two vocabulary halves, as two ranks) == torch.argmax on rows with ties across the halves,
    −0 / +0, NaN and all −inf rows
-3. (--bench) P396 proxy: the correction step part / the K4 head after an idle window (a spin kernel, as a collective)
+3. (--bench) P753 proxy: the correction step part / the K4 head after an idle window (a spin kernel, as a collective)
    with and without dhead_l2pf under it — µs
   tools/agent.sh <name> python3 engine/tests/test_dhead.py [--bench]"""
 import argparse
@@ -58,14 +58,14 @@ if a.bench:
         us = [m.bench(hg + hu, X, B, how, 20) for how in (0, 1, 2)]
         print(f"[hpre] B {B} µs (L2 cold): gate + up exl3_linear {us[0]:.1f} · step part (2nd half groups + finish, paired) "
               f"{us[1]:.1f} · ahead part (1st half, {5 * B} rows) {us[2]:.1f}", flush=True)
-if a.bench:  # P396 proxy: work after an idle window (spin) with / without the prefetch under it
+if a.bench:  # P753 proxy: work after an idle window (spin) with / without the prefetch under it
     f = safe_open(os.path.join(a.model, idx[C + "down_proj.trellis"]), "pt", device="cuda")
     hd = [f.get_tensor(C + "down_proj.trellis")[:96].contiguous(), f.get_tensor(C + "down_proj.suh")[:1536].contiguous(),
           f.get_tensor(C + "down_proj.svh")]
     xz = torch.randn(1, 6144, device="cuda").bfloat16()
     for pf in (0, 6, 12):
         r = [m.pfbench(hg + hu + hd, xz, 0, pf, 0, sp, 20) for sp in (30, 50)]
-        print(f"[l2pf] correction step part (P395 gate + up half, finish, down) after a 30 / 50 µs window, prefetch "
+        print(f"[l2pf] correction step part (P3207 gate + up half, finish, down) after a 30 / 50 µs window, prefetch "
               f"{pf} MiB: {r[0]:.1f} / {r[1]:.1f} µs", flush=True)
     hk = safe_open("/models/Hy4-flash-draft-head-EXL3/draft-head-lm_head-k4.safetensors", "pt", device="cuda")
     head = [hk.get_tensor("lm_head.trellis")[:, :3776].contiguous(), hk.get_tensor("lm_head.suh"),
@@ -75,7 +75,7 @@ if a.bench:  # P396 proxy: work after an idle window (spin) with / without the p
         r = [m.pfbench(head, xh, 1, pf, ncb, sp, 10) for sp in (15, 30)]
         print(f"[l2pf] K4 head after a 15 / 30 µs window, prefetch {pf} MiB (first {ncb or 'all'} column blocks): "
               f"{r[0]:.1f} / {r[1]:.1f} µs", flush=True)
-# P394 argmax
+# P3206 argmax
 rows = [torch.randn(120832, device="cuda") for _ in range(6)]
 rows[1][7] = rows[1].max() + 1
 rows[1][60416 + 9] = rows[1][7]              # a tie across the halves → the lower id
@@ -89,5 +89,5 @@ lg = torch.stack(rows)
 got = m.argmax2(lg).tolist()
 want = torch.argmax(lg, 1).tolist()
 bad += got != want
-print(f"[argmax] P394 argpart + pick {got} vs torch.argmax {want}: {'SAME' if got == want else 'DIFFERENT'}")
+print(f"[argmax] P3206 argpart + pick {got} vs torch.argmax {want}: {'SAME' if got == want else 'DIFFERENT'}")
 print(f"[dhead] {'all bitwise / same' if not bad else f'{bad} DIFFERENT'}")

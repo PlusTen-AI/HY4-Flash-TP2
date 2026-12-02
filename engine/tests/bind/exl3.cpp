@@ -195,7 +195,7 @@ std::vector<double> bench_graph(std::vector<torch::Tensor> trs, torch::Tensor su
   return out;
 }
 
-// P400 / P401 (exl3small): the model.cc call sites — the patch's call, else the base sequence (misc kernels).
+// P1305 / P1306 (exl3small): the model.cc call sites — the patch's call, else the base sequence (misc kernels).
 // kind 0: ya, yb = bf16(x @ a), bf16(x @ b) · 1: act = silu_mul(bf16(x @ a), bf16(x @ b)) (u1 / g1 scratch) ·
 // 2: y = f32_round_bf16(x @ a) · 3: y += x @ a, yb = bf16(y)
 struct Grp {

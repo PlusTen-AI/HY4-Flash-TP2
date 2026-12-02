@@ -42,10 +42,10 @@ ap.add_argument("--real", default="/work/results/ref/doc_long.safetensors,/work/
 a = ap.parse_args()
 m = ext.load("moe", ["src/kernels/moe/moe.cu", "src/model/patches.cc"], log=a.log)
 PATCHES = ["moe_route_topk"]
-PF_PATCHES = ["moe_pf_gu", "moe_pf_dncomb"]  # prefill expert patches (section 6)
+PF_PATCHES = ["moe_pf_gu"]  # prefill expert patches (section 6)
 PF_DEFAULT = ["moe_pf_gu"]  # of those, on by default (patches.def): section 6 times base, defaults, defaults + each extra
-PF_EXTRA = [["moe_pf_dncomb"]]
-PF_BITS = PF_PATCHES + ["+".join(PF_PATCHES)]
+PF_EXTRA = []
+PF_BITS = PF_PATCHES + (["+".join(PF_PATCHES)] if len(PF_PATCHES) > 1 else [])
 for p_ in PF_PATCHES:
     m.set_patch(p_, False)
 if a.bench or a.ncu:

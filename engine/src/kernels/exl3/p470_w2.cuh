@@ -1,4 +1,4 @@
-// p470_w2.cuh — P470 exl3_w2 (included by exl3.cu after the base kernels): the P185 H8 path (M ≤ 8, S > 1, ws) with
+// p470_w2.cuh — P1307 exl3_w2 (included by exl3.cu after the base kernels): the P1301 H8 path (M ≤ 8, S > 1, ws) with
 // two adjacent tiles a warp load. The decode stream is bound by the count of warp loads, not bytes (tests/k57_probe.cu,
 // gate_swa loads only: one 224-B / 256-B load a tile (K 7 / 8) 109 / 107 µs, two tiles a load 99 / 104). Each warp of a
 // 4-warp CTA takes tiles 2w, 2w + 1 of the CTA's column block, loads both as one v4 request (2 · 32K B, 4K lanes),
@@ -6,8 +6,8 @@
 // Everything else is the base fused_kernel's NOCL CTA (exl3.cu): the same rotation into the same A fragments, per
 // column one fp32 MMA chain over the group's k16 tiles ascending from +0 with the same operands, the same partial rows
 // in ws, summed by the same finish kernels — only the warp ↔ column placement differs: same bits.
-// Deep (with P300's switch and shape rule): the whole group (≤ 24 tile pairs) requested before griddepcontrol.wait.
-// pair: P400's two-matrix grid (exl3_linear2 / _silu) with these CTAs, finished by P400's fin2 — same bits.
+// Deep (with P1302's switch and shape rule): the whole group (≤ 24 tile pairs) requested before griddepcontrol.wait.
+// pair: P1305's two-matrix grid (exl3_linear2 / _silu) with these CTAs, finished by P1305's fin2 — same bits.
 #pragma once
 
 namespace hy4 {
@@ -97,7 +97,7 @@ template <int K, class XT, bool PDL, int PF, int MB>
 __global__ void __launch_bounds__(kThreads, MB) kernel(FArgs a) {
   cta<K, XT, PDL, PF>(a, int(blockIdx.x));
 }
-// P400's grid: CTAs [0, n0) of matrix a0, the rest of a1 (both PDL dependents of the previous kernel)
+// P1305's grid: CTAs [0, n0) of matrix a0, the rest of a1 (both PDL dependents of the previous kernel)
 template <int K>
 __global__ void __launch_bounds__(kThreads, 8) pair_kernel(FArgs a0, FArgs a1, int n0) {
   if (int(blockIdx.x) < n0) cta<K, bf16, true, kPf>(a0, int(blockIdx.x));
@@ -109,7 +109,7 @@ constexpr int smem(int T, int K) { return T * 256 + kWarps * 2 * 32 * K; }
 // Taken (shape only, all paths give the same bits) at M ≤ 8 within the default 48 KB of shared memory: K 5 / 7
 // always (deep too); K 8 when not deep and ≥ 12 k tiles a group (the 4.0 step's K 8 shapes µs M 1 / 6: q_b 38.1 / 39.1
 // → 36.2 / 36.9, lat_up 24.3 / 24.7 → 23.1 / 23.7, but kv_a / sh_gate deep 13.4 / 14.3 → 14.6 / 15.9, sh_down (6 tiles)
-// 13.3 / 13.9 → 13.7 / 14.4); P400's pairs (no deep there) by the same tile rule. K 6 not (dense ±1 µs, lm_head +2%).
+// 13.3 / 13.9 → 13.7 / 14.4); P1305's pairs (no deep there) by the same tile rule. K 6 not (dense ±1 µs, lm_head +2%).
 template <int K>
 bool fits(int T, int M, int out, bool deep) {
   if (M > 8 || smem(T, K) > 48 * 1024) return false;
@@ -118,7 +118,7 @@ bool fits(int T, int M, int out, bool deep) {
   else return out < 0;  // K 4 / 6: never
 }
 
-// cfg: the base launch (grid, stream, PDL attribute); deep: P300's rule held
+// cfg: the base launch (grid, stream, PDL attribute); deep: P1302's rule held
 template <int K, class XT>
 void launch(cudaLaunchConfig_t cfg, const FArgs& a, bool deep, bool pdl) {
   if constexpr (K == 5 || K == 7 || K == 8) {
@@ -131,7 +131,7 @@ void launch(cudaLaunchConfig_t cfg, const FArgs& a, bool deep, bool pdl) {
   }
 }
 
-// P400 + P470: the pair grid with these CTAs (a0, a1 of the same K; partials as P400's launch2)
+// P1305 + P1307: the pair grid with these CTAs (a0, a1 of the same K; partials as P1305's launch2)
 template <int K>
 void launch_pair(const FArgs& a0, const FArgs& a1, int M, cudaStream_t st) {
   if constexpr (K == 5 || K == 7 || K == 8) {
@@ -150,7 +150,7 @@ void launch_pair(const FArgs& a0, const FArgs& a1, int M, cudaStream_t st) {
   }
 }
 
-// P400 + P470: one matrix as p400::launch1 (PDL, P300's deep rule) with these CTAs
+// P1305 + P1307: one matrix as p400::launch1 (PDL, P1302's deep rule) with these CTAs
 template <int K>
 void launch1(const FArgs& a, int M, cudaStream_t st) {
   cudaLaunchConfig_t c = {};
@@ -164,7 +164,7 @@ void launch1(const FArgs& a, int M, cudaStream_t st) {
   const bool deep = a.T <= kDeepPf && int(c.gridDim.x) <= kDeepCtas && patch::on(patch::exl3_deep);
   launch<K, bf16>(c, a, deep, true);
 }
-// whether P470 takes matrix w at M rows on the P185 partial path: alone (P300's deep rule applies) or in a P400 pair
+// whether P1307 takes matrix w at M rows on the P1301 partial path: alone (P1302's deep rule applies) or in a P1305 pair
 inline bool take(const Exl3Mat& w, int M, bool pair = false) {
   if (!patch::on(patch::exl3_w2)) return false;
   const int S = exl3_split(w.in, w.out), T = w.in / 16 / S;

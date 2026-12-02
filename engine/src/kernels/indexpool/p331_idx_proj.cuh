@@ -1,4 +1,4 @@
-// p331_idx_proj.cuh — P331 idx_proj_pf: the prefill projection (M > 16) with the base's chains (included by
+// p331_idx_proj.cuh — P2115 idx_proj_pf: the prefill projection (M > 16) with the base's chains (included by
 // indexpool.cu inside its anonymous namespace). Per output: Σ_{s<32} (fmaf chain over k ∈ [96s, 96s + 96) from 0), the
 // segment sums added to 0 in order — as k_proj_pf. Block = 32 rows × 144 outputs, 64 threads, thread = 8 rows × 9
 // outputs (n = tn + 16j); k in stages of 32 (3 a segment): the stage's weights converted to fp32 once into shared

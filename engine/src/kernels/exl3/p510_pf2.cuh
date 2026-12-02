@@ -1,4 +1,4 @@
-// p510_pf2.cuh — P510 exl3_pf2 (included by exl3.cu after p320_pf.cuh): the prefill (M > 64) EXL3 linear with its
+// p510_pf2.cuh — P1308 exl3_pf2 (included by exl3.cu after p320_pf.cuh): the prefill (M > 64) EXL3 linear with its
 // own accumulation order (the prefill rule of 11-28: prefill need not match decode's S-group fold):
 //   per output and 64-k piece (FG = 4 k16 tiles, ascending) one MMA chain from +0 (mma.m16n8k16, A = xh by ldmatrix,
 //   B = lane_frag of the trellis — the same operands as every path), the pieces' sums added in order in fp32
@@ -8,10 +8,10 @@
 // A row's bits depend only on that row and the shape: each output is the same instruction sequence on the same
 // operands whatever M, the other rows or the tiling (any M 65 …, any slab cut, any row order give the same row).
 // Work placement (any of it gives the same bits): CTA BM rows × 128 columns, 4 warps of BM rows × 32 columns (a warp
-// decodes its 2 column tiles once a k16 step for all BM rows: BM 128 halves P320's decode per MMA), 2 CTAs an SM,
+// decodes its 2 column tiles once a k16 step for all BM rows: BM 128 halves P1304's decode per MMA), 2 CTAs an SM,
 // k chunks of 64 through a 2-stage (BM 128) / 3-stage (BM 64) cp.async ring, CTAs in groups of GM row blocks;
 // epilogue in 64-row passes through shared memory. BM 64 where the 128-row grid fills the GPU badly (few or
-// ragged waves). The input rotation stays P320's (pf::rot_kernel in row slabs, each a programmatic dependent of the
+// ragged waves). The input rotation stays P1304's (pf::rot_kernel in row slabs, each a programmatic dependent of the
 // previous slab's GEMM).
 // Tiling after ExLlamaV3 quant/exl3_gemm_inner.cuh (MIT, Copyright (c) 2025 Turboderp) and TensorFold exl3_prompt.cuh
 // (Apache-2.0).
@@ -184,7 +184,7 @@ int rows_cta(int M, int out) {
   const double w128 = cdiv(cdiv(M, 128) * nb, slots), w64 = 0.575 * cdiv(cdiv(M, 64) * nb, slots);
   return w64 < w128 ? 64 : 128;
 }
-// Rotation slabs as P320 (shape only): the most, ≤ kMaxSlabs and dividing the row blocks, keeping the wave count
+// Rotation slabs as P1304 (shape only): the most, ≤ kMaxSlabs and dividing the row blocks, keeping the wave count
 int slabs(int M, int nb, int BM) {
   const int mb = cdiv(M, BM), slots = MINB * pf::sms(), waves = cdiv(mb * nb, slots);
   for (int n = kMaxSlabs; n > 1; --n)
@@ -235,9 +235,9 @@ void run_bm(const Exl3Mat& w, const XT* x, int M, int ldx, void* y, cudaStream_t
   }
 }
 
-// The shapes P510 takes (shape only, never M: a shape's prefill rows keep one chain at every chunk size): in and out
-// both ≥ 3072 (attention gate / o_proj, dense FFN) — where it beats P320 with the rotation included; the narrow or
-// short-k shapes (q_a, kv_a, q_b, indexer q, shared expert, latent down / up) expose more rotation here: P320
+// The shapes P1308 takes (shape only, never M: a shape's prefill rows keep one chain at every chunk size): in and out
+// both ≥ 3072 (attention gate / o_proj, dense FFN) — where it beats P1304 with the rotation included; the narrow or
+// short-k shapes (q_a, kv_a, q_b, indexer q, shared expert, latent down / up) expose more rotation here: P1304
 bool takes(const Exl3Mat& w) { return w.in >= 3072 && w.out >= 3072; }
 
 // The call (M > 64, ws = xh [M, in] fp16)

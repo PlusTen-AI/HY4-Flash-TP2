@@ -24,6 +24,7 @@
 // (g >> 6) % nrank, at local index ((g >> 6) / nrank) · 64 + (g & 63). nrank = 1: one rank holds everything.
 #pragma once
 #include "core/common.h"
+#include "kernels/idxsel/idxsel.h"
 
 namespace hy4 {
 
@@ -35,9 +36,7 @@ constexpr int kIdxProjN = kIdxDim + kIdxHeads;  // 144: token key ‖ head weigh
 
 // One sequence's rows in this step: rows row0 … row0 + n − 1 at positions pos0 … pos0 + n − 1 (positions = token
 // indices). Its context before the step is pos0 tokens. Steps with n ≤ 13 may be rolled back (the ring holds 16).
-struct IdxSeq {
-  int slot, pos0, row0, n;
-};
+using IdxSeq = idxsel::Seq;
 
 // One DSA layer's IndexPool weights (replicated on both ranks), the packed forms made by idx_pack.
 struct IdxW {
@@ -61,20 +60,21 @@ struct IdxCache {
 
 // A candidate: the ordered key of the fp32 score (okey: larger key = larger score; −0 is scored as +0) and the global
 // group. Lists hold their entries sorted by g ascending; unused entries have g = INT_MAX; entry 511's key = count.
-struct IdxCand {
-  uint32_t key;
-  int g;
+using IdxCand = idxsel::Cand;
+// The selection rule (kernels/idxsel: idx_select's lists, idx_merge's token lists): the top 511 groups, the row's own
+// group always a tail (groups g < p/4 scored), a list's count in entry 511's key, no count written.
+struct IdxRule {
+  static constexpr int kTop = kIdxGroups, kPool = kIdxGroup, kLd = kIdxTop;
+  static constexpr bool kOwnTail = true, kCountLast = true, kDense = false, kCount = false;
 };
+static_assert(kIdxList == idxsel::kList && kIdxPageGroups == idxsel::kPage, "kernels/idxsel's list and page");
 
-__host__ __device__ inline int idx_owner(int g, int nrank) { return (g >> 6) % nrank; }
-__host__ __device__ inline int idx_local(int g, int nrank) { return (((g >> 6) / nrank) << 6) | (g & 63); }
-__host__ __device__ inline int idx_global(int lg, int rank, int nrank) {
-  return ((((lg >> 6) * nrank) + rank) << 6) | (lg & 63);
-}
+__host__ __device__ inline int idx_owner(int g, int nrank) { return idxsel::owner(g, nrank); }
+__host__ __device__ inline int idx_local(int g, int nrank) { return idxsel::local(g, nrank); }
+__host__ __device__ inline int idx_global(int lg, int rank, int nrank) { return idxsel::global(lg, rank, nrank); }
 // groups g < U owned by `rank`
 __host__ __device__ inline int idx_local_groups(int U, int rank, int nrank) {
-  const int P = U >> 6, rem = U & 63;
-  return 64 * (P > rank ? (P - rank + nrank - 1) / nrank : 0) + (P % nrank == rank ? rem : 0);
+  return idxsel::local_count(U, rank, nrank);
 }
 
 // ---- weights (once per layer, at load) ---------------------------------------------------------------------------
@@ -103,14 +103,14 @@ void idx_merge(const IdxCand* cand, int nrank, const IdxSeq* seqs, int B, int M,
 void idx_score(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, int r0, int rows, int max_pos,
                IdxCache c, float* L, int ldl, cudaStream_t s);
 int idx_score_ld(int max_pos, int rank, int nrank);  // the ldl idx_select uses
-// P330's score kernel (keys as the MMA A operand), the same output as idx_score
+// P2114's score kernel (keys as the MMA A operand), the same output as idx_score
 void idx_score_p330(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, int r0, int rows, int max_pos,
                     IdxCache c, float* L, int ldl, cudaStream_t s);
 void idx_p330_cap(int cap);
-// P330 (tests): sample page stride, rows a pass, the path's least local groups (0 = by context / workspace / 12288)
+// P2114 (tests): sample page stride, rows a pass, the path's least local groups (0 = by context / workspace / 12288)
 void idx_p330_st(int st, int rows, int min_n);
-// P330 stage by stage (tests): ms[5] = sample score, T0, main score, select, main score keeping nothing
+// P2114 stage by stage (tests): ms[5] = sample score, T0, main score, select, main score keeping nothing
 void idx_p330_prof(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, int M, int max_pos, IdxCache c,
-                   IdxCand* cand, void* ws, size_t ws_bytes, cudaStream_t s, float* ms);  // P330's candidates per select round (tests; default 8192)
+                   IdxCand* cand, void* ws, size_t ws_bytes, cudaStream_t s, float* ms);  // P2114's candidates per select round (tests; default 8192)
 
 }  // namespace hy4

@@ -7,7 +7,8 @@
 //
 // Flow of moe_experts (P = 16·T (token, slot) pairs, pair p = 16·t + k):
 //   plan     pairs grouped by expert (id order), members in pair order; items = (expert, first member, count ≤ R),
-//            R = 16 (decode) / 64 (prefill) — counting sort with int counters only (deterministic)
+//            R = 16 (decode) / 64 (prefill) — counting sort with int counters only (deterministic); P > 512 by the common
+//            library's two-launch plan (kernels/moe_common/plan.cuh), P ≤ 512 in one block (k_plan1, P2711 / P2713's prep)
 //   rotate   xh[mat][p] = fp16(H128(xl[t] · suh_mat[e]) · 2^-3.5), mat = gate, up — once per (pair, matrix)
 //   gate/up  CTA = (item, 128 of this rank's 768 columns); warp w = column tile w of gate and of up; per k16 tile one
 //            MMA per (m-tile, n8 half) into a chain from 0 over the 96 k tiles ascending. Epilogue: H128 · 2^-3.5 · svh
@@ -28,6 +29,9 @@
 
 #include "core/log.h"
 #include "kernels/exl3/exl3_dq.cuh"
+#include "kernels/moe_common/plan.cuh"
+#include "kernels/moe_common/route.cuh"
+#include "kernels/moe_common/sync.cuh"
 #include "model/patches.h"
 
 namespace hy4 {
@@ -269,12 +273,9 @@ __global__ void __launch_bounds__(256, 1) k_logits_pf(const bf16* __restrict__ x
     }
 }
 
-__device__ __forceinline__ uint64_t topk_key(float v, int e) {  // vLLM TopKRedType: twiddled value, 65535 − id
-  const uint32_t b = __float_as_uint(v);
-  const uint32_t tw = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
-  return (uint64_t(tw) << 32) | uint32_t(0xFFFF & (65535 - e));
-}
-// One warp per token: vLLM single_group_topk_block_kernel (sigmoid, + bias, top 16, renormalize · 3.998)
+using moe_common::okey64;  // vLLM TopKRedType: twiddled value, 65535 − id
+// One warp per token: vLLM single_group_topk_block_kernel (sigmoid, + bias, top 16 by moe_common topk_shfl64 — the
+// 64-bit (value, 65535 − id) key max, ties → lower id —, renormalize · 3.998)
 __global__ void __launch_bounds__(256) k_topk(const float* __restrict__ logits, const float* __restrict__ bias, int T,
                                               int* __restrict__ ids, float* __restrict__ wts) {
   __shared__ float ss[8][kExperts];
@@ -293,27 +294,12 @@ __global__ void __launch_bounds__(256) k_topk(const float* __restrict__ logits, 
       if (sel == 0.f) sel = 0.f;
     }
     ss[warp][e] = s;
-    key[j] = topk_key(sel, e);
+    key[j] = okey64(sel, e);
   }
   __syncwarp();
-  uint64_t mine = 0;
-  for (int k = 0; k < kTopK; ++k) {
-    uint64_t best = key[0];
-#pragma unroll
-    for (int j = 1; j < 16; ++j) best = key[j] > best ? key[j] : best;
-    uint64_t top = best;
-#pragma unroll
-    for (int m = 16; m > 0; m >>= 1) {
-      const uint64_t o = __shfl_xor_sync(0xffffffffu, top, m);
-      top = o > top ? o : top;
-    }
-#pragma unroll
-    for (int j = 0; j < 16; ++j)
-      if (key[j] == top) key[j] = 0;  // below every real key
-    if (lane == k) mine = top;
-  }
+  const uint64_t mine = moe_common::topk_shfl64<16, kTopK>(key, lane);  // lane k < 16: round k's key
   const int e = 65535 - int(mine & 0xFFFF);
-  const bool fin = lane < kTopK && uint32_t(mine >> 32) != topk_key(-INFINITY, 0) >> 32;
+  const bool fin = lane < kTopK && uint32_t(mine >> 32) != okey64(-INFINITY, 0) >> 32;
   const float s = fin ? ss[warp][e] : 0.f;
   const unsigned fmask = __ballot_sync(0xffffffffu, fin);
   const float sum = cg::reduce(cg::tiled_partition<32>(cg::this_thread_block()), s, cg::plus<float>());
@@ -355,15 +341,6 @@ __device__ __forceinline__ int scan512(int v, int* sh, int* tot) {
 }
 __device__ __forceinline__ bool valid_e(int e) { return e >= 0 && e < kExperts; }
 
-__global__ void __launch_bounds__(kChunk) k_hist(const int* __restrict__ ids, int P, int* __restrict__ hist) {
-  __shared__ int c[kExperts];
-  c[threadIdx.x] = 0;
-  __syncthreads();
-  const int i = blockIdx.x * kChunk + threadIdx.x;
-  if (i < P && valid_e(ids[i])) atomicAdd(&c[ids[i]], 1);  // integer counts: order-free
-  __syncthreads();
-  hist[blockIdx.x * kExperts + threadIdx.x] = c[threadIdx.x];
-}
 // thread = expert: hist[ch][e] → first member slot of chunk ch's pairs of e; items (e, first, count ≤ R) in id order
 __device__ __forceinline__ void plan_scan(int* hist, int nch, int R, int4* items, int* info) {
   __shared__ int sh[16];
@@ -383,9 +360,6 @@ __device__ __forceinline__ void plan_scan(int* hist, int nch, int R, int4* items
   for (int j = 0; j < nit; ++j) items[ib + j] = make_int4(e, base + j * R, min(R, tot - j * R), 0);
   if (e == 0) info[0] = nit_all, info[1] = used;
 }
-__global__ void __launch_bounds__(kExperts) k_scan(int* hist, int nch, int R, int4* items, int* info) {
-  plan_scan(hist, nch, R, items, info);
-}
 // members in pair order within each expert: rank = earlier pairs of the chunk with the same expert
 __device__ __forceinline__ void plan_place(const int* ids, int P, int ch, const int* off, int* members) {
   __shared__ int sid[kChunk];
@@ -398,11 +372,7 @@ __device__ __forceinline__ void plan_place(const int* ids, int P, int ch, const 
   for (int j = 0; j < (int)threadIdx.x; ++j) r += sid[j] == e;
   members[off[e] + r] = i;
 }
-__global__ void __launch_bounds__(kChunk) k_place(const int* __restrict__ ids, int P, const int* __restrict__ hist,
-                                                  int* __restrict__ members) {
-  plan_place(ids, P, blockIdx.x, hist + blockIdx.x * kExperts, members);
-}
-// P ≤ 512: the three steps in one block
+// P ≤ 512: count, scan and place in one block (P2711 / P2713's prep run the same steps)
 __global__ void __launch_bounds__(kChunk) k_plan1(const int* __restrict__ ids, int P, int R, int* hist, int4* items,
                                                   int* info, int* members) {
   __shared__ int c[kExperts];
@@ -416,6 +386,21 @@ __global__ void __launch_bounds__(kChunk) k_plan1(const int* __restrict__ ids, i
   __syncthreads();
   plan_place(ids, P, 0, hist, members);
 }
+
+// P > 512 (prefill rows: 64-row items): moe_common's counting sort in two launches (plan_count, plan_place over 64
+// chunks) — the same plan (members in pair order within an expert, experts by id, items of ≤ 64 members, ids outside
+// [0, 512) left out), written through PlanOut
+constexpr int kPlanPC = 64;  // chunks of the two-launch plan (its hist: [64][512])
+struct PlanOut {
+  int4* items;
+  int* info;
+  int* members;
+  __device__ __forceinline__ void expert(int e, int c, int oc, int nt, int on, int) const {
+    for (int j = 0; j < nt; ++j) items[on + j] = make_int4(e, oc + j * kRowsPf, min(kRowsPf, c - j * kRowsPf), 0);
+  }
+  __device__ __forceinline__ void total(int, int nt, int na) const { info[0] = nt, info[1] = na; }
+  __device__ __forceinline__ void pair(int p, int i) const { members[p] = i; }
+};
 
 // ---- decode kernels (T ≤ 32: 16-row items, A from L2) ----------------------------------------------------------
 // xh[mat][p][1536] = fp16(H128(xl[t] · suh_mat[e]) · 2^-3.5), mat 0 gate, 1 up
@@ -817,7 +802,7 @@ __global__ void __launch_bounds__(kLatent / 4) k_comb(const bf16* __restrict__ o
 
 // ---- patches (patches.def) ------------------------------------------------------------------------------------
 const patch::Id kP243 = patch::moe_route_topk;
-const patch::Id kP270 = patch::moe_pf_gu, kP271 = patch::moe_pf_dncomb, kP272 = patch::moe_route_pf;
+const patch::Id kP270 = patch::moe_pf_gu, kP272 = patch::moe_route_pf;
 const patch::Id kP410 = patch::moe_dec_q;
 }  // namespace
 }  // namespace hy4
@@ -826,7 +811,6 @@ namespace hy4 {
 namespace {
 #include "kernels/moe/p243_moe_route_topk.cuh"
 #include "kernels/moe/p270_moe_pf_gu.cuh"
-#include "kernels/moe/p271_moe_pf_dn.cuh"
 #include "kernels/moe/p272_moe_route_pf.cuh"
 #include "kernels/moe/p410_moe_dec_q.cuh"
 #include "kernels/moe/p550_moe_quad_ld.cuh"
@@ -843,12 +827,11 @@ struct MoeScratch {
   half* xh = nullptr;       // [2][P][1536] rotated gate / up inputs
   half* xd = nullptr;       // [P][768]
   bf16* o = nullptr;        // [P][1536]
-  unsigned* ticket = nullptr;  // P243: last-CTA ticket (0 between calls)
-  int* cnt = nullptr;          // P271: [T][6] combine tickets (0 between calls)
-  float* dq_s = nullptr;       // P410: gate/up [2][512][768] + down [512][1536] fp32 sums
-  p410::Ctr* dq_c = nullptr;   // P410: counters (0 between calls)
-  float* q_s = nullptr;        // P550: P410's sums at ≤ 128 rows
-  p550::Ctr* q_c = nullptr;    // P550: counters (0 between calls)
+  unsigned* ticket = nullptr;  // P2603: last-CTA ticket (0 between calls)
+  float* dq_s = nullptr;       // P2711: gate/up [2][512][768] + down [512][1536] fp32 sums
+  p410::Ctr* dq_c = nullptr;   // P2711: counters (0 between calls)
+  float* q_s = nullptr;        // P2713: P2711's sums at ≤ 128 rows
+  p550::Ctr* q_c = nullptr;    // P2713: counters (0 between calls)
 };
 
 MoeScratch* moe_scratch(int max_rows) {
@@ -856,7 +839,7 @@ MoeScratch* moe_scratch(int max_rows) {
   s->max_rows = max_rows;
   const size_t P = size_t(max_rows) * kTopK;
   CUDA_CHECK(cudaMalloc(&s->logits, size_t(max_rows) * kExperts * 4));
-  CUDA_CHECK(cudaMalloc(&s->hist, size_t(cdiv(int(P), kChunk)) * kExperts * 4));
+  CUDA_CHECK(cudaMalloc(&s->hist, size_t(std::max(cdiv(int(P), kChunk), kPlanPC)) * kExperts * 4));
   CUDA_CHECK(cudaMalloc(&s->members, P * 4));
   CUDA_CHECK(cudaMalloc(&s->items, P * sizeof(int4)));
   CUDA_CHECK(cudaMalloc(&s->info, 16));
@@ -865,11 +848,9 @@ MoeScratch* moe_scratch(int max_rows) {
   CUDA_CHECK(cudaMalloc(&s->o, P * kLatent * 2));
   CUDA_CHECK(cudaMalloc(&s->ticket, 4));
   CUDA_CHECK(cudaMemset(s->ticket, 0, 4));
-  CUDA_CHECK(cudaMalloc(&s->cnt, size_t(max_rows) * p271::kNB * 4));
-  CUDA_CHECK(cudaMemset(s->cnt, 0, size_t(max_rows) * p271::kNB * 4));
   CUDA_CHECK(cudaMalloc(&s->dq_s, size_t(p410::kPMax) * (2 * kMoeInterR + kLatent) * 4));
   CUDA_CHECK(cudaMalloc(&s->dq_c, sizeof(p410::Ctr)));
-  CUDA_CHECK(cudaMemset(s->dq_c, 0, sizeof(p410::Ctr)));  // P410's counters are 0 between calls
+  CUDA_CHECK(cudaMemset(s->dq_c, 0, sizeof(p410::Ctr)));  // P2711's counters are 0 between calls
   CUDA_CHECK(cudaMalloc(&s->q_s, size_t(std::min(max_rows, p550::kTMax)) * kTopK * (2 * kMoeInterR + kLatent) * 4));
   CUDA_CHECK(cudaMalloc(&s->q_c, sizeof(p550::Ctr)));
   CUDA_CHECK(cudaMemset(s->q_c, 0, sizeof(p550::Ctr)));
@@ -894,7 +875,7 @@ MoeScratch* moe_scratch(int max_rows) {
 void moe_scratch_free(MoeScratch* s) {
   if (!s) return;
   cudaFree(s->logits), cudaFree(s->hist), cudaFree(s->members), cudaFree(s->items), cudaFree(s->info);
-  cudaFree(s->xh), cudaFree(s->xd), cudaFree(s->o), cudaFree(s->ticket), cudaFree(s->cnt);
+  cudaFree(s->xh), cudaFree(s->xd), cudaFree(s->o), cudaFree(s->ticket);
   cudaFree(s->dq_s), cudaFree(s->dq_c), cudaFree(s->q_s), cudaFree(s->q_c);
   delete s;
 }
@@ -981,7 +962,7 @@ void moe_experts(const MoeW& W, MoeScratch* sc, const bf16* xl, const int* ids, 
   const bool dec = T <= kDecMax;
   const int R = dec ? kRowsDec : kRowsPf;
   const int items = std::min(P, P / R + std::min(P, kExperts));  // ≥ Σ_e ⌈count_e / R⌉
-  if (W.quad && T <= p550::kTMax) {  // P550: P410's queue on quads at every T ≤ 128 (T = 1 too)
+  if (W.quad && T <= p550::kTMax) {  // P2713: P2711's queue on quads at every T ≤ 128 (T = 1 too)
     if (!moe_k2_ok(W.k2)) qlog::fail("moe", "experts: bitrate K %d/2 not supported", W.k2);
     const p550::Args A{ExpArgs{W, sc->items, sc->info, sc->members, xl, sc->xh, sc->xd, sc->o, w, P}, ids, sc->hist,
                        sc->items, sc->info, sc->members, sc->xh, sc->q_s, sc->q_s + size_t(2) * P * kMoeInterR,
@@ -1002,19 +983,19 @@ void moe_experts(const MoeW& W, MoeScratch* sc, const bf16* xl, const int* ids, 
   }
   if (nch == 1) {
     k_plan1<<<1, kChunk, 0, s>>>(ids, P, R, sc->hist, sc->items, sc->info, sc->members);
-  } else {
-    k_hist<<<nch, kChunk, 0, s>>>(ids, P, sc->hist);
-    k_scan<<<1, kExperts, 0, s>>>(sc->hist, nch, R, sc->items, sc->info);
-    k_place<<<nch, kChunk, 0, s>>>(ids, P, sc->hist, sc->members);
+  } else {  // P > 512: T > 32, R = kRowsPf
+    moe_common::plan_count<kExperts, kPlanPC, true><<<kPlanPC, 256, 0, s>>>(ids, P, sc->hist);
+    moe_common::plan_place<kExperts, kRowsPf, kPlanPC, true>
+        <<<kPlanPC, kExperts, 0, s>>>(ids, P, sc->hist, PlanOut{sc->items, sc->info, sc->members});
   }
   ExpArgs a{W, sc->items, sc->info, sc->members, xl, sc->xh, sc->xd, sc->o, w, P};
   if (!moe_k2_ok(W.k2)) qlog::fail("moe", "experts: bitrate K %d/2 not supported", W.k2);
-  // K 3.5 / K 3 experts: the same kernels on Tile<7> / Tile<6>; W.il (P480): on interleaved pairs
+  // K 3.5 / K 3 experts: the same kernels on Tile<7> / Tile<6>; W.il (P2712): on interleaved pairs
   const int k2 = W.k2;
 #define MOE_TILE_K(k)                                                       \
   (W.il ? (k2 == 6 ? k<6, true> : k2 == 7 ? k<7, true> : k<8, true>)        \
         : (k2 == 6 ? k<6, false> : k2 == 7 ? k<7, false> : k<8, false>))
-  if (W.quad) {  // P550 (T > 128): P270's gate/up and k_dn_pf on quads, then k_comb (P270 / P271 switches not read)
+  if (W.quad) {  // P2713 (T > 128): P2709's gate/up and k_dn_pf on quads, then k_comb (P2709 switch not read)
     (k2 == 6 ? p550::run_pf<6> : k2 == 7 ? p550::run_pf<7> : p550::run_pf<8>)(a, items, s);
     k_comb<<<T, kLatent / 4, 0, s>>>(sc->o, ids, yl);
     CUDA_CHECK(cudaGetLastError());
@@ -1028,12 +1009,6 @@ void moe_experts(const MoeW& W, MoeScratch* sc, const bf16* xl, const int* ids, 
   } else {
     if (on270) MOE_TILE_K(p270::k_gu)<<<dim3(kMoeInterR / p270::kN, items), p270::kThreads, p270::kSmem, s>>>(a);
     else MOE_TILE_K(k_gu_pf)<<<dim3(kMoeInterR / 128, items), 256, kPfSmemGU, s>>>(a);
-    if (!dec && patch::on(kP271)) {
-      MOE_TILE_K(p271::k_dn)<<<dim3(p271::kNB, items), p271::kThreads, p271::kSmem, s>>>(p271::Args{a, ids, sc->cnt, yl});
-      p271::k_zero<<<cdiv(T, 8), 256, 0, s>>>(ids, T, yl);
-      CUDA_CHECK(cudaGetLastError());
-      return;
-    }
     MOE_TILE_K(k_dn_pf)<<<dim3(kLatent / 256, items), 256, kPfSmemD, s>>>(a);
   }
   k_comb<<<T, kLatent / 4, 0, s>>>(sc->o, ids, yl);

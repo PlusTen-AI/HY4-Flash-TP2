@@ -1,4 +1,4 @@
-// p290_core_dec.cuh — P290 attn_dec: the decode / verify attn_core (base: attn.cu k_core<true, XP>, M · head sets <
+// p290_core_dec.cuh — P2022 attn_dec: the decode / verify attn_core (base: attn.cu k_core<true, XP>, M · head sets <
 // kDecCtas: one CTA per (row, 16 heads, chunk), the row's last CTA folds the chunk partials), selected by
 // patch::on(attn_dec). Included by attn.cu inside its anonymous namespace (CoreP, the constants, helpers and the fold
 // formulas).
@@ -18,8 +18,8 @@
 
 namespace p290 {
 
-__device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;\n" ::: "memory"); }
-__device__ __forceinline__ void pdl_launch() { asm volatile("griddepcontrol.launch_dependents;\n" :::); }
+using latent::pdl_launch;
+using latent::pdl_wait;
 __device__ __forceinline__ void cp_wait1() { asm volatile("cp.async.wait_group 1;\n" ::: "memory"); }
 struct Smem {
   bf16 k[2][kKT][kRS];

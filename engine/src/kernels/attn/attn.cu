@@ -7,43 +7,31 @@
 #include <vector>
 
 #include "core/log.h"
+#include "kernels/latent/dec.cuh"  // the chunk-fold skeleton (P2026)
+#include "kernels/latent/pf.cuh"   // the one-pass skeleton (P2025)
 #include "kernels/misc/p380_pdl.cuh"  // P380 dec_pdl
 #include "model/patches.h"
 
 namespace hy4 {
 namespace {
 
-// ---- device helpers ----------------------------------------------------------------------------------------------
-__device__ __forceinline__ float bf_lo(uint32_t v) { return __uint_as_float(v << 16); }
-__device__ __forceinline__ float bf_hi(uint32_t v) { return __uint_as_float(v & 0xFFFF0000u); }
-__device__ __forceinline__ float rbf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
-__device__ __forceinline__ uint32_t pack2(float lo, float hi) {
-  __nv_bfloat162 h = __floats2bfloat162_rn(lo, hi);
-  return *reinterpret_cast<uint32_t*>(&h);
-}
-__device__ __forceinline__ void mma_bf16(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
-                                         uint32_t b1) {
-  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
-               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-               : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
-__device__ __forceinline__ uint32_t sm(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
-__device__ __forceinline__ void ldsm_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* p) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-               : "r"(sm(p)));
-}
-__device__ __forceinline__ void ldsm_x2(uint32_t& r0, uint32_t& r1, const void* p) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(sm(p)));
-}
-__device__ __forceinline__ void ldsm_x2_t(uint32_t& r0, uint32_t& r1, const void* p) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(sm(p)));
-}
-__device__ __forceinline__ void cp_async16(void* smem, const void* gmem, bool ok) {
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sm(smem)), "l"(gmem), "r"(ok ? 16 : 0));
-}
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void cp_wait0() { asm volatile("cp.async.wait_group 0;\n" ::: "memory"); }
+// ---- device helpers (kernels/latent: the primitives, the fold / final formulas with natural exp) ------------------
+using latent::bf_hi;
+using latent::bf_lo;
+using latent::bar_arrive;
+using latent::bar_sync;
+using latent::cp_async16;
+using latent::cp_commit;
+using latent::cp_wait0;
+using latent::ldsm_x2;
+using latent::ldsm_x2_t;
+using latent::ldsm_x4;
+using latent::mma_bf16;
+using latent::pack2;
+using latent::rbf;
+using latent::sm;
+using latent::warp_max;
+using latent::warp_sum;
 
 // vLLM's RoPE table entry (RotaryEmbedding._compute_cos_sin_cache, built on the GPU in fp32, stored bf16):
 // inv_j = 1 / θ^(2j/64) (powf, IEEE division), angle = fl(pos · inv_j), cosf / sinf → bf16
@@ -60,17 +48,6 @@ __device__ __forceinline__ void rope_pair(float& x0, float& x1, float c, float s
   x1 = __fadd_rn(__fmul_rn(o, c), __fmul_rn(e, s));
 }
 
-__device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, o));
-  return v;
-}
-__device__ __forceinline__ float warp_max(float v) {
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-  return v;
-}
-
 // DSA cache placement of position t on this rank: local row, or −1 (the other rank's)
 __device__ __forceinline__ int dsa_local(const AttnCache& c, int t) {
   if (c.split == 1) return t;
@@ -78,39 +55,17 @@ __device__ __forceinline__ int dsa_local(const AttnCache& c, int t) {
   return ((t >> 9) << 8) | (t & 255);
 }
 
-// ---- fold / final (the one formula; attn.h) ------------------------------------------------------------------------
+// ---- fold / final (the one formula; attn.h): kernels/latent/math.cuh with expf ------------------------------------
 // fold of state A (mA, lA) with partial B (mB, lB): mode 0 o = oA·fa + oB·fb, 1 o = oB (A empty), 2 o = oA (B empty)
-struct Fold {
-  float fa, fb;
-  int mode;
-};
+using latent::Fold;
+using latent::final_o;
+using latent::fold_o;
 __device__ __forceinline__ Fold fold_ml(float& mA, float& lA, float mB, float lB) {
-  if (mB == -INFINITY) return {0.f, 0.f, 2};
-  if (mA == -INFINITY) {
-    mA = mB, lA = lB;
-    return {0.f, 1.f, 1};
-  }
-  const float m = fmaxf(mA, mB);
-  const float a = expf(__fsub_rn(mA, m)), b = expf(__fsub_rn(mB, m));
-  lA = __fadd_rn(__fmul_rn(lA, a), __fmul_rn(lB, b));
-  mA = m;
-  return {a, b, 0};
-}
-__device__ __forceinline__ float fold_o(float oA, float oB, Fold f) {
-  return f.mode == 0 ? __fadd_rn(__fmul_rn(oA, f.fa), __fmul_rn(oB, f.fb)) : f.mode == 1 ? oB : oA;
+  return latent::fold_ml<latent::ExpE>(mA, lA, mB, lB);
 }
 // final with the sink: o_out = (o · a) / den; a = −1 marks "no keys" (output 0)
 __device__ __forceinline__ void final_ml(float m, float l, float sink, float& a, float& den) {
-  if (m == -INFINITY) {
-    a = -1.f, den = 1.f;
-    return;
-  }
-  const float M = fmaxf(m, sink);
-  a = expf(__fsub_rn(m, M));
-  den = __fadd_rn(__fmul_rn(l, a), expf(__fsub_rn(sink, M)));
-}
-__device__ __forceinline__ float final_o(float o, float a, float den) {
-  return a < 0.f ? 0.f : __fdiv_rn(__fmul_rn(o, a), den);
+  latent::final_ml<latent::ExpE>(m, l, sink, a, den);
 }
 
 // ---- kv_b_proj → absorbed bf16 hi / lo ---------------------------------------------------------------------------
@@ -691,15 +646,116 @@ int smem_max() {
   return v;
 }
 
-#include "kernels/attn/p184_core_pf.cuh"  // P184 attn_core_pf
-#include "kernels/attn/p280_core_pf.cuh"  // P280 attn_pf2
-#include "kernels/attn/p290_core_dec.cuh"  // P290 attn_dec
-#include "kernels/attn/p520_core_pf.cuh"  // P520 attn_pf3
-#include "kernels/attn/p291_kvb12.cuh"  // P291 attn_kvb12
-#include "kernels/attn/p561_core_mrow.cuh"  // P561 attn_mrow
+// ---- this core as a policy of the latent library (kernels/latent dec.cuh: P2026 / its fold; pf.cuh: P2025) ---------
+// Natural exp, scores · 1/16 over 576 dims (two halves of 288 | four quarters of 144), the sink in the final, the
+// partial [16 heads o | m | l] (kAttnSlab) of a 16-head set; keys: the DSA list (dsa_local) or the SWA window.
+struct LatPol {
+  using Params = CoreP;
+  using Row = AttnRow;
+  using Exp = latent::ExpE;
+  static constexpr int kQk = kKvRow, kChunk = kAttnChunk, kMaxList = kAttnMaxList, kKeyPad = kAttnMaxList;
+  static constexpr bool kFp8 = false;
+  static constexpr int kRowBytes = kKvRow * 2;
+  static constexpr float kScale = 0.0625f;
+  __device__ __forceinline__ static AttnRow row(const CoreP& P, int r) { return P.rows[r]; }
+  __device__ __forceinline__ static int pairs(const CoreP& P) { return P.nhs / 2; }
+  __device__ __forceinline__ static int chunks(const CoreP& P) { return P.nch; }
+  __device__ __forceinline__ static int width(const CoreP& P, const AttnRow&) { return P.list ? P.ld : kWindow; }
+  __device__ __forceinline__ static int code(const CoreP& P, const AttnRow& rw, int r, int i) {
+    return entry_code(P, rw, r, i);
+  }
+  __device__ __forceinline__ static const void* key(const CoreP& P, const AttnRow& rw, int code) {
+    return key_ptr(P, rw, code);
+  }
+  __device__ __forceinline__ static const void* dummy(const CoreP& P) { return P.q; }
+  __device__ __forceinline__ static const bf16* q(const CoreP& P, int r, int head) {
+    return P.q + ((size_t)r * P.H + P.h0 + head) * kKvRow;
+  }
+  __device__ __forceinline__ static void expand(bf16*, int) {}
+  __device__ __forceinline__ static float* part(const CoreP& P, int r, int hs) {
+    return P.part + ((size_t)hs * P.M + r) * kAttnSlab;
+  }
+  __device__ __forceinline__ static size_t out(const CoreP& P, int r, int hs, int h, int d) {
+    return ((size_t)r * (P.nhs * kNH) + kNH * hs + h) * kKvLora + d;
+  }
+  // chunk-fold, G = 1 (P2021's output): the folded partial, or the final with the sink
+  __device__ __forceinline__ static void dec_head(const CoreP& P, int r, int hs, int h, float m, float l, float& a,
+                                                  float& b, int&) {
+    if (P.part) {
+      float* w = part(P, r, hs);
+      w[kNH * kKvLora + h] = m, w[kNH * kKvLora + kNH + h] = l;
+    } else {
+      final_ml(m, l, P.sink[kNH * hs + h], a, b);
+    }
+  }
+  __device__ __forceinline__ static void dec_out2(const CoreP& P, int r, int hs, int h, int d, float v0, float v1,
+                                                  float a, float b, int) {
+    if (P.part) {
+      *reinterpret_cast<float2*>(part(P, r, hs) + h * kKvLora + d) = make_float2(v0, v1);
+      return;
+    }
+    const float x0 = final_o(v0, a, b), x1 = final_o(v1, a, b);
+    const size_t i = out(P, r, hs, h, d);
+    if (P.o) *reinterpret_cast<uint32_t*>(P.o + i) = pack2(x0, x1);
+    if (P.o32) *reinterpret_cast<float2*>(P.o32 + i) = make_float2(x0, x1);
+  }
+  __device__ __forceinline__ static void fold_out(const CoreP& P, int r, int hs, int h, int d, float4 v, float m,
+                                                  float l, bool first) {
+    if (P.part) {
+      float* pw = part(P, r, hs);
+      *reinterpret_cast<float4*>(pw + h * kKvLora + d) = v;
+      if (first) pw[kNH * kKvLora + h] = m, pw[kNH * kKvLora + kNH + h] = l;
+      return;
+    }
+    float a, den;
+    final_ml(m, l, P.sink[kNH * hs + h], a, den);
+    const float x0 = final_o(v.x, a, den), x1 = final_o(v.y, a, den), x2 = final_o(v.z, a, den), x3 = final_o(v.w, a, den);
+    const size_t i = out(P, r, hs, h, d);
+    if (P.o) *reinterpret_cast<uint2*>(P.o + i) = make_uint2(pack2(x0, x1), pack2(x2, x3));
+    if (P.o32) *reinterpret_cast<float4*>(P.o32 + i) = make_float4(x0, x1, x2, x3);
+  }
+  // one pass (P2025): DSA lists compacted, SWA the window max(0, pos − 511) … pos; partial (m, l, o·e^(ref − m)) or
+  // the final o·c, c = e^(ref − m)·(e^(m − M) / (l·e^(m − M) + e^(sink − M))) — one division a head
+  __device__ __forceinline__ static bool listed(const CoreP& P) { return P.list != nullptr; }
+  __device__ __forceinline__ static void window(const CoreP&, const AttnRow& rw, int& st, int& nk) {
+    st = max(0, rw.pos - (kWindow - 1)), nk = rw.pos - st + 1;
+  }
+  __device__ __forceinline__ static int pf_code(const CoreP& P, const AttnRow&, int r, int i) {
+    const int tp = __ldcs(P.list + (size_t)r * P.ld + i);
+    return tp < 0 ? -1 : dsa_local(P.c, tp);
+  }
+  __device__ __forceinline__ static float pf_head(const CoreP& P, int r, int hs, int h, float m, float l, float rp) {
+    const float e = m == -INFINITY ? 0.f : expf(__fsub_rn(rp, m));  // o against m
+    if (P.part) {
+      float* w = part(P, r, hs);
+      __stcs(w + kNH * kKvLora + h, m), __stcs(w + kNH * kKvLora + kNH + h, l);
+      return e;
+    }
+    float a, den;  // M = max(m, sink); no keys: 0
+    final_ml(m, l, P.sink[kNH * hs + h], a, den);
+    return a < 0.f ? 0.f : __fmul_rn(e, __fdiv_rn(a, den));
+  }
+  __device__ __forceinline__ static void pf_out2(const CoreP& P, int r, int hs, int h, int d, float x0, float x1) {
+    if (P.part) {
+      __stcs(reinterpret_cast<float2*>(part(P, r, hs) + h * kKvLora + d), make_float2(x0, x1));
+      return;
+    }
+    const size_t i = out(P, r, hs, h, d);
+    if (P.o) __stcs(reinterpret_cast<unsigned int*>(P.o + i), pack2(x0, x1));
+    if (P.o32) __stcs(reinterpret_cast<float2*>(P.o32 + i), make_float2(x0, x1));
+  }
+};
+static_assert(latent::dec::kSlab == kAttnSlab, "the library's 16-head partial is this core's");
+
+#include "kernels/attn/p184_core_pf.cuh"  // P2020 attn_core_pf
+#include "kernels/attn/p280_core_pf.cuh"  // P2021 attn_pf2
+#include "kernels/attn/p290_core_dec.cuh"  // P2022 attn_dec
+#include "kernels/attn/p520_core_pf.cuh"  // P2025 attn_pf3
+#include "kernels/attn/p291_kvb12.cuh"  // P2023 attn_kvb12
+#include "kernels/attn/p561_core_mrow.cuh"  // P2026 attn_mrow
 
 bool g_dec_step = false;  // attn_dec_step
-// P561's workspace area: after the decode path's partials at the longest list
+// P2026's workspace area: after the decode path's partials at the longest list
 constexpr size_t kMrowOff = kCtrBytes + (size_t)kDecCtas * kMaxCh * kAttnSlab * 4;
 
 }  // namespace
@@ -769,7 +825,7 @@ void attn_q_absorb(const bf16* q, const AttnWkvb& w, const AttnRow* rows, int M,
   if (M <= 0) return;
   const int H = w.heads;
   const long xm = (long)H * kQkDim, ym = (long)H * kKvRow;
-  if (patch::on(patch::attn_kvb12) && w.uk12.lo && !w.uk_lo && M <= 64) {  // P291
+  if (patch::on(patch::attn_kvb12) && w.uk12.lo && !w.uk_lo && M <= 64) {  // P2023
     if (M <= 16)
       p291::k_bmm12<16, 0, 3, 3><<<dim3(H, kKvLora / 64 + 1, 1), 128, 0, s>>>(q, xm, kQkDim, w.uk12, kKvLora, kNope, M, q576,
                                                                         ym, kKvRow, nullptr, 0, rows, theta);
@@ -795,7 +851,7 @@ size_t attn_core_ws_bytes(int M, int nh, int ld) {
   (void)M;
   const int nch = cdiv(ld > 0 ? ld : kWindow, kAttnChunk);
   const size_t b = kCtrBytes + (size_t)kDecCtas * nch * kAttnSlab * 4;
-  // P561's area at the longest list's offset — whatever the patch's state now: it may be switched on after the
+  // P2026's area at the longest list's offset — whatever the patch's state now: it may be switched on after the
   // workspace was allocated (HY4_PATCHES-like toggles at run time), and its kernels write there unchecked
   if (ld < kAttnMaxList) return b;
   return kMrowOff + p561::ws_bytes(nh, ld);
@@ -825,14 +881,14 @@ void attn_core(const bf16* q576, int H, int h0, int nh, const float* sink, const
   }
   const int rs = M * P.nhs;
   const bool dec = M <= 64 || g_dec_step;  // decode bits (M ≥ 65 outside a decode step: a prefill chunk)
-  if (dec && ws && patch::on(patch::attn_mrow) && M <= 128 &&  // P561
+  if (dec && ws && patch::on(patch::attn_mrow) && M <= 128 &&  // P2026
       p561::run(P, exact_p, reinterpret_cast<float*>(static_cast<uint8_t*>(ws) + kMrowOff), s)) {
   } else if (rs < kDecCtas) {
     if (!ws) qlog::fail("attn", "core: no workspace");
     if (patch::on(patch::attn_dec) && p290::run(P, rs, exact_p, s)) {
     } else if (exact_p) k_core<true, true><<<rs * P.nch, kT, smem, s>>>(P);
     else k_core<true, false><<<rs * P.nch, kT, smem, s>>>(P);
-  } else if (!(!dec && patch::on(patch::attn_pf3) && p520::run(P, rs, exact_p, s)) &&  // P520 (prefill rule)
+  } else if (!(!dec && patch::on(patch::attn_pf3) && p520::run(P, rs, exact_p, s)) &&  // P2025 (prefill rule)
              !(patch::on(patch::attn_pf2) && p280::run(P, rs, exact_p, s)) &&
              !(patch::on(patch::attn_core_pf) && p184::run(P, rs, exact_p, s))) {
     if (exact_p) k_core<false, true><<<rs, kT, smem, s>>>(P);

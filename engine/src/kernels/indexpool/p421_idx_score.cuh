@@ -1,4 +1,4 @@
-// p421_idx_score.cuh — P421 idx_score3: P330's keys-as-A score kernel (k_score2) with a leaner per-row epilogue, for
+// p421_idx_score.cuh — P2117 idx_score3: P2114's keys-as-A score kernel (k_score2) with a leaner per-row epilogue, for
 // all three modes (fp32 scores, sample okeys, candidates ≥ T0). Included by indexpool.cu after p330_idx_sel.cuh
 // (uses its constants and helpers). Selected by p330::select / profile / idx_score_p330 when patch::on(idx_score3).
 //

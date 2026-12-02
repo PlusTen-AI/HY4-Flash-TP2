@@ -127,7 +127,7 @@ __global__ void __launch_bounds__(128) k_proj(const bf16* __restrict__ X, const 
 }
 
 #include "kernels/engram/p245_engram_proj128.cuh"
-const patch::Id kP245 = patch::engram_proj128;  // P245
+const patch::Id kP245 = patch::engram_proj128;  // P2800
 }  // namespace
 
 EngramProj engram_proj_make(const uint16_t* key_w, const uint16_t* val_w, const uint16_t* key_b, const uint16_t* val_b,

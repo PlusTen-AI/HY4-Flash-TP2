@@ -80,9 +80,9 @@ static_assert(exl3::lane_words<3>() == 2, "K 3 windows in two words");
 static_assert(Tile<6>::kW == moe_tile_words(6) && Tile<7>::kW == moe_tile_words(7) && Tile<8>::kW == moe_tile_words(8),
               "moe.h tile sizes");
 
-// ---- tile pairs, P480 moe_pair_ld ---------------------------------------------------------------------------------
+// ---- tile pairs, P2712 moe_pair_ld ---------------------------------------------------------------------------------
 // The expert kernels read tiles in pairs: (gate, up) of a column tile from tgu, (2j, 2j + 1) from td — 2 kW words back
-// to back (moe.h). With MoeW::il (P480, set at load) each pair is word-interleaved (moe_pair_interleave: word i of tile
+// to back (moe.h). With MoeW::il (P2712, set at load) each pair is word-interleaved (moe_pair_interleave: word i of tile
 // m at 2i + m), so lane L's two words — word(L) of both tiles — are one 8-byte load: a warp's request is the whole
 // pair, 256 B (K 4) / 224 B (K 3.5) / 192 B (K 3) aligned to 32 B, not two of 128 / 112 / 96 B (K 3.5's mostly straddling
 // a 128 B line).

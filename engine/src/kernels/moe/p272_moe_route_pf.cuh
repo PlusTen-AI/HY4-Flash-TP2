@@ -1,4 +1,4 @@
-// p272_moe_route_pf.cuh — P272 moe_route_pf (included by moe.cu inside its anonymous namespace): prefill router logits
+// p272_moe_route_pf.cuh — P2604 moe_route_pf (included by moe.cu inside its anonymous namespace): prefill router logits
 // (T > 32) with 4× the (token, expert) pairs a CTA and a cheaper lane reduction. The logit order is moe.h's (it is not
 // an MMA: lane c's fmaf chain from 0 over k = 256i + 8c + j, i = 0..11, j = 0..7, then the xor tree 16 … 1), so the
 // floor is the fp32 FMA rate: 6.4 G fmaf at T = 4096 ≈ 0.5 ms.

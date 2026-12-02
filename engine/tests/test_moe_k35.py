@@ -5,7 +5,7 @@ sc_3.00bpw: [96, 96, 48]; --model …-3.0bpw, or --synth --synth-w 48) on one la
          (moe_tile_dequant) vs tools/ref/exl3_ref.py wprime of the stored trellis slice: bitwise
   ref    rank 0 / 1 partials (T = 64) vs a torch reference on exl3_ref-dequantized experts (test_moe section 2)
   bits   decode kernels (T ≤ 32) vs the same rows inside T = 4096 (prefill kernels, current defaults), base prefill vs
-         P270 / P271, T = 4096 twice: bitwise
+         P2709, T = 4096 twice: bitwise
   time   the experts call, K 3.5 vs the same layer at K 4 (--model4): decode T = 1 / 6 as a CUDA graph replay, prefill
          T = 4096 one call (L2 flushed before each, median), real routing ids (reference dumps' 'route'), GB/s of the
          distinct experts' rank slices (+ TFLOPS at 4096)
@@ -195,10 +195,10 @@ if "ref" in parts:
                   f"{rel:.2e}), {100 * (y == ref).float().mean().item():.2f}% elements equal", flush=True)
     m.set_layer(*RW[0])
 
-PF = ["moe_pf_gu", "moe_pf_dncomb"]
+PF = ["moe_pf_gu"]
 if "bits" in parts:
     m.poison()
-    full = bits(m.experts(xl, ids, w)).clone()  # current defaults (P270 on)
+    full = bits(m.experts(xl, ids, w)).clone()  # current defaults (P2709 on)
     again = bits(m.experts(xl, ids, w))
     rep = int((again != full).sum())
     bad = []
@@ -213,7 +213,7 @@ if "bits" in parts:
         if nb:
             bad.append(f"T={T} {nb} rows")
     pv = []
-    for st in ((False, False), (True, False), (False, True), (True, True)):
+    for st in ((False,), (True,)):
         for p_, on in zip(PF, st):
             m.set_patch(p_, on)
         m.poison()
@@ -223,7 +223,7 @@ if "bits" in parts:
     ok &= rep == 0 and not bad and not any(pv)
     print(f"[k35] bits: T = 1, 6, 16, 32 (decode kernels), 33, 64, 1000 vs the same rows of T = {TMAX}: "
           f"{'identical' if not bad else 'DIFFERENT ' + '; '.join(bad)}; T = {TMAX} twice: {rep} differ; prefill base / "
-          f"P270 / P271 / P270+P271 vs defaults: rows differing {pv}", flush=True)
+          f"P2709 vs defaults: rows differing {pv}", flush=True)
 
 if "time" in parts:
     rr = [safe_open(f, "pt").get_tensor("route")[a.layer].int() for f in a.real.split(",")]

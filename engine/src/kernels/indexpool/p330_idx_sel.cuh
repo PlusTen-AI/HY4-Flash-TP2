@@ -1,6 +1,6 @@
-// p330_idx_sel.cuh — P330 idx_pf_sel: prefill idx_select by a sampled lower bound, and the keys-as-A score kernel
-// that P332 (idx_score_pf) also uses in the base path (included by indexpool.cu inside its anonymous namespace, after
-// the base selection code it reuses: okey, key64, radix_kth, list_tail).
+// p330_idx_sel.cuh — P2114 idx_pf_sel: prefill idx_select by a sampled lower bound, and the keys-as-A score kernel
+// that P2116 (idx_score_pf) also uses in the base path (included by indexpool.cu inside its anonymous namespace; the
+// order key, the sample's index maps and stride and the selection kernels k_t0 / k_csel: kernels/idxsel).
 //
 // Per row (local groups n = ul, K = min(511, n)), in passes of the rows the workspace holds (n·8 B a row of candidate
 // room: every group could be one, so no count can overflow):
@@ -20,19 +20,8 @@ constexpr int kCG = 256;     // groups per CTA: 8 warps × 2 tiles of 16
 constexpr int kCR = 64;      // rows per CTA (one sequence)
 constexpr int kMinN = 12288;  // the path runs when the last row has ≥ this many local groups (below: the base wins)
 
-// sample page stride (measured at 128K … 512K, 4096 rows): the least pow2 ≥ 4 with a sample of ≤ 132 pages, ≥ 16
-// above 34K local groups
-__host__ __device__ inline int stride_for(int nmax) {
-  const int pages = (nmax + 63) >> 6;
-  int st = nmax > 34816 ? 16 : 4;
-  while ((pages + st - 1) / st > 132) st <<= 1;
-  return st;
-}
-__host__ __device__ inline int sample_count(int ul, int st) {  // sample groups below local count ul
-  const int fp = ul >> 6, rem = ul & 63;
-  return 64 * ((fp + st - 1) / st) + (fp % st == 0 ? rem : 0);
-}
-__device__ __forceinline__ int sample_lg(int j, int st) { return ((j >> 6) * st) << 6 | (j & 63); }
+using idxsel::sample_count;  // sample groups below a local count, and the j-th of them (kernels/idxsel)
+using idxsel::sample_lg;
 
 // kMode 0: fp32 scores at local index (as idx_score); 1: okeys at sample index; 2: candidates (key64 ≥ T0) appended.
 // Block = 256 groups (warp w: tiles of 16 at 32w, 32w + 16) × ≤ 64 rows of one sequence; the rows' bounds in shared
@@ -193,84 +182,11 @@ __global__ void __launch_bounds__(256, 2) k_score2(const uint8_t* __restrict__ q
   if (kMode == 2) flush();
 }
 
-// T0 and the top K: one 256-thread block a row, the base's radix_kth straight over the global (L2) arrays (small
-// shared memory: many rows an SM).
-// sample keys Lk [rows][ldl] → T0 (0 when the sample has ≤ 511); cnt = 0
-__global__ void __launch_bounds__(256) k_t0g(const uint32_t* __restrict__ Lk, int ldl, const IdxSeq* __restrict__ seqs,
-                                             int B, int r0, IdxCache c, int st, uint64_t* __restrict__ T0,
-                                             int* __restrict__ cnt) {
-  __shared__ RadixSh sh;
-  const int r = r0 + blockIdx.x, tid = threadIdx.x;
-  const int si = find_seq(seqs, B, r);
-  const int ul = si < 0 ? 0 : idx_local_groups((seqs[si].pos0 + r - seqs[si].row0) / 4, c.rank, c.nrank);
-  const int n = sample_count(ul, st);
-  if (tid == 0) cnt[blockIdx.x] = 0;
-  if (n <= kTop) {
-    if (tid == 0) T0[blockIdx.x] = 0;
-    return;
-  }
-  const int rank = c.rank, nrank = c.nrank;
-  auto gof = [=](int i) { return idx_global(sample_lg(i, st), rank, nrank); };
-  const uint64_t T = radix_kth(Lk + (size_t)blockIdx.x * ldl, n, gof, kTop, sh);
-  if (tid == 0) T0[blockIdx.x] = T;
-}
-// candidates ck / cg [rows][ld] (cnt each) → the top K by key64, sorted by g (bitonic over 512, pads g = INT_MAX) →
-// cand list [row][512]
-__global__ void __launch_bounds__(256) k_cselg(const uint32_t* __restrict__ ck, const int* __restrict__ cg, long ld,
-                                               const int* __restrict__ cnt, const IdxSeq* __restrict__ seqs, int B,
-                                               int r0, IdxCache c, IdxCand* __restrict__ out) {
-  __shared__ RadixSh sh;
-  __shared__ uint32_t sk[512];
-  __shared__ int sg[512];
-  __shared__ int nsel;
-  const int r = r0 + blockIdx.x, tid = threadIdx.x;
-  const int si = find_seq(seqs, B, r);
-  const int ul = si < 0 ? 0 : idx_local_groups((seqs[si].pos0 + r - seqs[si].row0) / 4, c.rank, c.nrank);
-  const int K = min(kTop, ul), cn = cnt[blockIdx.x];
-  const uint32_t* kr = ck + (size_t)blockIdx.x * ld;
-  const int* gr = cg + (size_t)blockIdx.x * ld;
-  auto gof = [=](int i) { return gr[i]; };
-  const uint64_t T = cn > K ? radix_kth(kr, cn, gof, K, sh) : 0;
-  if (tid == 0) nsel = 0;
-  __syncthreads();
-  for (int i = tid; i < cn; i += 256) {
-    const uint32_t k = kr[i];
-    const int g = gr[i];
-    if (key64(k, g) >= T) {
-      const int at = atomicAdd(&nsel, 1);
-      sk[at] = k, sg[at] = g;
-    }
-  }
-  __syncthreads();
-  for (int i = K + tid; i < 512; i += 256) sk[i] = 0, sg[i] = INT_MAX;
-  __syncthreads();
-  for (int k = 2; k <= 512; k <<= 1)
-    for (int j = k >> 1; j > 0; j >>= 1) {
-#pragma unroll
-      for (int h = 0; h < 2; h++) {
-        const int i = tid + 256 * h, ixj = i ^ j;
-        if (ixj > i) {
-          const bool up = (i & k) == 0;
-          const int a = sg[i], b = sg[ixj];
-          if ((a > b) == up) {
-            sg[i] = b, sg[ixj] = a;
-            const uint32_t t = sk[i];
-            sk[i] = sk[ixj], sk[ixj] = t;
-          }
-        }
-      }
-      __syncthreads();
-    }
-  IdxCand* o = out + (size_t)blockIdx.x * kIdxList;
-  for (int i = tid; i < K; i += 256) o[i] = {sk[i], sg[i]};
-  list_tail(o, K);
-}
-
 }  // namespace p330
-#include "kernels/indexpool/p421_idx_score.cuh"  // P421 idx_score3
+#include "kernels/indexpool/p421_idx_score.cuh"  // P2117 idx_score3
 namespace p330 {
 
-// the score kernel of mode kMode: k_score2, or P421's k_score3 (same bits)
+// the score kernel of mode kMode: k_score2, or P2117's k_score3 (same bits)
 template <int kMode>
 inline void score(dim3 grid, cudaStream_t s, const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, int r0,
                   int nrows, IdxCache c, int st, float* L, uint32_t* Lk, int ldl, const uint64_t* T0, int* cnt,
@@ -281,7 +197,19 @@ inline void score(dim3 grid, cudaStream_t s, const uint8_t* q8, const float* wq,
     k_score2<kMode><<<grid, 256, 0, s>>>(q8, wq, seqs, B, r0, nrows, c, st, L, Lk, ldl, T0, cnt, ck, cg, cand_ld);
 }
 
-inline int g_st = 0;    // tests: the sample stride (0: stride_for)
+// T0 and the top K (kernels/idxsel k_t0 / k_csel): one 256-thread block a row, the radix straight over the global (L2)
+// arrays (small shared memory: many rows an SM). Sample keys Lk [rows][ldl] → T0 (0 when the sample has ≤ 511); cnt = 0
+inline void t0(int rows, cudaStream_t s, const uint32_t* Lk, int ldk, const IdxSeq* seqs, int B, int r0, IdxCache c,
+               int st, uint64_t* T0, int* cnt) {
+  idxsel::k_t0<IdxRule><<<rows, 256, 0, s>>>(Lk, ldk, seqs, B, r0, c.rank, c.nrank, st, T0, cnt, nullptr, nullptr, 0, 0);
+}
+// candidates ck / cg [rows][ld] (cnt each) → the top K by key64, sorted by g → cand list [row][512]
+inline void csel(int rows, cudaStream_t s, const uint32_t* ck, const int* cg, long ld, const int* cnt,
+                 const IdxSeq* seqs, int B, int r0, IdxCache c, IdxCand* out) {
+  idxsel::k_csel<IdxRule><<<rows, 256, 0, s>>>(ck, cg, ld, cnt, seqs, B, r0, c.rank, c.nrank, out);
+}
+
+inline int g_st = 0;    // tests: the sample stride (0: idxsel::sample_stride)
 inline int g_rows = 0;  // tests: at most this many rows a pass (0: what the workspace holds)
 inline int g_minn = 0;  // tests: the path from this many local groups (0: kMinN)
 
@@ -292,7 +220,7 @@ struct Plan {
 inline Plan plan(int max_pos, int rank, int nrank) {
   Plan p;
   p.nmax = std::max(1, idx_local_groups(max_pos / 4, rank, nrank));
-  p.st = g_st ? g_st : stride_for(p.nmax);
+  p.st = g_st ? g_st : idxsel::sample_stride(p.nmax);
   p.ldk = round_up(sample_count(p.nmax, p.st), 4);
   p.ldc = round_up(p.nmax, 2);
   p.per_row = size_t(p.ldk) * 4 + size_t(p.ldc) * sizeof(IdxCand) + 16;
@@ -319,10 +247,10 @@ inline bool select(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B
     const int ty = cdiv(rows, kCR) + B;
     score<1>(dim3(cdiv(ns, kCG), ty), s, q8, wq, seqs, B, r0, rows, c, p.st, nullptr, Lk, p.ldk, nullptr, nullptr,
              nullptr, nullptr, 0);
-    k_t0g<<<rows, 256, 0, s>>>(Lk, p.ldk, seqs, B, r0, c, p.st, T0, cnt);
+    t0(rows, s, Lk, p.ldk, seqs, B, r0, c, p.st, T0, cnt);
     score<2>(dim3(cdiv(p.nmax, kCG), ty), s, q8, wq, seqs, B, r0, rows, c, p.st, nullptr, nullptr, 0, T0, cnt, ck, cg,
              p.ldc);
-    k_cselg<<<rows, 256, 0, s>>>(ck, cg, p.ldc, cnt, seqs, B, r0, c, cand + (size_t)r0 * kIdxList);
+    csel(rows, s, ck, cg, p.ldc, cnt, seqs, B, r0, c, cand + (size_t)r0 * kIdxList);
   }
   return true;
 }
@@ -355,12 +283,12 @@ inline void profile(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int 
     score<1>(dim3(cdiv(ns, kCG), ty), s, q8, wq, seqs, B, r0, rows, c, p.st, nullptr, Lk, p.ldk, nullptr, nullptr,
              nullptr, nullptr, 0);
     CUDA_CHECK(cudaEventRecord(e[1], s));
-    k_t0g<<<rows, 256, 0, s>>>(Lk, p.ldk, seqs, B, r0, c, p.st, T0, cnt);
+    t0(rows, s, Lk, p.ldk, seqs, B, r0, c, p.st, T0, cnt);
     CUDA_CHECK(cudaEventRecord(e[2], s));
     score<2>(dim3(cdiv(p.nmax, kCG), ty), s, q8, wq, seqs, B, r0, rows, c, p.st, nullptr, nullptr, 0, T0, cnt, ck, cg,
              p.ldc);
     CUDA_CHECK(cudaEventRecord(e[3], s));
-    k_cselg<<<rows, 256, 0, s>>>(ck, cg, p.ldc, cnt, seqs, B, r0, c, cand + (size_t)r0 * kIdxList);
+    csel(rows, s, ck, cg, p.ldc, cnt, seqs, B, r0, c, cand + (size_t)r0 * kIdxList);
     CUDA_CHECK(cudaEventRecord(e[4], s));
     k_tmax<<<cdiv(rows, 256), 256, 0, s>>>(T0, rows);
     CUDA_CHECK(cudaEventRecord(e[4], s));

@@ -157,7 +157,7 @@ void flush() {
   g_sink = g_flush.sum();
 }
 
-// P291 attn_kvb12: the 12-bit copy of a kv_b's W_UK (fp16 [H·448, 512]) → a handle (−1: not built); q_absorb on it
+// P2023 attn_kvb12: the 12-bit copy of a kv_b's W_UK (fp16 [H·448, 512]) → a handle (−1: not built); q_absorb on it
 std::vector<hy4::AttnWkvb> g_w12;
 int wkvb_pack12(torch::Tensor kvb) {
   TORCH_CHECK(kvb.dtype() == torch::kFloat16 && kvb.size(1) == 512 && kvb.size(0) % 448 == 0 && kvb.is_contiguous());

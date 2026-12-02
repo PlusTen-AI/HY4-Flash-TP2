@@ -35,16 +35,15 @@ std::vector<torch::Tensor> pre(int h, torch::Tensor R, c10::optional<torch::Tens
   hy4::ihc_pre(g_w.at(h), B(R), Bo(y), Fo(post), T, ws.data_ptr<float>(), po.data_ptr<float>(), B(inp), cur());
   return {po, inp};
 }
-// rmsnorm(z) → y, then pre (P361 one launch); returns (post_out, inp, y)
-std::vector<torch::Tensor> pre_norm(int h, torch::Tensor R, torch::Tensor z, torch::Tensor zw, torch::Tensor post,
-                                    bool keep_y) {
+// rmsnorm(z) → y, then pre (P2412 one launch); returns (post_out, inp, y)
+std::vector<torch::Tensor> pre_norm(int h, torch::Tensor R, torch::Tensor z, torch::Tensor zw, torch::Tensor post) {
   const int T = int(R.size(0));
   auto ws = torch::empty({int64_t(hy4::ihc_ws_floats(T))}, R.options().dtype(torch::kFloat32));
   auto po = torch::empty({T, 4}, ws.options());
   auto inp = torch::empty({T, hy4::kHidden}, R.options());
   auto y = torch::zeros({T, hy4::kHidden}, R.options());
   hy4::ihc_pre_norm(g_w.at(h), B(R), B(z), B(zw), B(y), post.data_ptr<float>(), T, ws.data_ptr<float>(),
-                    po.data_ptr<float>(), B(inp), cur(), keep_y);
+                    po.data_ptr<float>(), B(inp), cur());
   return {po, inp, y};
 }
 torch::Tensor head(int h, torch::Tensor R, c10::optional<torch::Tensor> y, c10::optional<torch::Tensor> post) {
@@ -83,7 +82,7 @@ std::vector<double> timeit(const std::function<void()>& f, int runs, int iters) 
   return ms;
 }
 // what: 0 pre (with post step), 1 pre (no post), 2 head (with post), 3 post alone, 4 rmsnorm(a + b), 5 rmsnorm(y) +
-// pre (ihc_pre_norm), 6 the same with keep_y = false
+// pre (ihc_pre_norm)
 std::vector<double> bench(int what, int h, torch::Tensor R, torch::Tensor y, torch::Tensor p, int runs) {
   const int T = int(R.size(0));
   auto ws = torch::empty({int64_t(hy4::ihc_ws_floats(T))}, R.options().dtype(torch::kFloat32));
@@ -98,7 +97,6 @@ std::vector<double> bench(int what, int h, torch::Tensor R, torch::Tensor y, tor
   if (what == 4) f = [&] { hy4::rmsnorm(B(y), B(y), B(y), T, hy4::kHidden, 1e-5f, B(inp), nullptr, s); };
   auto yo = torch::empty_like(y);
   if (what == 5) f = [&] { hy4::ihc_pre_norm(g_w.at(h), B(R), B(y), B(y), B(yo), p.data_ptr<float>(), T, ws.data_ptr<float>(), po.data_ptr<float>(), B(inp), s); };
-  if (what == 6) f = [&] { hy4::ihc_pre_norm(g_w.at(h), B(R), B(y), B(y), B(yo), p.data_ptr<float>(), T, ws.data_ptr<float>(), po.data_ptr<float>(), B(inp), s, false); };
   return timeit(f, runs, 20);
 }
 
@@ -122,8 +120,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("make", &make);
   m.def("pre", &pre);
   m.def("head", &head);
-  m.def("pre_norm", &pre_norm, py::arg("h"), py::arg("R"), py::arg("z"), py::arg("zw"), py::arg("post"),
-        py::arg("keep_y") = true);
+  m.def("pre_norm", &pre_norm);
   m.def("post", &post);
   m.def("rmsnorm", &rmsnorm);
   m.def("bench", &bench);

@@ -4,7 +4,7 @@ view of TP2 on one GPU. For each patch (vs the current default path):
  (a) accuracy vs an fp64 reference (dense softmax over the row's keys + sink): DSA final, DSA split (rank 0 + rank 1
      partials merged by attn_merge2), SWA (ring + step rows) — max / median over (row, head) of max|Δ| / max|ref|, the
      patch's next to the current kernel's (bf16 P: within 1.25× of it; exact_p, a gate diagnostic: < 3e-5); and a torch
-     fp32 emulation of the three softmax forms (chunk-folded base, one online softmax, P520's per-tile reference)
+     fp32 emulation of the three softmax forms (chunk-folded base, one online softmax, P2025's per-tile reference)
  (b) batch invariance: rows of an 8192-row call bitwise equal in calls of 65 / 100 (shuffled) / 1000 (shuffled) / 4096
  (c) determinism: the 8192-row call repeated, bitwise
  (d) ms per call (hot, median): 4096 rows @0 / 32K / 128K, DSA partials (rank 0) + SWA (32 heads), and a 4096-row
@@ -225,7 +225,7 @@ if not a.time_only:
                             mt_ = st.amax(1)
                             mn = torch.maximum(mm, mt_)
                             f = torch.exp(mm - mn)
-                            if chunk == "tile":  # P against the tile's max (P520): o kept against ref
+                            if chunk == "tile":  # P against the tile's max (P2025): o kept against ref
                                 ref_ = torch.where((mm - mt_) > 64, mn, mt_)
                                 pl_ = torch.exp(st - ref_[:, None])
                                 ll = ll * f + pl_.sum(1) * torch.exp(ref_ - mn)

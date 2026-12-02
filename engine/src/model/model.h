@@ -41,7 +41,7 @@ namespace hy4 {
 // model/dfly.cc): drafts = the drafter's 5 proposals for positions pos + 1 … (greedy, from the target row that
 // produced `last`: its final hidden and the IndexPool selections of layers 25 / 29 / 33 / 37 / 41); conf = the
 // checkpoint's confidence head on each draft's corrected hidden h' (model.dfly_layers.confidence_head: fp32 bias +
-// Σ w·h', host, fixed order), read by P253's gate only; qp is not used.
+// Σ w·h', host, fixed order), read by P803's gate only; qp is not used.
 
 // P125 kv_pool: a step (or a spec round) needs pool chunks the pool does not have → KvFull (core/cache.h), thrown
 // before anything changed, on both ranks at the same call; the server ends that slot's request and goes on.
@@ -148,11 +148,11 @@ class Engine {
   // the first token of a sequence whose prompt ran in the last step (its logits row lrow), sampled as run() samples
   // (ctr = q.pos = the token's position); sets q.last, q.pos, q.src_ok. No drafts yet (spec_draft).
   int spec_first(SpecSeq& q, int lrow);
-  // drafts (greedy; P250: drawn from q for temp > 0) at the sequences' anchors (q.last at q.pos) from each slot's kept
+  // drafts (greedy; P3201: drawn from q for temp > 0) at the sequences' anchors (q.last at q.pos) from each slot's kept
   // source row (position q.pos − 1)
   void spec_draft(const std::vector<SpecSeq*>& seqs);
   // verify [last, drafts…] of every sequence in one target step, accept (greedy: the target's argmax; temp > 0:
-  // spec_accept with the greedy drafts' one-hot q, or — P250 — the q rows the drafts were drawn from), keep the
+  // spec_accept with the greedy drafts' one-hot q, or — P3201 — the q rows the drafts were drawn from), keep the
   // accepted rows, the source row, then draft the next round.
   // Returns per sequence the emitted tokens (1 … k + 1, ≤ cap). The caches and the history end as plain decoding of
   // the emitted tokens would have left them.
@@ -277,14 +277,14 @@ class Engine {
 
   // one layer's parts (rows of the step: M; seqs B)
   void attention(Layer& l, int L, int M, int B, int max_pos);
-  // side: q576_ (after event 0) and g_ (after event 1) come from the side stream (P203 attn_side, model.cc attention)
+  // side: q576_ (after event 0) and g_ (after event 1) come from the side stream (P754 attn_side, model.cc attention)
   void attn_dsa(AttnW& a, int d, int M, const bf16* x, const int* list, int ld, const AttnRow* rows, bf16* out,
                 bool side = false);
   void indexpool(AttnW& a, int d, int M, int B, int max_pos);
   void ffn(Layer& l, int M);
   void engram_layer(int e, int M);
 
-  // ---- step speed patches (model.cc; patches.def P201–P205) -------------------------------------------------------
+  // ---- step speed patches (model.cc; patches.def P201–P756) -------------------------------------------------------
   // the step's device work after the inputs are on the device (embed … the logits all-gather): eager or captured
   void forward(int M, int B, int R, int max_pos, int L0 = 0, int L1 = kLayers);  // (P383: layers L0 … L1 − 1)
   void run_graph(int M, int B, int R, int max_pos);  // P201 (below)
@@ -297,8 +297,8 @@ class Engine {
   // side streams: work of a decode / verify step (M ≤ 64: no EXL3 workspace) independent of the main chain on s_ —
   // s2_ the attention / shared-expert pieces, s3_ the early Engram work. side_fork(t): t waits for what s_ queued so
   // far; side_mark(t, k): event k at t's end; side_wait(k): s_ waits for event k (0 q576, 1 gate, 2 shared expert,
-  // 3 + e Engram layer e, 7 kv_a, 8 router, 9 P381's IndexPool proj + pool, 10 its SWA ring store); s4_ P206 / P207's
-  // short pieces, s6_ P381's. Each event is waited for before it is recorded again.
+  // 3 + e Engram layer e, 7 kv_a, 8 router, 9 P759's IndexPool proj + pool, 10 its SWA ring store); s4_ P757 / P758's
+  // short pieces, s6_ P759's. Each event is waited for before it is recorded again.
   cudaStream_t s2_ = nullptr, s3_ = nullptr, s4_ = nullptr, s6_ = nullptr;
   void *xws2_ = nullptr, *xws4_ = nullptr;  // s2_'s / s4_'s EXL3 workspaces (xws_side_ bytes: M ≤ 64)
   size_t xws_side_ = 0;
@@ -307,9 +307,9 @@ class Engine {
   void side_mark(cudaStream_t t, int k);
   void side_cut(cudaStream_t t);  // (model.cc: a non-kernel graph node at t's end before a join or fork into a PDL launch)
   void side_wait(int k);
-  bool side_attn_ = false, side_ffn_ = false, eng_early_ = false;  // this step's P203 / P204 / P205
-  bool side_route_ = false, side_kva_ = false;                      // P206 / P207
-  bool side_dec_ = false;                                           // P381 dec_side
+  bool side_attn_ = false, side_ffn_ = false, eng_early_ = false;  // this step's P754 / P755 / P756
+  bool side_route_ = false, side_kva_ = false;                      // P757 / P758
+  bool side_dec_ = false;                                           // P759 dec_side
   bool eng_joined_ = false;  // P383: s3_'s Engram work joined at the end of the step graph's first part
   int part_L1_ = kLayers;    // P383: the end of the part forward() makes (no P350 prefetch across a part's end)
   // P350 l2pf: paced L2 prefetches of the coming weights on s5_ in the collective windows (l2pf(): fork from s_ before
@@ -329,7 +329,7 @@ class Engine {
   uint8_t* in_h_[2] = {nullptr, nullptr};
   cudaEvent_t in_ev_[2] = {nullptr, nullptr};
   int in_k_ = 0;
-  // P205 engram_early: the 4 Engram layers' lookups + projections at the step start on s3_ (event 3 + e each)
+  // P756 engram_early: the 4 Engram layers' lookups + projections at the step start on s3_ (event 3 + e each)
   bf16* ep4_ = nullptr;  // [4][logit_rows][kEngramProjN]
   // P201 step_graph: one CUDA graph per step shape (M, B, R, stashed rows, P168 key copy, side patches, max_pos
   // bucket), captured the second time the shape comes, replayed after; at most kGraphs kept (least recently used out)
@@ -349,7 +349,7 @@ class Engine {
   static void dfly_delete(Dfly* d);
   std::unique_ptr<Dfly, void (*)(Dfly*)> dfl_{nullptr, &dfly_delete};
   void dfly_forward(const std::vector<SpecSeq*>& seqs);
-  void dfly_load_head();  // P254 draft_head (dfly.cc)
+  void dfly_load_head();  // P3203 draft_head (dfly.cc)
   void spec_commit(const std::vector<SpecSeq*>& seqs, const std::vector<int>& p0, const std::vector<int>& n,
                    const std::vector<int>& keep);
 };

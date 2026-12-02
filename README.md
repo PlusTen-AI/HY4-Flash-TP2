@@ -22,7 +22,7 @@ built-in DFly2 drafter, two-rail RDMA between them. No quality is traded for spe
 
 ```
 ┌──────────────────────────────────────────────────────────────────┬───────────────────────┐
-│ Hy4 flash on 2x DGX Spark · 131K-token context                   │            plus 1.0.0 │
+│ Hy4 flash on 2x DGX Spark · 131K-token context                   │            plus 1.1.0 │
 ├──────────────────────────────────────────────────────────────────┼───────────────────────┤
 │ one agent writing                                                │            66.1 tok/s │
 │   code · JSON · counting                                         │    76 · 87 · 98 tok/s │
@@ -46,7 +46,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.0.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.1.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash) (`1e3e400`) as quantized by
 [`turboderp/Hy4-flash-exl3`](https://huggingface.co/turboderp/Hy4-flash-exl3) (EXL3, three branches: see
 [Weights](#weights)) at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7
@@ -313,30 +313,29 @@ markers are control tokens.
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists 92 numbered patches, one line each, 80 on by
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 83 numbered patches, one line each, 80 on by
 default. The base implementation always stays; a patch adds a variant and has an off switch. A patch that changes
 arithmetic must be bitwise equal to the base (patch_check); the DFly2 ones change only the drafts or how many are
-verified, never the output distribution. Prefill kernels that sum in their own order (P510, P520) pass the
-reference gate instead.
+verified, never the output distribution. Prefill kernels that sum in their own order (P1308, P2025) pass the reference
+gate instead. Numbers are one list across the plus engines (common 1–999, formats 1000s, blocks 2000s, drafters 3000s,
+model-only 4000s); each renumbered line of patches.def ends with its earlier number (was P…).
 
 | Patches | What they do |
 | --- | --- |
-| 1–19 | Two-rail RDMA all-reduce, prefill GEMM tiles, a lossless 12-bit copy of bf16 weights, block verification |
-| 61–79 | Linears as programmatic dependents, prefill in lanes with async all-reduces, RDMA all-gathers |
-| 98–132 | Small-step linears, all-reduce planning, the KV pool, copy-engine staging |
-| 146–168 | Prefix checkpoints, copy drafts |
-| 182–210 | EXL3 decode launches, the prefill attention core, step CUDA graphs, side streams (attention, shared expert, Engram, router, kv_a) |
-| 230–261 | iHC in one pass, MoE routing, Engram projection; DFly2 drawn drafts, drafting graph, confidence gate, K4 draft head; prefill lanes and sequence-parallel projections |
-| 270–301 | MoE prefill gate/up and router, attention prefill partials, decode attention, EXL3 decode pipeline and epilogue |
-| 320–361 | EXL3 prefill tiles, indexer prefill, a paced L2 prefetch under the collectives, iHC launches |
-| 380–401 | Decode PDL, side stream and split step graph; drafting kernels; EXL3 paired launches |
-| 410–480 | MoE decode queue, long-context indexer scores, EXL3 two-tile loads, paired expert tile loads |
-| 510–520 | Prefill kernels in their own order: EXL3 128×128 tiles, a one-pass attention core |
-| 530–590 | Up to 16 sequences a step, more cached step graphs, EXL3 mid-size row kernels, verify-block attention and indexer rows, K3.5 / K3 expert tile quads |
-| 670–673 | The common layer's grouped linears and layer-program switches (Hy4's step does not take these paths) |
+| 1–168 | The common layer: two-rail RDMA all-reduce, all-gathers, the small-call path and copy-engine staging, prefill GEMM tiles, a lossless 12-bit copy of bf16 weights, small-step linears, block verification, prefill in lanes, the KV pool, prefix checkpoints, copy drafts |
+| 201–383, 530–531 | Step CUDA graphs (cut in parts, more of them cached), verify lengths by cost, prefill lanes and sequence-parallel projections, a paced L2 prefetch under the collectives, decode PDL, up to 16 sequences a step |
+| 670–673, 772 | The common layer's grouped linears and layer-program switches (Hy4's step does not take these paths) |
+| 751–759 | The drafting graph and its L2 prefetch; decode side streams (attention, shared expert, Engram, router, kv_a, IndexPool and the SWA ring) |
+| 803 | The DFly2 confidence gate |
+| 1300–1312 | EXL3 linears: decode launches (PDL, cluster-free splits, deep groups, finish, paired launches, epilogues, two-tile loads), prefill tiles (P1308 in its own order), mid-size row kernels |
+| 2020–2026 | The DSA / SWA attention core: prefill partials (P2025: one online softmax, the prefill rule), decode, verify-block rows |
+| 2114–2118 | IndexPool: prefill selection by a sampled bound, prefill projection and scores, long-context scores, verify-block rows |
+| 2410–2412 | iHC in one pass, its launches, the RMSNorm folded into it |
+| 2603–2604, 2709–2713 | MoE: decode and prefill routing, prefill gate/up, the decode queue, paired / quad expert tile loads |
+| 2800 | The Engram projection in 128×128 tiles |
+| 3201–3207 | DFly2: drawn drafts, the K4 draft head, drafting on a side stream, draft rows in place, argmax keys, the embedding half before the step |
 
-Off by default (measured, not faster here, or not lossless together with another): 132, 193, 210, 230, 252, 271,
-291, 382, 420, 440, 532, 590.
+Off by default (measured, not faster here, or not lossless together with another): 230, 772, 2023.
 
 ## Layout
 

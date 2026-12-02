@@ -267,7 +267,7 @@ for r in (0, 1):
     print(f"  rank {r}: vs fp64 {eq * 100:.3f} % equal to bf16(fp64), max {rel:.0f} bf16 ulp from it where |y| ≥ 1e-3 row rms · "
           f"T=1 / T=6 rows {'bitwise' if same_bi else 'DIFFERENT'}")
 
-# ---- 4b. P245 engram_proj128 vs the base ----
+# ---- 4b. P2800 engram_proj128 vs the base ----
 same = True
 for t in (65, 100, 1000, T):
     for r in (0, 1):

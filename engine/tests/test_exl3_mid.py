@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""test_exl3_mid.py — P540 exl3_mid: the EXL3 dense linears of a decode / verify step at the row counts of concurrent
+"""test_exl3_mid.py — P1309 exl3_mid: the EXL3 dense linears of a decode / verify step at the row counts of concurrent
 verify steps (M 12 … 128), real tensors of the sc_4.00bpw (K 8 / 6) and sc_3.50bpw (K 7 / 5) checkpoints.
-1. bitwise (default): in a decode step (exl3_dec_step), P540 (its table and each of its 3 kernels forced) and P540 off
+1. bitwise (default): in a decode step (exl3_dec_step), P1309 (its table and each of its 3 kernels forced) and P1309 off
    (the cluster kernel past 64 rows) == the cluster kernel (no ws, patches off) at M 12, 17, 24, 31, 33, 48, 64, 65,
-   96, 127, 128, three output modes (bf16 / acc at 24, 96, 128); rows 0…5 == the M = 6 defaults (P185 / P470 path)
+   96, 127, 128, three output modes (bf16 / acc at 24, 96, 128); rows 0…5 == the M = 6 defaults (P1301 / P1307 path)
 2. --bench: µs per call (CUDA graph of back-to-back calls over weight copies > L2, median of 9, best of 3 interleaved
-   rounds) at M 12 / 24 / 48 / 96 / 128: today (no decode step: P185 ≤ 16, cluster 17–64, P320 / P510 > 64) · decode step
-   without P540 (cluster) · P540 (its table) [· --variants: its kernels forced]; floor = max(bytes / 273 GB/s,
+   rounds) at M 12 / 24 / 48 / 96 / 128: today (no decode step: P1301 ≤ 16, cluster 17–64, P1304 / P1308 > 64) · decode step
+   without P1309 (cluster) · P1309 (its table) [· --variants: its kernels forced]; floor = max(bytes / 273 GB/s,
    FLOPs / 74 TF); step sums × calls a step
   tools/agent.sh exl3mid python3 engine/tests/test_exl3_mid.py --model /models/Hy4-flash-EXL3-4bpw \\
       --model35 /models/Hy4-flash-EXL3-3.5bpw
@@ -32,7 +32,7 @@ ap.add_argument("--bench", action="store_true")
 ap.add_argument("--only", default="")
 ap.add_argument("--ms", default="12,24,48,96,128")
 ap.add_argument("--k35", action="store_true", help="with --bench: the 3.5 checkpoint's shapes instead")
-ap.add_argument("--variants", action="store_true", help="with --bench: also P540's three kernels forced")
+ap.add_argument("--variants", action="store_true", help="with --bench: also P1309's three kernels forced")
 a = ap.parse_args()
 try:
     m = ext.load("exl3", ["src/kernels/exl3/exl3.cu", "src/kernels/misc/misc.cu", "src/model/patches.cc"],
@@ -47,7 +47,7 @@ torch.backends.cuda.matmul.allow_tf32 = False
 PATCHES = ("exl3_pdl", "exl3_nocl", "exl3_deep", "exl3_fin", "exl3_pf", "exl3_pf2", "exl3_w2", "exl3_pair",
            "exl3_epi", "exl3_mid", "exl3_mid_fr", "exl3_mid_pair", "exl3_mid_tk")
 NEW = ("exl3_mid", "exl3_mid_fr", "exl3_mid_pair", "exl3_mid_tk")
-DEF = {p: p not in NEW for p in PATCHES}  # patches.def defaults (P540 / P543 / P544 off)
+DEF = {p: p not in NEW for p in PATCHES}  # patches.def defaults (P1309 / P1310 / P1311 off)
 R1 = {"exl3_mid": True}  # round 1
 R2 = {"exl3_mid": True, "exl3_mid_fr": True, "exl3_mid_pair": True, "exl3_mid_tk": True}  # round 2
 
@@ -108,7 +108,7 @@ torch.manual_seed(0)
 def check():
     global ok
     MS = (12, 17, 24, 31, 33, 48, 64, 65, 96, 127, 128)
-    print("[mid] 1. bitwise vs the cluster kernel (no ws, patches off), dec rows 128: P540 on · off; rows 0…5 vs M 6 "
+    print("[mid] 1. bitwise vs the cluster kernel (no ws, patches off), dec rows 128: P1309 on · off; rows 0…5 vs M 6 "
           "defaults")
     for name, d, idx in SRC:
         for tag, key, sl, _ in DEC:
@@ -150,7 +150,7 @@ def check():
             del tr, su, sv
 
 
-GRP = (  # tag, kind (bind/exl3.cpp group), a, slice, b, slice, calls a step (model.cc's P400 / P401 / P544 calls)
+GRP = (  # tag, kind (bind/exl3.cpp group), a, slice, b, slice, calls a step (model.cc's P1305 / P1306 / P1311 calls)
     ("qa+kva", 0, "model.layers.2.self_attn.q_a_proj", {}, "model.layers.2.self_attn.kv_a_proj_with_mqa", {}, 42),
     ("sh_gate+up", 1, "model.layers.2.mlp.shared_experts.gate_proj", {"out": 768},
      "model.layers.2.mlp.shared_experts.up_proj", {"out": 768}, 41),
@@ -167,15 +167,15 @@ def gload(d, idx, ka, sa, kb, sb):
 
 
 def gcheck():
-    """P400 / P401 / P544: the group calls (exl3_linear2 / _silu / _round / _acc_bf16) == the base sequence"""
+    """P1305 / P1306 / P1311: the group calls (exl3_linear2 / _silu / _round / _acc_bf16) == the base sequence"""
     global ok
-    print("[mid] 1b. group calls (P400 / P401 ≤ 16 rows, P544 above) vs the base calls + misc kernels (patches off), "
+    print("[mid] 1b. group calls (P1305 / P1306 ≤ 16 rows, P1311 above) vs the base calls + misc kernels (patches off), "
           "decode step, M 1 … 128")
     for name, d, idx in SRC:
         for tag, kind, ka, sa, kb, sb, _ in GRP:
             tr0, su0, sv0, tr1, su1, sv1 = gload(d, idx, ka, sa, kb, sb)
             bad = []
-            for M in (1, 6, 9, 12, 16, 17, 24, 33, 48, 64, 65, 96, 127, 128):  # (≤ 16: P400 / P401's own path)
+            for M in (1, 6, 9, 12, 16, 17, 24, 33, 48, 64, 65, 96, 127, 128):  # (≤ 16: P1305 / P1306's own path)
                 x = torch.randn(M, su0.numel(), device="cuda").bfloat16()
                 y0 = torch.randn(M, sv0.numel(), device="cuda")
                 setp(**{p: False for p in PATCHES})
@@ -193,8 +193,8 @@ def gcheck():
 def bench():
     DM = [int(v) for v in a.ms.split(",")]
     name, d, idx = SRC[1] if a.k35 and len(SRC) > 1 else SRC[0]
-    VS = (("today", {}, 64), ("cluster", {}, 128), ("P540", R1, 128), ("R2", R2, 128))
-    if a.variants:  # P540's three kernels forced
+    VS = (("today", {}, 64), ("cluster", {}, 128), ("P1309", R1, 128), ("R2", R2, 128))
+    if a.variants:  # P1309's three kernels forced
         VS += tuple((nm, {"exl3_mid": True, "var": v}, 128) for v, nm in ((1, "mid"), (2, "P320k"), (3, "tiled"),
                                                                            (4, "tk")))
     print(f"[mid] 2. {name}: µs per call M {' / '.join(map(str, DM))}: " + " · ".join(v[0] for v in VS)
@@ -238,8 +238,8 @@ def bench():
               + f" (floor {tot[M][-1] / 1e3:.2f})")
     if a.only or a.variants:
         return
-    # the four group calls as model.cc makes them (defaults: P400 / P401 on): today · P540 · P543 · P543 + P544
-    GV = (("today", {}, 64), ("P540", R1, 128), ("R2", R2, 128))
+    # the four group calls as model.cc makes them (defaults: P1305 / P1306 on): today · P1309 · P1310 · P1310 + P1311
+    GV = (("today", {}, 64), ("P1309", R1, 128), ("R2", R2, 128))
     print("[mid] 3. group calls µs M " + " / ".join(map(str, DM)) + ": " + " · ".join(v[0] for v in GV))
     single = {t: n for t, _, _, n in DEC}
     gsum = {M: [0.0] * len(GV) for M in DM}

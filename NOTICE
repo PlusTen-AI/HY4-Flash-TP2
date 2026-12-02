@@ -14,8 +14,8 @@ This product includes code ported from or written after:
   TensorFold (https://github.com/ashhart/TensorFold @ 73acccd), Apache-2.0 — EXL3 kernels on GB10: the structure of
     engine/src/kernels/exl3/exl3.cu, exl3_common.cuh, exl3_dq.cuh (lane form), exl3_tiled.cuh, p320_pf.cuh,
     p510_pf2.cuh and engine/src/kernels/moe/moe.cu (each file says so).
-  DeepSeekV4.1-Flash-Pico, MIT License, Copyright (c) 2026 Andy Shu — the host staging region of the RDMA all-reduce
-    (engine/src/kernels/comm/rdma_ar.cu, P132), the ring transport of more than two nodes
+  DeepSeekV4.1-Flash-Pico, MIT License, Copyright (c) 2026 Andy Shu — the host NUMA-node pinned regions of the RDMA
+    zero-copy puts (engine/src/kernels/comm/rdma_ar.cu zc_alloc), the ring transport of more than two nodes
     (engine/src/kernels/comm/ring.{h,cu}: its all-exchange with neighbour relays, buffer sets and flow control —
     written anew), and the design of copy drafts (server/copy_draft.py; the design only, no code). The paced L2
     prefetch of engine/src/kernels/misc/p350_l2pf.cuh follows Pico's and TensorFold's measurement on GB10 (the

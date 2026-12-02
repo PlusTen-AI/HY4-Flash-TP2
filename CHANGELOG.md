@@ -2,6 +2,13 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.1.0 — 2026-12-02
+- kernels moved into the common layer's library (`engine/src/kernels/`: moe_common, latent, idxsel): one skeleton per family with this engine's policies (accumulation order, rounding, split rules) as constants — the same kernels and the same bits; each family was compared bit for bit with the old kernel on random inputs and timed (no slowdown)
+- the same output: patch_check's golden stages are bitwise 1.0.0's (15 of 15)
+- patch numbers follow one list across the engines of this family (common 1–999, formats 1000s, blocks 2000s, drafters 3000s, model-only 4000s); every patch keeps its name — `HY4_PATCHES` and settings are unchanged — and `patches.def` notes the old number (`was P…`)
+- removed patches that stayed off because they measured no gain or a loss: `rdma_numa`, `ar_graph_seq`, `moe_pf_dncomb`, `attn_pv16`, `ihc_pfnorm`, `draft_hpre16`, `draft_subhead`, `draft_subq`, `draft_bf16` — `HY4_PATCHES` naming one of them is an unknown-patch error
+- tools: `engine/tests/patch_screen.py` measures every runtime patch once against the defaults in one load (A/B/A, a re-measure for any change beyond the noise, the output compared bit for bit) and reports it — it writes no defaults
+
 ## 1.0.0 — 2026-12-02
 - the engine and server on a common layer shared, file for file, with the other GB10 engines of this family: a fixed engine interface (iface 1, docs/iface.md — `init(cfg)` returns the engine's facts, which the server checks; every fill / step / run names its kind, and Hy4's binding keeps 0.2.2's rule: the step's shape picks the kernels), the common server (main, scheduler, KV guard, HTTP front, chat front, settings, control) in place of 0.2.2's own, and the model's part in `server/model.py`, `server/chat_model.py`, `server/proto/` (was `server/hy4_proto/`; the template and the tool argument typing unchanged) and `serve.model.toml`
 - the same output: patch_check's golden stages are bitwise 0.2.2's (15 of 15; the common patch_check names three of them draft_* for dfly_*), and a server session passed (smoke, tools, thinking with the loop guard, the same tokens alone / at once / again for sampled and greedy requests, prefix reuse ≥ 99.7 %, `/metrics` the same 38 names)

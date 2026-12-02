@@ -6,7 +6,7 @@
 3. y (fp32) vs exl3_ref.linear: max |Δ| / max |y| (fp32 sum order only); bf16 out == bf16(fp32 out), acc == y0 + out
 4. batch invariance, bitwise: rows of M = 1, 6, 64, 4096 (and the fused kernel at 4096) == the same rows at M = 8192
 5. ms per call (CUDA events, median of 20): M = 1, 6 L2-cold → GB/s; dense gate / up at M = 4096 → TFLOPS
-6. patches (P182 exl3_pdl, P185 exl3_nocl) bitwise == base: y at M = 1, 6, 16 (fused path), the three output modes;
+6. patches (P1300 exl3_pdl, P1301 exl3_nocl) bitwise == base: y at M = 1, 6, 16 (fused path), the three output modes;
    then µs per call base vs patch at M = 1, 6: one L2-cold call, and a back-to-back chain over weight copies (> L2;
    where PDL acts)
 7. --dec: every decode / verify linear shape of a step (rank 0), M = 1 / 6: µs one L2-cold call / a CUDA graph of
@@ -37,7 +37,7 @@ ap.add_argument("--dec", action="store_true", help="step 7 only: every decode / 
 ap.add_argument("--pred", type=int, default=0, help="with --dec: graph calls behind an ordinary kernel (1)")
 ap.add_argument("--only", default="", help="with --dec: these tags only (comma list)")
 ap.add_argument("--dec-check", action="store_true", help="with --dec: also bitwise == the base (patches off) at M 1…16, 64")
-ap.add_argument("--grp", action="store_true", help="step 8 only: P400 / P401 group calls, bitwise vs off at M 1…64, µs")
+ap.add_argument("--grp", action="store_true", help="step 8 only: P1305 / P1306 group calls, bitwise vs off at M 1…64, µs")
 a = ap.parse_args()
 try:
     m = ext.load("exl3", ["src/kernels/exl3/exl3.cu", "src/kernels/misc/misc.cu", "src/model/patches.cc"],
@@ -126,10 +126,10 @@ def gates():
             print(f"  {tag} M={M} ({'tiled' if ws else 'fused'}): max rel {rel:.2e} · bf16 {'ok' if eb else 'DIFF'} · "
                   f"acc {'ok' if ea else 'DIFF'} · fp32 x {'ok' if ef else 'DIFF'}")
 
-    # P510 exl3_pf2 (prefill rule 11-28: its own accumulation order on in, out ≥ 3072, M > 64) is not the decode chain:
-    # on those shapes the decode-chain rows are compared with M = 8192 under P510 off, and P510's own rows (4096) with
+    # P1308 exl3_pf2 (prefill rule 11-28: its own accumulation order on in, out ≥ 3072, M > 64) is not the decode chain:
+    # on those shapes the decode-chain rows are compared with M = 8192 under P1308 off, and P1308's own rows (4096) with
     # its M = 8192 (prefill batch invariance; its error level vs fp64: test_exl3_pf.py --exact)
-    print("[exl3] 4. batch invariance (bitwise vs the rows at M = 8192, tiled; P510 shapes: chain rows vs P510 off)")
+    print("[exl3] 4. batch invariance (bitwise vs the rows at M = 8192, tiled; P1308 shapes: chain rows vs P1308 off)")
     for tag in ("dense_gate(K6)", "dense_down(K6)", "q_b_swa(K8)"):
         tr, su, sv = W[tag]
         p510 = su.numel() >= 3072 and sv.numel() >= 3072 and m.get_patch("exl3_pf2")
@@ -145,7 +145,7 @@ def gates():
             if p510 and M == 4096 and ws:
                 e = same(m.linear(tr, su, sv, x[:M].contiguous(), 0, ws), pf2[:M])
                 ok &= e
-                res.append(f"4096(P510 vs P510) {'=' if e else 'DIFF'}")
+                res.append(f"4096(P1308 vs P1308) {'=' if e else 'DIFF'}")
                 m.set_patch("exl3_pf2", False)
             e = same(m.linear(tr, su, sv, x[:M].contiguous(), 0, ws), full[:M])
             if p510 and M == 4096 and ws:
@@ -171,7 +171,7 @@ def patches():
     for tag in ("q_b_swa(K8)", "dense_gate(K6)", "dense_down(K6)", "lm_head(K6)"):
         tr, su, sv = W[tag]
         res = []
-        for M in (1, 6, 16):  # the fused path (ws given: P185's partials)
+        for M in (1, 6, 16):  # the fused path (ws given: P1301's partials)
             x = torch.randn(M, su.numel(), device="cuda").bfloat16()
             modes = ((0, None), (1, None), (2, torch.ones(M, sv.numel(), device="cuda")))
             setp()
@@ -313,11 +313,11 @@ GP = {0: ("exl3_pair",), 1: ("exl3_pair", "exl3_epi"), 2: ("exl3_epi",), 3: ("ex
 
 
 def grp():
-    """step 8: P400 exl3_pair / P401 exl3_epi — the model.cc call (patch, else the base calls + misc kernels): outputs
+    """step 8: P1305 exl3_pair / P1306 exl3_epi — the model.cc call (patch, else the base calls + misc kernels): outputs
     bitwise on == off at M 1…64; µs per call, CUDA graph of back-to-back calls over weight copies behind an ordinary
     kernel (its time subtracted), off → on"""
     global ok
-    print("[exl3] 8. group calls (P400 / P401): bitwise on == off, graph µs off → on")
+    print("[exl3] 8. group calls (P1305 / P1306): bitwise on == off, graph µs off → on")
     tot = {M: [0.0, 0.0] for M in DM}
 
     def setp(kind, on):

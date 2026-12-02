@@ -76,7 +76,7 @@ torch.manual_seed(0)
 for p in MINE:
     m.set_patch(p, False)
 if a.check:
-    print("[exl3pf] patches vs base (bitwise, tiled path; P320 only — P510 has its own chain: --exact)")
+    print("[exl3pf] patches vs base (bitwise, tiled path; P1304 only — P1308 has its own chain: --exact)")
     for tag, key, sl, n in PF:
         if a.only and tag not in a.only.split(","):
             continue
@@ -91,7 +91,7 @@ if a.check:
                     m.set_patch(p, False)
                 base = m.linear(tr, su, sv, xm, mode, True, None if y0 is None else y0.clone())
                 e = True
-                for q in range(1):  # P320 (same chain); P510 is checked by --exact
+                for q in range(1):  # P1304 (same chain); P1308 is checked by --exact
                     for pi, p in enumerate(MINE):
                         m.set_patch(p, pi <= q)
                     e &= same(m.linear(tr, su, sv, xm, mode, True, None if y0 is None else y0.clone()), base)
@@ -121,9 +121,9 @@ def run(p_on, tr, su, sv, x, mode=0, y0=None):
 
 
 if a.exact:
-    # (a) error vs fp64 (same xh / W' operands; exact sums, exact output transform) for P320 and P510;
-    # (b) P510 rows bitwise the same for M 65 … 8192 and shuffled rows; (c) repeated runs identical; modes 1 / 2 = 0
-    print("[exl3pf] P510 proof: error vs fp64 (rows 0..1023 of M 8192), invariance, determinism")
+    # (a) error vs fp64 (same xh / W' operands; exact sums, exact output transform) for P1304 and P1308;
+    # (b) P1308 rows bitwise the same for M 65 … 8192 and shuffled rows; (c) repeated runs identical; modes 1 / 2 = 0
+    print("[exl3pf] P1308 proof: error vs fp64 (rows 0..1023 of M 8192), invariance, determinism")
     NEW = ("exl3_pf2",)
     for tag, key, sl, n in PF:
         if a.only and tag not in a.only.split(","):
@@ -137,13 +137,13 @@ if a.exact:
             * sv.double()
         del xh, wp, z
         ys = {}
-        for name, on in (("P320", ("exl3_pf",)), ("P510", NEW)):
+        for name, on in (("P1304", ("exl3_pf",)), ("P1308", NEW)):
             y = run(on, tr, su, sv, x)
             ys[name] = y
         rms = ex.pow(2).mean().sqrt().item()
         err = {k: ((v[:1024].double() - ex).pow(2).mean().sqrt().item() / rms,
                    (v[:1024].double() - ex).abs().max().item() / rms) for k, v in ys.items()}
-        yn = ys["P510"]
+        yn = ys["P1308"]
         inv = True
         for M in (65, 100, 1000, 4097, 8191):
             inv &= same(run(NEW, tr, su, sv, x[:M].contiguous()), yn[:M])
@@ -156,10 +156,10 @@ if a.exact:
             del os.environ["HY4_PF2_BM"]
         y0 = torch.randn(8192, sv.numel(), device="cuda")
         md = same(run(NEW, tr, su, sv, x, 1), yn.bfloat16()) and same(run(NEW, tr, su, sv, x, 2, y0), y0 + yn)
-        good = inv and det and md and err["P510"][0] <= 1.25 * err["P320"][0]
+        good = inv and det and md and err["P1308"][0] <= 1.25 * err["P1304"][0]
         ok &= good
-        print(f"  {tag:10s} {su.numel():5d}->{sv.numel():5d} K{tr.shape[2] // 16}: rel rms / max err P320 "
-              f"{err['P320'][0]:.3e} / {err['P320'][1]:.3e} · P510 {err['P510'][0]:.3e} / {err['P510'][1]:.3e} · "
+        print(f"  {tag:10s} {su.numel():5d}->{sv.numel():5d} K{tr.shape[2] // 16}: rel rms / max err P1304 "
+              f"{err['P1304'][0]:.3e} / {err['P1304'][1]:.3e} · P1308 {err['P1308'][0]:.3e} / {err['P1308'][1]:.3e} · "
               f"rows M65…8191+shuffle+BM64/128 {'=' if inv else 'DIFF'} · repeat {'=' if det else 'DIFF'} · "
               f"modes {'=' if md else 'DIFF'}{'' if good else '  FAIL'}")
         del x, ys, yn, ex

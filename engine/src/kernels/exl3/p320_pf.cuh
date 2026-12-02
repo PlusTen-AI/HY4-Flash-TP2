@@ -1,4 +1,4 @@
-// p320_pf.cuh — P320 exl3_pf (included by exl3.cu after exl3_tiled.cuh): the large-M path of exl3_linear, the same
+// p320_pf.cuh — P1304 exl3_pf (included by exl3.cu after exl3_tiled.cuh): the large-M path of exl3_linear, the same
 // chain as tiled::kernel (so the same bits as every other path):
 //   per output the S groups' chains over ascending k16 tiles from +0 (mma.m16n8k16 with the same operands: A by
 //   ldmatrix of xh, B by lane_frag of the trellis), folded v = G0, v += G1, …, then the output transform.

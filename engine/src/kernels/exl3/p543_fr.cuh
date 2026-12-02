@@ -1,17 +1,17 @@
-// p543_fr.cuh — P543 exl3_mid_fr and P544 exl3_mid_pair (included by exl3.cu after p540_mid.cuh): P540's mid kernel
+// p543_fr.cuh — P1310 exl3_mid_fr and P1311 exl3_mid_pair (included by exl3.cu after p540_mid.cuh): P1309's mid kernel
 // (decode-step calls of 17 … 128 rows whose mid_variant is the mid kernel: the narrow outputs) with the rotation in
 // the CTA's prologue instead of rot_kernel + an ordinary launch — one launch less, and the weight prefetch before
-// griddepcontrol.wait (P182's form) under the previous kernel:
+// griddepcontrol.wait (P1300's form) under the previous kernel:
 //   CTA (column block nb, row block rb, group s) requests its first PF k tiles, waits, rotates its rows' k range
 //   [s·T·16, (s+1)·T·16) into shared memory as the A fragments [k tile][row tile][32 lanes] (the fused kernel's
-//   prologue, rows past M zeros), then runs P540's chain with every fragment resident (no ring, no barrier in the loop)
+//   prologue, rows past M zeros), then runs P1309's chain with every fragment resident (no ring, no barrier in the loop)
 //   and stores the group's partial rows; the finish sums them. The same rot128 values, fragments, chains and sums as
-//   P540 / the base: same bits.
-// P544 (exl3.cu mid_pair / mid_one): the calls model.cc makes through exl3_linear2 / _silu / _round / _acc_bf16
-// (P400 / P401's API, there M ≤ 16) at 17 … 128 rows of the mid kernel's / P545's shapes: a pair as one grid (matrix
+//   P1309 / the base: same bits.
+// P1311 (exl3.cu mid_pair / mid_one): the calls model.cc makes through exl3_linear2 / _silu / _round / _acc_bf16
+// (P1305 / P1306's API, there M ≤ 16) at 17 … 128 rows of the mid kernel's / P1312's shapes: a pair as one grid (matrix
 // 0's CTAs, then matrix 1's — this file's k2, p540_mid.cuh's k2 after one rotation launch, or p545_tk.cuh's kernel2)
-// and P400's finish kernels (fin2 / fin1: the base sums, silu_mul / f32_round_bf16 / f32_to_bf16 folded in) — same
-// bits. P543 is used at ≤ 32 rows only (exl3.cu use_fr: measured slower above).
+// and P1305's finish kernels (fin2 / fin1: the base sums, silu_mul / f32_round_bf16 / f32_to_bf16 folded in) — same
+// bits. P1310 is used at ≤ 32 rows only (exl3.cu use_fr: measured slower above).
 #pragma once
 
 namespace hy4 {
@@ -184,7 +184,7 @@ void launch2(const A1& a0, const A1& a1, cudaStream_t st) {
   CUDA_CHECK(cudaLaunchKernelEx(&c, k2<K, bf16>, a0, a1, ctas(a0)));
 }
 
-// the base finish (finish_kernel<OUT, S>, P301 form) of a P543 call
+// the base finish (finish_kernel<OUT, S>, P1303 form) of a P1310 call
 template <int OUT>
 void finish(const A1& a, void* y, cudaStream_t st) {
   cudaLaunchAttribute at[1];
@@ -197,7 +197,7 @@ void finish(const A1& a, void* y, cudaStream_t st) {
   else if (S == 8) CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT, 8>, a.z, a.svh, y, a.M, a.out, S));
   else CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT>, a.z, a.svh, y, a.M, a.out, S));
 }
-// P400 / P401's finish kernels read an FArgs (z, svh, M, out, S)
+// P1305 / P1306's finish kernels read an FArgs (z, svh, M, out, S)
 FArgs fargs(const A1& a) {
   FArgs f{};
   f.svh = a.svh, f.M = a.M, f.out = a.out, f.S = a.S, f.z = a.z;

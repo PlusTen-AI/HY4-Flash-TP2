@@ -1,4 +1,4 @@
-// p410_moe_dec_q.cuh — P410 moe_dec_q (included by moe.cu inside its anonymous namespace): decode / verify experts
+// p410_moe_dec_q.cuh — P2711 moe_dec_q (included by moe.cu inside its anonymous namespace): decode / verify experts
 // (2 ≤ T ≤ 32) as two launches instead of five, the expert streams cut into warp-sized units from an integer work queue.
 //   k_prep   one CTA: lets k_dq launch at once (programmatic dependent), k_plan1's plan (16-row items), then `ready`
 //            (fence + flag) — k_dq never waits for k_prep to end
@@ -27,7 +27,7 @@ constexpr int kG = 8;                                   // weight words a lane l
 constexpr int kNM = 2;  // tiles a unit: gate + up of a column tile / two down tiles (measured: 1 is not faster at T ≤ 6)
 constexpr int kUnitsR = 4;                              // rotation units a pair: (matrix, half of the 12 blocks)
 constexpr int kTMin = 2;  // T = 1 keeps the base: its one-wave kernels leave gaps the shared expert's side stream uses
-                          // (verify step 1 row: +0.18 ms with P410; 2 rows −0.14)
+                          // (verify step 1 row: +0.18 ms with P2711; 2 rows −0.14)
 
 struct Ctr {                    // all 0 between calls
   unsigned q;                   // work queue (k_prep: 0)
@@ -57,14 +57,8 @@ __device__ __forceinline__ void ldcg4(const bf16* p, float (&v)[4]) {
   v[0] = a.x, v[1] = a.y, v[2] = b.x, v[3] = b.y;
 }
 // warp-wide ticket (the last-block pattern per warp): every lane's stores fenced, one integer add, the old count to
-// all lanes; the caller that is last fences again before reading the others' stores
-__device__ __forceinline__ unsigned ticket(unsigned* c, int lane) {
-  __threadfence();
-  __syncwarp();
-  unsigned old = 0;
-  if (lane == 0) old = atomicAdd(c, 1u);
-  return __shfl_sync(0xffffffffu, old, 0);
-}
+// all lanes; the caller that is last fences again before reading the others' stores (kernels/moe_common/sync.cuh)
+using moe_common::ticket;
 
 struct Args {
   ExpArgs a;      // the base's views (W, xl, xh, xd, o, wts, P; items / info / members read after `ready`)
@@ -143,7 +137,7 @@ __device__ __forceinline__ void gu_unit(const Args& A, int j, int m0, int nt, in
   constexpr size_t kS = size_t(kNtGU) * 2 * TL::kW;
   const int4 it = __ldcg(A.a.items + j);
   const int e = it.x, g = lane >> 2, t = lane & 3, P = A.a.P;
-  const uint32_t* wt = A.a.W.tgu + size_t(e) * moe_tgu_words(K2) + size_t(nt) * (2 * TL::kW);  // the pair (P480: Pair<K2, IL>)
+  const uint32_t* wt = A.a.W.tgu + size_t(e) * moe_tgu_words(K2) + size_t(nt) * (2 * TL::kW);  // the pair (P2712: Pair<K2, IL>)
   uint32_t wn[G][NM], an[G][NM][4];
 #pragma unroll
   for (int i = 0; i < G; ++i)

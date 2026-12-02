@@ -15,3 +15,14 @@ common = ""
 # model files that replace a common file of the same path (each with its reason)
 overrides = [
 ]
+# common files this engine's repo does not have (tools/export.sh leaves them out): the tests of the kernel libraries
+# it does not build (gemm, mhc, delta; their headers stay — common/engine/src/kernels)
+omit = [
+  "engine/tests/bind/gemmlib.cpp",
+  "engine/tests/bind/gemmlib_inst.cu",
+  "engine/tests/bind/mhclib.cpp",
+  "engine/tests/bind/mhclib_k.cu",
+  "engine/tests/test_delta.py",
+  "engine/tests/test_gemmlib.py",
+  "engine/tests/test_mhc.py",
+]

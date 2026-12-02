@@ -73,7 +73,7 @@ int dfly_k(int L) {
   if (const char* e = std::getenv("HY4_SYNC")) set_sync_mode(std::atoi(e));
   return true;
 }();
-// P361 ihc_norm (forward, decode / verify): the sublayer's post-all-reduce RMSNorm left to the next ihc_pre_norm
+// P2412 ihc_norm (forward, decode / verify): the sublayer's post-all-reduce RMSNorm left to the next ihc_pre_norm
 bool g_defer_a = false, g_defer_f = false;
 // HY4_EXACT_P=1 (gate diagnostics only, not a serving option): attention P as bf16 hi + lo instead of bf16 (attn.h
 // exact_p) — separates FlashMLA's P rounding point from everything else when comparing with the fp32 reference
@@ -174,7 +174,7 @@ void Engine::load_attn(AttnW& a, const std::string& p, bool dsa, bool indexer) {
   if (kvb.size() != size_t(32) * 448 * kKvLora * 2) qlog::fail("load", "%skv_b_proj: %zu B", q.c_str(), kvb.size());
   AttnWkvb all;
   prep_wkvb(this, kvb, 32, all, [](Engine* e, size_t n) { return e->dev_alloc(n); }, s_);
-  if (patch::on(patch::attn_kvb12) && !all.uk_lo)  // P291: a 12-bit copy of W_UK (absorb)
+  if (patch::on(patch::attn_kvb12) && !all.uk_lo)  // P2023: a 12-bit copy of W_UK (absorb)
     attn_wkvb_pack12(reinterpret_cast<const uint16_t*>(kvb.data()), 32, all,
                      [](void* e, size_t n) { return static_cast<Engine*>(e)->dev_alloc(n); }, this);
   a.uk = all;
@@ -254,10 +254,10 @@ void Engine::load_experts(FfnW& f, const std::string& p) {
     jobs.push_back({k + "svh", svh_d.data() + size_t(e) * kLatent});
   }
   w_->read_many(jobs);
-  // gate / up slices → tgu [e][96 kt][48 nt][2][kTW words]; P480: then every tile pair (tgu: gate | up, td: 2j | 2j + 1)
+  // gate / up slices → tgu [e][96 kt][48 nt][2][kTW words]; P2712: then every tile pair (tgu: gate | up, td: 2j | 2j + 1)
   // word-interleaved for the kernels' 8-byte loads (moe_pair_interleave)
   const bool il = patch::on(patch::moe_pair_ld);
-  // P550: then the pairs as quads (moe_quad_pack) — K 3.5 / K 3 experts only (K 4's 256 B pairs read at the full rate)
+  // P2713: then the pairs as quads (moe_quad_pack) — K 3.5 / K 3 experts only (K 4's 256 B pairs read at the full rate)
   const bool quad = il && k2 != 8 && patch::on(patch::moe_quad_ld);
   auto pack = [&](int e0, int e1) {
     for (int e = e0; e < e1; e++)
@@ -332,8 +332,8 @@ void Engine::load_layer(int i) {
       xws_bytes_ = std::max(xws_bytes_, exl3_ws_bytes(*m, c_.max_rows));
       xws_side_ = std::max(xws_side_, exl3_ws_bytes(*m, std::min(c_.logit_rows, kDecRowsMax)));  // (P530: ≤ 128)
     }
-  if (l.a.qa.trellis && f.gate.trellis) {  // P400 / P544 pairs (q_a + kv_a, shared gate + up): both partials in one ws
-    const int pr = std::min(c_.logit_rows, kDecRowsMax);  // (P544: up to 128 rows)
+  if (l.a.qa.trellis && f.gate.trellis) {  // P1305 / P1311 pairs (q_a + kv_a, shared gate + up): both partials in one ws
+    const int pr = std::min(c_.logit_rows, kDecRowsMax);  // (P1311: up to 128 rows)
     const size_t p = std::max(exl3_ws_bytes2(l.a.qa, l.a.kva, pr), exl3_ws_bytes2(f.gate, f.up, pr));
     xws_bytes_ = std::max(xws_bytes_, p), xws_side_ = std::max(xws_side_, p);
   }
@@ -397,7 +397,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   if (lm_.out != kVh) qlog::fail("load", "lm_head: %d vocabulary rows a rank, expected %d", lm_.out, kVh);
   xws_bytes_ = std::max(xws_bytes_, exl3_ws_bytes(lm_, std::max(LR, kDflyBlock * S)));
   grow_xws();
-  // the side streams' own EXL3 workspaces (P185's decode partials; side work only at M ≤ 64)
+  // the side streams' own EXL3 workspaces (P1301's decode partials; side work only at M ≤ 64)
   CUDA_CHECK(cudaMalloc(&xws2_, std::max<size_t>(xws_side_, 256)));
   CUDA_CHECK(cudaMalloc(&xws4_, std::max<size_t>(xws_side_, 256)));
 
@@ -836,18 +836,18 @@ void Engine::tap(void* dst, const void* src, long ld, int width) {
   gather_rows(src, ld, d_taps_, int(taps_.size()), dst, width, width, s_);
 }
 
-// ---- side streams (P203–P205) ---------------------------------------------------------------------------------------
+// ---- side streams (P754–P756) ---------------------------------------------------------------------------------------
 void Engine::side_fork(cudaStream_t t) {
   CUDA_CHECK(cudaEventRecord(ev_fork_, s_));
   CUDA_CHECK(cudaStreamWaitEvent(t, ev_fork_, 0));
 }
 void Engine::side_mark(cudaStream_t t, int k) { CUDA_CHECK(cudaEventRecord(ev_side_[k], t)); }
-// In a captured graph (P201 step, P251 draft): an external event record on t (an event-record node, not a kernel) as
+// In a captured graph (P201 step, P751 draft): an external event record on t (an event-record node, not a kernel) as
 // t's last node, so a programmatic launch that depends on t's work takes an ordinary edge from it instead of a second
 // programmatic edge beside its own stream's predecessor's — with two programmatic in-edges a kernel read rows its
 // predecessors had not finished in some replays (the DSA gate → attn_out join: cold prefill of 33–35 rows, 6 different
 // last rows in 6 runs; engine/tests/sched_exact.py). The rule (base core/program's Sides::cut): a cut at the end of
-// every side chain joined right before a programmatic launch (P380 attention / IndexPool kernels, P182 EXL3, P360 iHC,
+// every side chain joined right before a programmatic launch (P380 attention / IndexPool kernels, P1300 EXL3, P2411 iHC,
 // P077 collectives), and on t before a fork whose first launch is programmatic while t's last node is a kernel. A cut
 // delays its join by up to ~10 µs when the side work ends after the main work. Eager: nothing.
 void Engine::side_cut(cudaStream_t t) {
@@ -896,7 +896,7 @@ void Engine::l2pf(int w) {
 // ---- one layer --------------------------------------------------------------------------------------------------------
 // IndexPool of DSA layer d over the step's rows (x = inp_, c_q = cq_) → d_idx_ [M][2048], the same on both ranks
 void Engine::indexpool(AttnW& a, int d, int M, int B, int max_pos) {
-  if (side_dec_) {  // P381: proj + pool issued on s6_ at the attention's start (attention())
+  if (side_dec_) {  // P759: proj + pool issued on s6_ at the attention's start (attention())
     exl3_linear(a.iq, cq_, M, kQLora, qi_, s_, xws_);
     side_wait(9);
   } else {
@@ -959,7 +959,7 @@ void Engine::attn_dsa(AttnW& a, int d, int M, const bf16* x, const int* list, in
 
 void Engine::attention(Layer& l, int L, int M, int B, int max_pos) {
   AttnW& a = l.a;
-  // P203 attn_side: the pieces that do not wait for the attention core run on s2_ under the main chain — SWA: the
+  // P754 attn_side: the pieces that do not wait for the attention core run on s2_ under the main chain — SWA: the
   // gate projection (input only) under q / kv / the core; DSA: q_b + absorb (c_q) under the IndexPool selection and
   // its candidate all-gather, then the gate under the core and the (o, lse) exchange. The same kernels on the same
   // operands: the same bits.
@@ -970,16 +970,16 @@ void Engine::attention(Layer& l, int L, int M, int B, int max_pos) {
     side_cut(s2_);  // (joined right before attn_out's programmatic launch)
     side_mark(s2_, 1);
   }
-  if (side_dec_ && a.dsa) {  // P381 dec_side: IndexPool proj + pool (the layer input only) on s6_, joined in indexpool()
+  if (side_dec_ && a.dsa) {  // P759 dec_side: IndexPool proj + pool (the layer input only) on s6_, joined in indexpool()
     side_fork(s6_);
     idx_proj(inp_, M, a.idx, idx_y_, kt_, hw_, s6_);
     idx_pool(kt_, d_iseq_, B, M, a.idx, ic_[dsa_of_[L]], s6_);
     side_cut(s6_);  // (joined right before idx_query's programmatic launch)
     side_mark(s6_, 9);
   }
-  if (exl3_linear2(a.qa, a.kva, inp_, M, kHidden, cqr_, kvr_, s_, xws_)) {  // P400 exl3_pair: one launch, same bits
-  } else if (side_kva_) {  // P207 kva_side: kv_a (input only) on s4_ beside q_a
-    side_cut(s4_);  // (s4_ may end with P206's router kernel; kv_a's launch is programmatic)
+  if (exl3_linear2(a.qa, a.kva, inp_, M, kHidden, cqr_, kvr_, s_, xws_)) {  // P1305 exl3_pair: one launch, same bits
+  } else if (side_kva_) {  // P758 kva_side: kv_a (input only) on s4_ beside q_a
+    side_cut(s4_);  // (s4_ may end with P757's router kernel; kv_a's launch is programmatic)
     side_fork(s4_);
     exl3_linear(a.kva, inp_, M, kHidden, kvr_, s4_, xws4_);
     side_cut(s4_);  // (joined right before attn_prep's programmatic launch)
@@ -1022,10 +1022,10 @@ void Engine::attention(Layer& l, int L, int M, int B, int max_pos) {
   } else {
     const AttnCache c{skv_[swa_of_[L]], ring_, ring_, 1, 0};
     attn_prep(cqr_, kQLora, a.qan, cq_, kQLora, kvr_, 640, a.kvan, d_arow_, M, kSwaTheta, c, krow_, s_);
-    if (side_dec_) {  // P381: the ring store on s6_ beside q_b … the core, joined after the o all-reduce (before the
+    if (side_dec_) {  // P759: the ring store on s6_ beside q_b … the core, joined after the o all-reduce (before the
       side_fork(s6_);  // next prep rewrites krow_). The core reads the step rows from krow_ and only older rows from the
       attn_ring_store(krow_, d_arow_, M, c, s6_);  // ring: 511 + M ≤ ring_ (M ≤ logit_rows), no slot written and read
-      side_cut(s6_);  // (joined right before the next iHC pre's programmatic launch, P361)
+      side_cut(s6_);  // (joined right before the next iHC pre's programmatic launch, P2412)
       side_mark(s6_, 10);
     }
     exl3_linear(a.qb, cq_, M, kQLora, q_, s_, xws_);
@@ -1071,8 +1071,8 @@ void Engine::ffn(Layer& l, int M) {
     return;
   }
   // shared expert (this rank's 768) + yl · latent_up: z = bf16(bf16(shared partial) + yl @ up), one rounding (addmm).
-  // P204 shared_side: the shared expert (input only) on s2_ under the router, the latent down and the experts.
-  // P400 + P401: gate + up as one launch, silu in its finish; P401: down's bf16 rounding in its finish (same bits)
+  // P755 shared_side: the shared expert (input only) on s2_ under the router, the latent down and the experts.
+  // P1305 + P1306: gate + up as one launch, silu in its finish; P1306: down's bf16 rounding in its finish (same bits)
   auto shared = [&](cudaStream_t t, void* ws) {
     if (!exl3_linear2_silu(f.gate, f.up, inp_, M, kHidden, a1_, t, ws)) {
       exl3_linear(f.gate, inp_, M, kHidden, g1_, t, ws);
@@ -1087,10 +1087,10 @@ void Engine::ffn(Layer& l, int M) {
   if (side_ffn_) {
     side_fork(s2_);
     shared(s2_, xws2_);
-    side_cut(s2_);  // (joined right before the latent up's programmatic launch, P182)
+    side_cut(s2_);  // (joined right before the latent up's programmatic launch, P1300)
     side_mark(s2_, 2);
   }
-  if (side_route_) {  // P206 route_side: the router (input only) on s4_ beside the latent down
+  if (side_route_) {  // P757 route_side: the router (input only) on s4_ beside the latent down
     side_fork(s4_);
     moe_route(f.moe, moe_, inp_, M, d_mids_, mw_, s4_);
     side_mark(s4_, 8);
@@ -1106,7 +1106,7 @@ void Engine::ffn(Layer& l, int M) {
   if (side_ffn_) side_wait(2);
   else shared(s_, xws_);
   CHK("moe shared");
-  if (!exl3_linear_acc_bf16(f.lup, yl_, M, kLatent, z32_, zb_, s_, xws_)) {  // P401: the bf16 copy in the finish
+  if (!exl3_linear_acc_bf16(f.lup, yl_, M, kLatent, z32_, zb_, s_, xws_)) {  // P1306: the bf16 copy in the finish
     exl3_linear_acc(f.lup, yl_, M, kLatent, z32_, s_, xws_);
     f32_to_bf16(z32_, size_t(M) * kHidden, zb_, s_);
   }
@@ -1121,7 +1121,7 @@ void Engine::ffn(Layer& l, int M) {
 void Engine::engram_layer(int e, int M) {
   EngramL& E = *eng_[e];
   const int* h = d_hash_ + size_t(e) * M * 16;
-  if (eng_early_) {  // P205: this layer's projection made on s3_ at the step start
+  if (eng_early_) {  // P756: this layer's projection made on s3_ at the step start
     bf16* p = ep4_ + size_t(e) * M * kEngramProjN;
     if (!eng_joined_) side_wait(3 + e);  // (P383: else s3_ was joined at the end of the graph's first part)
     comm_->all_reduce_bf16(p, size_t(M) * kEngramProjN, s_);
@@ -1150,7 +1150,7 @@ void Engine::forward(int M, int B, int R, int max_pos, int L0, int L1) {
     engram_hash(ehash_, d_ids_, M, d_starts_, B, d_look_, d_hash_, s_);
     CHK("embed + hash");
   }
-  if (eng_early_ && L0 == 0) {  // P205 engram_early: every Engram layer's lookup + projection (hashes only) on s3_
+  if (eng_early_ && L0 == 0) {  // P756 engram_early: every Engram layer's lookup + projection (hashes only) on s3_
     side_fork(s3_);
     for (int e = 0; e < int(eng_.size()); e++) {
       EngramL& E = *eng_[e];
@@ -1161,10 +1161,9 @@ void Engine::forward(int M, int B, int R, int max_pos, int L0, int L1) {
     }
   }
   const bf16* fprev = L0 > 0 ? fout_ : nullptr;
-  // P361 (decode / verify) · P440 (M ≥ 65): without taps — each sublayer's output norm done by the next iHC pre (not
-  // before an Engram layer's post or the head; P440 does not store the norm's output: nothing reads it)
-  const bool dn = !nt && (M <= 64 ? patch::on(patch::ihc_pdl) && patch::on(patch::ihc_norm)
-                                  : patch::on(patch::ihc_pfnorm));
+  // P2412 (decode / verify): without taps — each sublayer's output norm done by the next iHC pre (not before an Engram
+  // layer's post or the head)
+  const bool dn = !nt && M <= 64 && patch::on(patch::ihc_pdl) && patch::on(patch::ihc_norm);
   if (L0 > 0) g_defer_f = dn && L_[L0]->engram < 0;  // (P383: as layer L0 − 1's FFN in the previous part left it)
   for (int L = L0; L < L1; L++) {
     chk_layer(L);
@@ -1178,7 +1177,7 @@ void Engine::forward(int M, int B, int R, int max_pos, int L0, int L1) {
       if (nt) tap(tap_e_ + size_t(l.engram) * nt * kHcDim, R_, kHcDim * 2, kHcDim * 2);
       ihc_pre(l.ha, R_, nullptr, nullptr, M, ihc_ws_, post_a_, inp_, s_);
     } else if (g_defer_f) {
-      ihc_pre_norm(l.ha, R_, zb_, L_[L - 1]->f.norm, fout_, post_f_, M, ihc_ws_, post_a_, inp_, s_, false);
+      ihc_pre_norm(l.ha, R_, zb_, L_[L - 1]->f.norm, fout_, post_f_, M, ihc_ws_, post_a_, inp_, s_);
     } else {
       ihc_pre(l.ha, R_, fprev, post_f_, M, ihc_ws_, post_a_, inp_, s_);
       if (nt && L > 0) tap(tap_r_ + size_t(L - 1) * nt * kHcDim, R_, kHcDim * 2, kHcDim * 2);
@@ -1188,7 +1187,7 @@ void Engine::forward(int M, int B, int R, int max_pos, int L0, int L1) {
     attention(l, L, M, B, max_pos);
     g_defer_a = false;
     if (nt) tap(tap_a_ + size_t(L) * nt * kHidden, aout_, kHidden * 2, kHidden * 2);
-    if (dn) ihc_pre_norm(l.hf, R_, zb_, l.a.ppn, aout_, post_a_, M, ihc_ws_, post_f_, inp_, s_, false);
+    if (dn) ihc_pre_norm(l.hf, R_, zb_, l.a.ppn, aout_, post_a_, M, ihc_ws_, post_f_, inp_, s_);
     else ihc_pre(l.hf, R_, aout_, post_a_, M, ihc_ws_, post_f_, inp_, s_);
     CHK("ihc pre ffn");
     g_defer_f = dn && L + 1 < kLayers && L_[L + 1]->engram < 0;
@@ -1291,11 +1290,9 @@ void Engine::run_graph(int M, int B, int R, int max_pos) {
     for (size_t p = 0; p + 1 < b.size(); p++) {
       cudaGraph_t g = nullptr;
       cudaGraphExec_t x = nullptr;
-      comm_->graph_seq(true);  // P382 (its patch decides): the part's small calls counted from its first one
       CUDA_CHECK(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal));
       forward(M, B, R, mp, b[p], b[p + 1]);
       CUDA_CHECK(cudaStreamEndCapture(s_, &g));
-      comm_->graph_seq(false);
       CUDA_CHECK(cudaGraphInstantiate(&x, g, 0));
       size_t n = 0;
       CUDA_CHECK(cudaGraphGetNodes(g, nullptr, &n));
@@ -1349,9 +1346,6 @@ void Engine::forward_lanes(int M, int R, int max_pos) {
   // (rows o + r·h … o + r·h + h − 1, h = n / 2), the halves all-gathered in place (the owner's bytes)
   bool sp = patch::on(patch::pf_sp);
   for (int k = 0; k < nl; k++) sp = sp && (lane_[k + 1] - lane_[k]) % 2 == 0;
-  // P440 ihc_pfnorm: the sublayer output norms (post_proj_norm in D, the previous FFN's in A) done by the next iHC pre
-  // (ihc_pre_norm, the norm's output not stored); not before an Engram layer's post or the head
-  const bool pfn = patch::on(patch::ihc_pfnorm);
   auto half = [&](int k) { return (lane_[k + 1] - lane_[k]) / 2; };
   auto own = [&](int k) { return size_t(lane_[k]) + size_t(r) * half(k); };  // this rank's first row of lane k
   auto sp_gather = [&](int k, std::initializer_list<std::pair<void*, int>> parts) {  // (buffer, bytes a row)
@@ -1404,10 +1398,6 @@ void Engine::forward_lanes(int M, int R, int max_pos) {
         comm_->join(te[k], s_);
         engram_update(E->gate, R_ + o * kHcDim, ep_ + o * kEngramProjN, hs + o * 16, n, s_);
         ihc_pre(l.ha, R_ + o * kHcDim, nullptr, nullptr, n, ihc_ws_, post_a_ + o * 4, x, s_);
-      } else if (pfn && fnorm) {  // P440
-        comm_->join(tf[k], s_), tf[k] = -1;
-        ihc_pre_norm(l.ha, R_ + o * kHcDim, zb_ + o * kHidden, fnorm, fout_ + o * kHidden, post_f_ + o * 4, n, ihc_ws_,
-                     post_a_ + o * 4, x, s_, false);
       } else {
         tail(k);
         ihc_pre(l.ha, R_ + o * kHcDim, first ? nullptr : fout_ + o * kHidden, post_f_ + o * 4, n, ihc_ws_,
@@ -1501,14 +1491,9 @@ void Engine::forward_lanes(int M, int R, int max_pos) {
       const size_t o = lane_[k];
       const int n = lane_[k + 1] - lane_[k];
       comm_->join(ta[k], s_);
-      if (pfn) {  // P440
-        ihc_pre_norm(l.hf, R_ + o * kHcDim, zb_ + o * kHidden, a.ppn, aout_ + o * kHidden, post_a_ + o * 4, n, ihc_ws_,
-                     post_f_ + o * 4, inp_ + o * kHidden, s_, false);
-      } else {
-        rmsnorm(zb_ + o * kHidden, nullptr, a.ppn, n, kHidden, kEps, aout_ + o * kHidden, nullptr, s_);
-        ihc_pre(l.hf, R_ + o * kHcDim, aout_ + o * kHidden, post_a_ + o * 4, n, ihc_ws_, post_f_ + o * 4,
-                inp_ + o * kHidden, s_);
-      }
+      rmsnorm(zb_ + o * kHidden, nullptr, a.ppn, n, kHidden, kEps, aout_ + o * kHidden, nullptr, s_);
+      ihc_pre(l.hf, R_ + o * kHcDim, aout_ + o * kHidden, post_a_ + o * 4, n, ihc_ws_, post_f_ + o * 4,
+              inp_ + o * kHidden, s_);
       if (sp && !f.dense) {  // P261: router + latent down of this rank's half, gathered under the next lanes
         const size_t q0 = own(k);
         moe_route(f.moe, moe_, inp_ + q0 * kHidden, half(k), d_mids_ + q0 * kTopK, mw_ + q0 * kTopK, s_);
@@ -1691,7 +1676,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
       if (u.n) CUDA_CHECK(cudaMemcpyAsync(u.d, u.h, u.n, cudaMemcpyHostToDevice, s_));
   }
   // Step kind → the kernels' numerics class (11-28 rule: by kind, never by M): a decode / verify step keeps the decode
-  // bits at any M (attn_core without P520, EXL3 without P320 / P510); a prefill chunk takes the prefill-rule
+  // bits at any M (attn_core without P2025, EXL3 without P1304 / P1308); a prefill chunk takes the prefill-rule
   // kernels from 65 rows as before. Host state read at launch (a captured graph keeps it: only decode-kind steps are
   // captured, and their key holds M).
   attn_dec_step(dec_kind);

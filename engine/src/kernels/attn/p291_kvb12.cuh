@@ -1,4 +1,4 @@
-// p291_kvb12.cuh — P291 attn_kvb12: attn_q_absorb (base: attn.cu k_bmm<MT, 0>) reads a lossless 12-bit copy of
+// p291_kvb12.cuh — P2023 attn_kvb12: attn_q_absorb (base: attn.cu k_bmm<MT, 0>) reads a lossless 12-bit copy of
 // W_UK (kv_b_proj, fp16 in the checkpoint, every value exactly a bf16 here: lo all zero) instead of the bf16 hi
 // copy, selected by patch::on(attn_kvb12) when the copy was built (attn_wkvb_pack12). Included by attn.cu inside its
 // anonymous namespace (bf16 helpers, mma / ldmatrix wrappers, rope).

@@ -1,4 +1,4 @@
-// p243_moe_route_topk.cuh — P243 moe_route_topk (included by moe.cu inside its anonymous namespace): decode / verify
+// p243_moe_route_topk.cuh — P2603 moe_route_topk (included by moe.cu inside its anonymous namespace): decode / verify
 // routing (T ≤ 32) as one launch. k_logits_dec's CTAs compute the logits exactly as the base; the CTA that finishes
 // last (integer ticket after a device fence — the classic last-block pattern, no float atomics) runs k_topk's code for
 // every token on the complete logits and resets the ticket. Same logits, same top-k code → the same ids and weights.
@@ -21,27 +21,12 @@ __device__ __forceinline__ void topk_row(const float* __restrict__ logits, const
       if (sel == 0.f) sel = 0.f;
     }
     ss[e] = s;
-    key[j] = topk_key(sel, e);
+    key[j] = okey64(sel, e);
   }
   __syncwarp();
-  uint64_t mine = 0;
-  for (int k = 0; k < kTopK; ++k) {
-    uint64_t best = key[0];
-#pragma unroll
-    for (int j = 1; j < 16; ++j) best = key[j] > best ? key[j] : best;
-    uint64_t top = best;
-#pragma unroll
-    for (int m = 16; m > 0; m >>= 1) {
-      const uint64_t o = __shfl_xor_sync(0xffffffffu, top, m);
-      top = o > top ? o : top;
-    }
-#pragma unroll
-    for (int j = 0; j < 16; ++j)
-      if (key[j] == top) key[j] = 0;
-    if (lane == k) mine = top;
-  }
+  const uint64_t mine = moe_common::topk_shfl64<16, kTopK>(key, lane);  // lane k < 16: round k's key
   const int e = 65535 - int(mine & 0xFFFF);
-  const bool fin = lane < kTopK && uint32_t(mine >> 32) != topk_key(-INFINITY, 0) >> 32;
+  const bool fin = lane < kTopK && uint32_t(mine >> 32) != okey64(-INFINITY, 0) >> 32;
   const float s = fin ? ss[e] : 0.f;
   const unsigned fmask = __ballot_sync(0xffffffffu, fin);
   const float sum = cg::reduce(cg::tiled_partition<32>(cg::this_thread_block()), s, cg::plus<float>());

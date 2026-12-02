@@ -169,13 +169,11 @@ void run(const IhcW& w, bf16* R, const bf16* y, const float* post_in, int T, flo
 
 #include "kernels/ihc/p241_ihc_onepass.cuh"
 #include "kernels/ihc/p360_ihc_dec.cuh"
-#include "kernels/ihc/p440_ihc_pfnorm.cuh"
 
 namespace hy4 {
 namespace {
-const patch::Id kP241 = patch::ihc_onepass;  // P241
-const patch::Id kP440 = patch::ihc_pfnorm;   // P440
-bool use360(int T) { return T <= p360::kMaxT && patch::on(patch::ihc_pdl); }  // P360
+const patch::Id kP241 = patch::ihc_onepass;  // P2410
+bool use360(int T) { return T <= p360::kMaxT && patch::on(patch::ihc_pdl); }  // P2411
 }
 
 IhcW ihc_make(int nm, const float* fn, const float* base, const float* scale, const uint16_t* normw) {
@@ -217,10 +215,8 @@ void ihc_pre(const IhcW& w, bf16* R, const bf16* y, const float* post_in, int T,
 }
 
 void ihc_pre_norm(const IhcW& w, bf16* R, const bf16* z, const bf16* zw, bf16* y, const float* post_in, int T,
-                  float* ws, float* post_out, bf16* inp, cudaStream_t s, bool keep_y) {
+                  float* ws, float* post_out, bf16* inp, cudaStream_t s) {
   if (w.nm != 8) qlog::fail("ihc", "ihc_pre_norm needs a sublayer mixer (nm 8)");
-  if (T >= p440::kMinT && patch::on(kP440))
-    return p440::run(w, R, z, zw, keep_y ? y : nullptr, post_in, T, ws, post_out, inp, s);
   if (use360(T) && patch::on(patch::ihc_norm))
     return p360::run<8, false>(w, R, z, zw, y, post_in, T, ws, post_out, inp, s);
   rmsnorm(z, nullptr, zw, T, kHidden, kEps, y, nullptr, s);

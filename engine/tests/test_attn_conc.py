@@ -40,7 +40,7 @@ gen = torch.Generator().manual_seed(11)
 torch.manual_seed(11)
 PATCHES = [p for p in a.patches.split(",") if p]
 IDX_P = {"idx_mdec"}  # patches of the IndexPool module (the rest: attn)
-m.dec_step(True)  # every step here is a decode / verify step (M ≥ 65: never the prefill-rule P520)
+m.dec_step(True)  # every step here is a decode / verify step (M ≥ 65: never the prefill-rule P2025)
 
 
 def say(tag, msg):
@@ -185,8 +185,8 @@ def bit_steps():
 
 
 if not a.no_bits:
-    # 0. the workspace sized with P561 off (the engine's load with the defaults), P561 switched on afterwards (a
-    # step_prof variant): B = 4 × 5 rows (M 20, the 11-28 integration crash: P561 wrote past the workspace)
+    # 0. the workspace sized with P2026 off (the engine's load with the defaults), P2026 switched on afterwards (a
+    # step_prof variant): B = 4 × 5 rows (M 20, the 11-28 integration crash: P2026 wrote past the workspace)
     m.set_patch("attn_mrow", False)
     wsz = (m.ws_bytes(64, 64, 2304), m.ws_bytes(128, 32, 2304))
     m.set_patch("attn_mrow", True)

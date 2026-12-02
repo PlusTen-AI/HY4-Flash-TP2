@@ -1,5 +1,5 @@
-// Test binding for kernels/dhead (dhead.h): P394 argpart / pick against torch.argmax (tests/test_dhead.py). Built with
-// the engine sources (dhead.cu links the collectives).
+// Test binding for kernels/dhead (dhead.h): P3206 argpart / pick against torch.argmax (tests/test_dhead.py). Built with
+// the engine sources.
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
 
@@ -27,7 +27,7 @@ hy4::Exl3Mat mat(const std::vector<torch::Tensor>& t) {  // [trellis, suh, svh]
   return m;
 }
 
-// exl3_linear's bf16 output (with a workspace: the P185 path at these sizes)
+// exl3_linear's bf16 output (with a workspace: the P1301 path at these sizes)
 torch::Tensor lin(std::vector<torch::Tensor> t, torch::Tensor x) {
   const auto w = mat(t);
   const int M = int(x.size(0));
@@ -38,7 +38,7 @@ torch::Tensor lin(std::vector<torch::Tensor> t, torch::Tensor x) {
   return y;
 }
 
-// P395 paired (gate and up in one launch): y, y2 of rows X as hpre below
+// P3207 paired (gate and up in one launch): y, y2 of rows X as hpre below
 std::vector<torch::Tensor> hpre2(std::vector<torch::Tensor> t, torch::Tensor X, int B) {
   const auto w = mat({t[0], t[1], t[2]}), w2 = mat({t[3], t[4], t[5]});
   const int R = int(X.size(0)), S = hy4::dhead_groups_of(w), h = S / 2, ld = int(X.stride(0));
@@ -59,7 +59,7 @@ std::vector<torch::Tensor> hpre2(std::vector<torch::Tensor> t, torch::Tensor X, 
   return {y, y2};
 }
 
-// P395: rows X [R][in]: groups [0, S/2) of all rows ahead (chunks of ≤ 8 rows), then each row r: groups [S/2, S) and the
+// P3207: rows X [R][in]: groups [0, S/2) of all rows ahead (chunks of ≤ 8 rows), then each row r: groups [S/2, S) and the
 // finish → y [R][out] bf16 (the drafting's use: R = 5 · B, one step's rows at a time)
 torch::Tensor hpre(std::vector<torch::Tensor> t, torch::Tensor X, int B) {
   const auto w = mat(t);
@@ -131,7 +131,7 @@ double bench(std::vector<torch::Tensor> t, torch::Tensor X, int B, int how, int 
   return v[v.size() / 2];
 }
 
-// P394: the token of each row of lg [B][V] from two halves' parts (as two ranks would), argpart + pick
+// P3206: the token of each row of lg [B][V] from two halves' parts (as two ranks would), argpart + pick
 torch::Tensor argmax2(torch::Tensor lg) {
   const int B = int(lg.size(0)), V = int(lg.size(1)), Vh = V / 2;
   auto both = torch::empty({B, 2 * hy4::kArgParts}, lg.options().dtype(torch::kInt64));
@@ -146,9 +146,9 @@ torch::Tensor argmax2(torch::Tensor lg) {
   return out;
 }
 
-// P396 proxy: after an L2 flush, an idle window of spin_us on the stream (a spin kernel, as a collective) with — pf > 0
+// P753 proxy: after an L2 flush, an idle window of spin_us on the stream (a spin kernel, as a collective) with — pf > 0
 // — a side stream prefetching pf MiB of the matrices (dhead_l2pf, 230 GB/s); then the work: mode 0 = the correction step
-// part (t: gate, up, down; P395 groups S/2…S of gate + up and their finish on x, then down exl3_linear), mode 1 = the
+// part (t: gate, up, down; P3207 groups S/2…S of gate + up and their finish on x, then down exl3_linear), mode 1 = the
 // head (t: head) exl3_linear. µs of the work after the window (events), median of runs.
 double pfbench(std::vector<torch::Tensor> t, torch::Tensor x, int mode, double pf, int ncb, double spin_us, int runs) {
   std::vector<hy4::Exl3Mat> ws;

@@ -51,8 +51,8 @@ struct MoeW {
   const half* suh_d = nullptr;
   const half* svh_d = nullptr;
   int k2 = 8;
-  bool il = false;  // P480 moe_pair_ld: tile pairs word-interleaved (moe_pair_interleave), set when packed
-  bool quad = false;  // P550 moe_quad_ld: interleaved pairs then packed as quads (moe_quad_pack, needs il), set when packed
+  bool il = false;  // P2712 moe_pair_ld: tile pairs word-interleaved (moe_pair_interleave), set when packed
+  bool quad = false;  // P2713 moe_quad_ld: interleaved pairs then packed as quads (moe_quad_pack, needs il), set when packed
 };
 constexpr int kMoeInterR = kExpInter / 2;                                  // 768 intermediate columns per rank
 constexpr bool moe_k2_ok(int k2) { return k2 == 8 || k2 == 7 || k2 == 6; }  // expert bitrates the kernels take
@@ -66,10 +66,10 @@ constexpr size_t kMoeTdWords = moe_td_words(8);
 // (host buffers of moe_tgu_words(k2) / moe_td_words(k2) uint32). Scales are plain slices (see MoeW).
 void moe_pack_expert(int rank, const int16_t* gate, const int16_t* up, const int16_t* down, uint32_t* tgu,
                      uint32_t* td, int k2 = 8);
-// P480: a packed tgu / td buffer (any run of tile pairs: (gate, up) of a column tile, down tiles (2j, 2j + 1), 2·W
+// P2712: a packed tgu / td buffer (any run of tile pairs: (gate, up) of a column tile, down tiles (2j, 2j + 1), 2·W
 // words each) → word-interleaved in place: word i of the pair's tile m at 2i + m (MoeW::il = true for it)
 void moe_pair_interleave(uint32_t* buf, size_t pairs, int k2);
-// P550: an interleaved tgu / td buffer of `rows` k tile rows (tgu 96, td 48; 48 pairs a row) → quads in place: pair j
+// P2713: an interleaved tgu / td buffer of `rows` k tile rows (tgu 96, td 48; 48 pairs a row) → quads in place: pair j
 // at k tiles 2r, 2r + 1 as 4·W words from (48 r + j)·4W, word 4i + 2 kl + m = word i of tile m at k tile 2r + kl
 // (one 16-byte load a lane: kernels/moe/p550_moe_quad_ld.cuh; MoeW::quad = true for it)
 void moe_quad_pack(uint32_t* buf, size_t rows, int k2);

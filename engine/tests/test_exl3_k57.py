@@ -5,12 +5,12 @@ slices of the decode / prefill linears (from --model's tensors); the K 5 / 7 tre
 (real suh / svh), or the real tensor when --model35 has it.
 1. W' (reconstruct, decoders lane_frag / state / dq4) == exl3_ref.wprime bitwise, K 4…8 (random tiles + every shape)
 2. y vs exl3_ref.linear: max|Δ|/max|y| (fp32 sum order only), fused (M 6) and tiled (M 256)
-3. one chain, bitwise, every shape: the cluster kernel (no ws, patches off) == the current defaults (P182 P185 P300 P301,
-   ws), each of them off and P470 (with / without P300, P182) at M 1…17, 33, 64 (bf16 / acc modes at 1, 6, 16); P320
+3. one chain, bitwise, every shape: the cluster kernel (no ws, patches off) == the current defaults (P1300 P1301 P1302 P1303,
+   ws), each of them off and P1307 (with / without P1302, P1300) at M 1…17, 33, 64 (bf16 / acc modes at 1, 6, 16); P1304
    on / off at M 65, 1000, 4096, 8192 (three modes); rows of M 1 / 6 / 4096 == the same rows of M 8192
-4. --bench: µs per call, K 7 (+ P470) vs K 8 (q_b, o_swa, gate_swa, kv_a, sh_gate), K 5 (+ P470) vs K 6 (dense), lm_head
-   K 6 ± P470: M 1 / 6 a CUDA graph of back-to-back calls over weight copies (> L2), M 4096 one call, interleaved
-   --dec: every decode / verify shape of a step at the 3.5 K, base vs P470, × calls → step sums (--dm row counts)
+4. --bench: µs per call, K 7 (+ P1307) vs K 8 (q_b, o_swa, gate_swa, kv_a, sh_gate), K 5 (+ P1307) vs K 6 (dense), lm_head
+   K 6 ± P1307: M 1 / 6 a CUDA graph of back-to-back calls over weight copies (> L2), M 4096 one call, interleaved
+   --dec: every decode / verify shape of a step at the 3.5 K, base vs P1307, × calls → step sums (--dm row counts)
    --probe / --align: the decode stream loop cut down (tests/k57_probe.cu) / the trellis base shifted (diagnostics)
   tools/agent.sh k57 python3 engine/tests/test_exl3_k57.py --model /models/Hy4-flash-EXL3-4bpw \
       [--model35 /models/Hy4-flash-EXL3-3.5bpw]
@@ -38,10 +38,10 @@ ap.add_argument("--build-only", action="store_true")
 ap.add_argument("--bench", action="store_true", help="step 4 only")
 ap.add_argument("--only", default="", help="these tags only (comma list)")
 ap.add_argument("--dec", action="store_true", help="the step's decode / verify shapes at the 3.5 branch's K: µs base vs "
-                "P470 at M 1 / 6 and the step sums")
+                "P1307 at M 1 / 6 and the step sums")
 ap.add_argument("--dm", default="1,6", help="with --dec: row counts")
-ap.add_argument("--dec4", action="store_true", help="P470 on the sc_4.00bpw K 8 / 6 decode shapes (real tensors): "
-                "bitwise vs the base at M 1…8, µs M 1 / 6, step sums; P400 / P401 groups with and without P470")
+ap.add_argument("--dec4", action="store_true", help="P1307 on the sc_4.00bpw K 8 / 6 decode shapes (real tensors): "
+                "bitwise vs the base at M 1…8, µs M 1 / 6, step sums; P1305 / P1306 groups with and without P1307")
 ap.add_argument("--probe", action="store_true", help="diagnostic: the stream loop cut down (tests/k57_probe.cu)")
 ap.add_argument("--align", action="store_true", help="diagnostic: M 1 / 6 µs with the trellis base offset by 0 / 128 / "
                 "256 / 1024 B (K 7 vs K 8, gate_swa and o_swa)")
@@ -238,9 +238,9 @@ def bench():
             nbytes = tr.numel() * 2 + su.numel() * 2 + sv.numel() * 2
             nc = max(2, -(-(96 << 20) // nbytes))
             cp = [rand_tr(tr.shape[0], tr.shape[1], K, 1000 + i) for i in range(nc)]
-            vs = [({}, "")] + ([({"exl3_w2": True}, " P470")] if K in (5, 7) and K == Kn else [])
+            vs = [({}, "")] + ([({"exl3_w2": True}, " P1307")] if K in (5, 7) and K == Kn else [])
             if tag in ("kv_a", "sh_gate") and K == Kn:
-                vs.append(({"exl3_w2": True, "exl3_deep": False}, " P470 P300 off"))
+                vs.append(({"exl3_w2": True, "exl3_deep": False}, " P1307 P1302 off"))
             for v, nm in vs:
                 cases.append((f"K{K}{nm}", v, tr, su, sv, cp, max(16, 2 * nc), nbytes))
         best = [[1e9, 1e9, 1e9] for _ in cases]
@@ -316,12 +316,12 @@ def probe():
 
 def dec():
     """µs per call (graph of back-to-back calls over copies > L2, best of 3 interleaved rounds) of every decode / verify
-    linear of a step at the sc_3.50bpw K (rank 0, lm_head aside: K 6 in both branches), base vs P470, × calls a step"""
+    linear of a step at the sc_3.50bpw K (rank 0, lm_head aside: K 6 in both branches), base vs P1307, × calls a step"""
     setp()
     N = {"q_a": 42, "kv_a": 42, "q_b": 42, "gate_swa": 30, "gate_dsa": 12, "o_swa": 30, "o_dsa": 12, "idx_q": 12,
          "sh_gate": 82, "sh_down": 41, "lat_down": 41, "lat_up": 41, "dense_gate": 1, "dense_up": 1, "dense_down": 1}
     DM = [int(v) for v in a.dm.split(",")]
-    print(f"[k57] dec: µs per call M {' / '.join(map(str, DM))}, base → P470 (graph, best of 3 rounds); sh_gate counts "
+    print(f"[k57] dec: µs per call M {' / '.join(map(str, DM))}, base → P1307 (graph, best of 3 rounds); sh_gate counts "
           "gate + up")
     tot = {M: [0.0, 0.0, 0.0] for M in DM}
     for tag, key, sl, K in SH:
@@ -349,7 +349,7 @@ def dec():
               + f" (floor {nbytes / 237e3:.1f})")
         del cp
     for M in DM:
-        print(f"  step sum M={M} (ms): base {tot[M][0] / 1e3:.2f} → P470 {tot[M][1] / 1e3:.2f} (floor {tot[M][2] / 1e3:.2f})")
+        print(f"  step sum M={M} (ms): base {tot[M][0] / 1e3:.2f} → P1307 {tot[M][1] / 1e3:.2f} (floor {tot[M][2] / 1e3:.2f})")
 
 
 DEC4 = (  # tag, key, slice, calls a step (rank 0, model.cc's decode / verify linears; test_exl3.py DEC)
@@ -382,13 +382,13 @@ GRP4 = (  # tag, kind (bind/exl3.cpp group), a, slice, b, slice, calls a step, p
 
 
 def dec4():
-    """P470 at K 8 / 6 on the 4.0 checkpoint: every decode shape (real tensors), base (defaults) vs + P470 — bitwise
+    """P1307 at K 8 / 6 on the 4.0 checkpoint: every decode shape (real tensors), base (defaults) vs + P1307 — bitwise
     vs the cluster kernel (patches off, no ws) at M 1…8 (three modes at 1, 6); µs graph M 1 / 6 best of 3 interleaved;
-    then P400 / P401's group calls with P470 off / on (bitwise, µs)"""
+    then P1305 / P1306's group calls with P1307 off / on (bitwise, µs)"""
     global ok
     setp()
     DM = (1, 6)
-    print("[k57] dec4: sc_4.00bpw decode shapes, µs per call M 1 / 6 defaults → + P470 (graph, best of 3 rounds)")
+    print("[k57] dec4: sc_4.00bpw decode shapes, µs per call M 1 / 6 defaults → + P1307 (graph, best of 3 rounds)")
     tot = {M: [0.0, 0.0, 0.0] for M in DM}
     for tag, key, sl, n in DEC4:
         if a.only and tag not in a.only.split(","):
@@ -428,9 +428,9 @@ def dec4():
               + f" (floor {nbytes / 237e3:.1f}) · bitwise {'=' if not bad else f'{bad} DIFF'}")
         del cp
     for M in DM:
-        print(f"  step sum M={M} (ms): defaults {tot[M][0] / 1e3:.2f} → + P470 {tot[M][1] / 1e3:.2f} "
+        print(f"  step sum M={M} (ms): defaults {tot[M][0] / 1e3:.2f} → + P1307 {tot[M][1] / 1e3:.2f} "
               f"(floor {tot[M][2] / 1e3:.2f})")
-    print("[k57] dec4 groups (P400 / P401 on): µs M 1 / 6 off · P400/1 · P400/1 + P470 (graph, best of 3 rounds)")
+    print("[k57] dec4 groups (P1305 / P1306 on): µs M 1 / 6 off · P1305/1 · P1305/1 + P1307 (graph, best of 3 rounds)")
     gt = {M: [0.0, 0.0, 0.0] for M in DM}
     for tag, kind, ka, sa, kb, sb, n, ps in GRP4:
         tr0, su0, sv0 = get(a.model, IDX, ka, **sa)
@@ -467,7 +467,7 @@ def dec4():
                                                 for j, M in enumerate(DM)) + f" · bitwise {'=' if not bad else 'DIFF'}")
         del cp0, cp1
     for M in DM:
-        print(f"  group sum M={M} (ms): off {gt[M][0] / 1e3:.2f} · P400/1 {gt[M][1] / 1e3:.2f} · + P470 "
+        print(f"  group sum M={M} (ms): off {gt[M][0] / 1e3:.2f} · P1305/1 {gt[M][1] / 1e3:.2f} · + P1307 "
               f"{gt[M][2] / 1e3:.2f}")
 
 

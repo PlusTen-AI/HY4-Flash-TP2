@@ -1,9 +1,9 @@
-// p545_tk.cuh — P545 exl3_mid_tk (included by exl3.cu after p543_fr.cuh): P540's tiled 128-row kernel split by the
+// p545_tk.cuh — P1312 exl3_mid_tk (included by exl3.cu after p543_fr.cuh): P1309's tiled 128-row kernel split by the
 // shape's k groups. The tiled kernel (exl3_tiled.cuh) runs a column block's whole k range in one CTA, so a wide shape
 // at 17 … 128 rows has out / 128 CTAs — 1.33 waves of one CTA an SM (gate_swa) or a third of the SMs' slots (o_swa).
 // Here CTA (column block nb, group s, 128-row block) runs only group s's k chunks — the tiled kernel's loads, ldmatrix
 // A fragments, lane_frag B fragments and MMA chain from +0 over the group's k16 tiles ascending, i.e. the chain the
-// tiled kernel folds as G_s — and stores G_s's fp32 rows to ws; P185's finish_kernel sums v = G0, v += G1, … and
+// tiled kernel folds as G_s — and stores G_s's fp32 rows to ws; P1301's finish_kernel sums v = G0, v += G1, … and
 // finishes. Same chain, same sums: same bits. Needs groups of whole 64-k chunks (Tg % 4 == 0).
 #pragma once
 
@@ -112,7 +112,7 @@ template <int K>
 __global__ void __launch_bounds__(NTH, 1) kernel(KArgs a) {
   cta<K>(a, int(blockIdx.x));
 }
-// P544 pairs: matrix 0's CTAs, then matrix 1's (grid y: 128-row blocks)
+// P1311 pairs: matrix 0's CTAs, then matrix 1's (grid y: 128-row blocks)
 template <int K>
 __global__ void __launch_bounds__(NTH, 1) kernel2(KArgs a0, KArgs a1, int n0) {
   if (int(blockIdx.x) < n0) cta<K>(a0, int(blockIdx.x));
@@ -158,7 +158,7 @@ void gemm(const KArgs& a, cudaStream_t st) {
   kernel<K><<<dim3(a.out / 128 * a.S, cdiv(a.M, BM)), NTH, Lay<K>::SMEM, st>>>(a);
   CUDA_CHECK(cudaGetLastError());
 }
-// P544 pair (a0.in == a1.in): both rotations in one launch, both GEMMs in one grid
+// P1311 pair (a0.in == a1.in): both rotations in one launch, both GEMMs in one grid
 template <int K>
 void launch2(const Exl3Mat& w0, const Exl3Mat& w1, const bf16* x, int ldx, const KArgs& a0, const KArgs& a1,
              cudaStream_t st) {

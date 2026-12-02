@@ -17,13 +17,13 @@
 #   decode.draft    DFly2 with the checkpoint's bundled drafter (model.dfly_layers.*): 5 drafts a round (block 6 = the
 #                   last token + 5, drafted in one pass that reads the target's hidden and its sparse-attention
 #                   selections). Sampled requests' drafts are drawn from the drafter's distribution and verified whole
-#                   (server/model.py PROB_DRAFTS); the checkpoint's confidence head gives P230 / P253 their estimates.
+#                   (server/model.py PROB_DRAFTS); the checkpoint's confidence head gives P230 / P803 their estimates.
 
 [paths]
 weights_repo = "turboderp/Hy4-flash-exl3"
 weights_revision = "f4b66a88b4d8937fec21ad695f6baa405105ee12"  # branch sc_4.00bpw
 image = "hy4-plus"
-# DFly draft head (patches.draft_head, P254): a standalone EXL3 4-bit copy of the target lm_head used only for the 5
+# DFly draft head (patches.draft_head, P3203): a standalone EXL3 4-bit copy of the target lm_head used only for the 5
 # draft steps' logits (verification keeps the checkpoint's head — the same output). File draft-head-lm_head-k4.safetensors
 # of 0xBakeer/TandemLLM-Hy4-flash-DFly2-B6-EXL3-3.0 @ 67e4c39 (./start.sh download fetches it); the same path on both
 # nodes. Empty = <weights>/../Hy4-flash-draft-head-EXL3/draft-head-lm_head-k4.safetensors; a missing file turns the
@@ -38,7 +38,7 @@ served_name = "tencent/Hy4-flash"
 # contexts 0.1–1.7K: round ms 43.5 / 47.3 / 50.9 / 53.5 / 56.0 / 59.0 less the drafting)
 verify_ms = [35.5, 39.3, 42.9, 45.5, 48.0, 51.0]
 draft_ms = 8.0
-# Draft gate (patches.draft_gate, P253): a round verifies draft s only while the product of the drafter's confidences
+# Draft gate (patches.draft_gate, P803): a round verifies draft s only while the product of the drafter's confidences
 # up to s is ≥ gate (the choice never looks at the draft it decides on, so the output is the same). 0.25 ≈ a verify
 # row's ms over a token's (measured best of 0.1 / 0.15 / 0.25 on thinking + code at T 0.9: 18.0 → 14.8 ms a token).
 gate = 0.25

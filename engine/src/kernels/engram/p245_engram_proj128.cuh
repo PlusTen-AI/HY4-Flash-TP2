@@ -1,4 +1,4 @@
-// p245_engram_proj128.cuh — P245 engram_proj128 (included by proj.cu inside its anonymous namespace): the projection at
+// p245_engram_proj128.cuh — P2800 engram_proj128 (included by proj.cu inside its anonymous namespace): the projection at
 // T > 64 with 128 × 128 CTA tiles (8 warps, 64 × 32 each: half the B splits a MMA of the base's 32 × 64 warp tiles) and
 // the grid walked m-fastest — the CTAs in flight share one 128-row weight block (196 KB) while X (T · 1.5 KB) stays in
 // L2, instead of every m row of CTAs sweeping the whole 23.6 MB weight (≈ L2 size) again from DRAM. Per output the

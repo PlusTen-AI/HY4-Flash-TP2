@@ -12,10 +12,10 @@ A token stream runs through prefill chunks, decode steps, a verify step and a ro
      scores with the tie rule (higher score, then lower group); split + merge == one-rank selection, bitwise (also an
      all-tie row).
   3. batch invariance: rows alone (M = 1) vs in verify / prefill batches and a mixed 3-sequence batch, bitwise.
-  4. P330 / P331 / P332 (idx_pf_sel, idx_proj_pf, idx_score_pf) vs the base, bitwise: projection M = 17 … 4096; scores
+  4. P2114 / P2115 / P2116 (idx_pf_sel, idx_proj_pf, idx_score_pf) vs the base, bitwise: projection M = 17 … 4096; scores
      and candidate lists on real keys and on random keys at 20K / 128K / 512K (both ranks, tie rows, 2 sequences).
   5. ms per DSA layer (CUDA events, median, L2 flushed before each run): decode 1 row at 128K and 1M context and prefill
-     4096 rows at --pf contexts (base, P331 + P332, P330 + P331 + P332 with its stages), rank 0's half of the groups in a
+     4096 rows at --pf contexts (base, P2115 + P2116, P2114 + P2115 + P2116 with its stages), rank 0's half of the groups in a
      KvPool (VMM) cache, the engine's idx_select workspace, against the bytes floor (groups × 132 B)."""
 import argparse
 import functools
@@ -46,8 +46,8 @@ ap.add_argument("--no-time", action="store_true")
 ap.add_argument("--only-time", action="store_true")
 ap.add_argument("--pf", default="32", help="prefill 4096-row timings at these contexts (K tokens, comma list)")
 ap.add_argument("--no-dec", action="store_true", help="skip the decode timings")
-ap.add_argument("--no-p330", action="store_true", help="skip the P330 checks")
-ap.add_argument("--st", default="", help="timing: P330 stages also at these sample strides (comma list)")
+ap.add_argument("--no-p330", action="store_true", help="skip the P2114 checks")
+ap.add_argument("--st", default="", help="timing: P2114 stages also at these sample strides (comma list)")
 ap.add_argument("--ws-mb", type=int, default=0, help="timing: idx_select workspace MiB (0: the engine's at 1M)")
 a = ap.parse_args()
 m = ext.load("indexpool", ["src/kernels/indexpool/indexpool.cu", "src/core/kv_pool.cc", "src/model/patches.cc"],
@@ -652,7 +652,7 @@ if not a.only_time:
     if not all(alone) or not bool((one == two).all()):
         FAIL.append("batch invariance")
 
-# ---- P330 idx_pf_sel: scores (keys-as-A kernel) and the sampled-bound selection vs the base, bitwise ---------------
+# ---- P2114 idx_pf_sel: scores (keys-as-A kernel) and the sampled-bound selection vs the base, bitwise ---------------
 def fill_random(pool, n_local):
     pg = pool[0]
     keys = torch.randint(0, 0x7F, (pg.shape[0], 8192), dtype=torch.uint8, device=dev)
@@ -663,8 +663,8 @@ def fill_random(pool, n_local):
 
 
 def p330_check(c, q8, wq, seqs, max_pos, label, ws_rows=None):
-    """base vs P330 / P332 on one cache: scores of every row (idx_score vs the keys-as-A kernel), candidate lists (base,
-    P330, P332, P330 at sample stride 32); the P330 path forced from 2048 local groups."""
+    """base vs P2114 / P2116 on one cache: scores of every row (idx_score vs the keys-as-A kernel), candidate lists (base,
+    P2114, P2116, P2114 at sample stride 32); the P2114 path forced from 2048 local groups."""
     M = q8.shape[0]
     ldl = ((max(1, idx_lg(max_pos // 4, c["rank"], c["nrank"])) + 127) // 128) * 128
     L0 = torch.full((M, ldl), float("nan"), device=dev)
@@ -672,7 +672,7 @@ def p330_check(c, q8, wq, seqs, max_pos, label, ws_rows=None):
     m.score_into(q8, wq, seqs, 0, M, max_pos, c["pool"], c["tail"], c["rank"], c["nrank"], L0)
     m.score2_into(q8, wq, seqs, 0, M, max_pos, c["pool"], c["tail"], c["rank"], c["nrank"], L1)
     ok = True
-    ok &= same(f"P330 {label}: scores, keys-as-A kernel vs base ({M} rows)", torch.nan_to_num(L1, nan=7.0),
+    ok &= same(f"P2114 {label}: scores, keys-as-A kernel vs base ({M} rows)", torch.nan_to_num(L1, nan=7.0),
                torch.nan_to_num(L0, nan=7.0))
     wsb = m.ws_bytes(ws_rows or M, max_pos, c["nrank"])
     ws = torch.empty(wsb, dtype=torch.uint8, device=dev)
@@ -686,15 +686,15 @@ def p330_check(c, q8, wq, seqs, max_pos, label, ws_rows=None):
         out.append(cand)
     m.set_patch("idx_pf_sel", False)
     m.set_patch("idx_score_pf", False)
-    ok &= same(f"P330 {label}: candidate lists vs base", out[1], out[0])
-    ok &= same(f"P332 {label}: candidate lists vs base", out[2], out[0])
-    ok &= same(f"P330 {label}: candidate lists at sample stride 32 vs base", out[3], out[0])
-    # P421 idx_score3: the same kernel's leaner epilogue — scores, and the three selection paths that use it
+    ok &= same(f"P2114 {label}: candidate lists vs base", out[1], out[0])
+    ok &= same(f"P2116 {label}: candidate lists vs base", out[2], out[0])
+    ok &= same(f"P2114 {label}: candidate lists at sample stride 32 vs base", out[3], out[0])
+    # P2117 idx_score3: the same kernel's leaner epilogue — scores, and the three selection paths that use it
     m.set_patch("idx_score3", True)
     L2 = torch.full((M, ldl), float("nan"), device=dev)
     m.score2_into(q8, wq, seqs, 0, M, max_pos, c["pool"], c["tail"], c["rank"], c["nrank"], L2)
-    ok &= same(f"P421 {label}: scores vs base", torch.nan_to_num(L2, nan=7.0), torch.nan_to_num(L0, nan=7.0))
-    for on, tag in ((True, "P330 + P421"), (2, "P332 + P421"), (3, "P330 + P421 at stride 32")):
+    ok &= same(f"P2117 {label}: scores vs base", torch.nan_to_num(L2, nan=7.0), torch.nan_to_num(L0, nan=7.0))
+    for on, tag in ((True, "P2114 + P2117"), (2, "P2116 + P2117"), (3, "P2114 + P2117 at stride 32")):
         m.set_patch("idx_pf_sel", on is True or on == 3)
         m.set_patch("idx_score_pf", on == 2)
         m.p330_st(32 if on == 3 else 0, 0, 2048)
@@ -709,7 +709,7 @@ def p330_check(c, q8, wq, seqs, max_pos, label, ws_rows=None):
 
 
 if not a.no_p330:
-    # P331 idx_proj_pf: the prefill projection vs the base (k̃, hw and the fp32 y), M = 17 … 4096
+    # P2115 idx_proj_pf: the prefill projection vs the base (k̃, hw and the fp32 y), M = 17 … 4096
     for Mp in (17, 65, 300, 4096):
         xp = rows_x(Mp)
         m.set_patch("idx_proj_pf", False)
@@ -717,7 +717,7 @@ if not a.no_p330:
         m.set_patch("idx_proj_pf", True)
         t = m.proj(xp, W)
         m.set_patch("idx_proj_pf", False)
-        same(f"P331 proj M={Mp}: y, k̃, hw vs base", torch.cat([t[2].view(-1).view(torch.uint8), t[0].view(-1).view(torch.uint8),
+        same(f"P2115 proj M={Mp}: y, k̃, hw vs base", torch.cat([t[2].view(-1).view(torch.uint8), t[0].view(-1).view(torch.uint8),
              t[1].view(-1).view(torch.uint8)]), torch.cat([b[2].view(-1).view(torch.uint8), b[0].view(-1).view(torch.uint8),
              b[1].view(-1).view(torch.uint8)]))
     # real keys: the one-rank cache of the stream above (3003 groups), a 300-row prefill tile + 6 rows with ties
@@ -839,14 +839,14 @@ if not a.no_time:
         if patch == 2:
             pr = [m.p330_prof(q8, wq, seqs, p_last, c[0]["pool"], c[0]["tail"], 0, 2, cand[0], ws) for _ in range(3)]
             pr = [statistics.median(v[i] for v in pr) for i in range(5)]
-            print(f"[idx]   P330 stages: sample score {pr[0]:.3f} · T0 {pr[1]:.3f} · main score {pr[2]:.3f} · select "
+            print(f"[idx]   P2114 stages: sample score {pr[0]:.3f} · T0 {pr[1]:.3f} · main score {pr[2]:.3f} · select "
                   f"{pr[3]:.3f} · (main score keeping nothing {pr[4]:.3f}) ms")
             for stv in (int(v) for v in a.st.split(",") if v):
                 for rows in (0,):
                     m.p330_st(stv, rows, 0)
                     pr = [m.p330_prof(q8, wq, seqs, p_last, c[0]["pool"], c[0]["tail"], 0, 2, cand[0], ws) for _ in range(3)]
                     pr = [statistics.median(v[i] for v in pr) for i in range(5)]
-                    print(f"[idx]   P330 st {stv} rows/pass {rows or 'ws'}: sample score {pr[0]:.3f} · T0 {pr[1]:.3f} · "
+                    print(f"[idx]   P2114 st {stv} rows/pass {rows or 'ws'}: sample score {pr[0]:.3f} · T0 {pr[1]:.3f} · "
                           f"main score {pr[2]:.3f} · select {pr[3]:.3f} = {sum(pr[:4]):.3f} ms")
             m.p330_st(0, 0, 0)
         ul = idx_lg(U, 0, 2)
@@ -854,7 +854,7 @@ if not a.no_time:
         m.set_patch("idx_pf_sel", False)
         m.set_patch("idx_score_pf", False)
         m.set_patch("idx_proj_pf", False)
-        print(f"[idx] {name}{['', ' P331+P332', ' P330+P331+P332'][patch]}: {M} row(s) at {p_last + 1} context, rank 0 holds {ul} of {U} groups "
+        print(f"[idx] {name}{['', ' P2115+P2116', ' P2114+P2115+P2116'][patch]}: {M} row(s) at {p_last + 1} context, rank 0 holds {ul} of {U} groups "
               f"({ul * 132 / 1e6:.2f} MB): total {md['total']:.3f} ms = proj {md['proj']:.3f} · pool {md['pool']:.3f} · "
               f"query {md['query']:.3f} · select {md['select']:.3f} (score alone {md['score']:.3f}) · "
               f"merge {md['merge']:.3f}; bytes floor {floor_us:.1f} µs")

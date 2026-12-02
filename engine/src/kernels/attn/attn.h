@@ -25,7 +25,7 @@
 //   fold(A, B):  m = max(mA, mB);  a = e^(mA−m), b = e^(mB−m);  l = lA·a + lB·b;  o = oA·a + oB·b   (A or B empty → the other)
 //   final:       M = max(m, sink);  o = (o·e^(m−M)) / (l·e^(m−M) + e^(sink−M))
 // Small M: one CTA per (row, 16 heads, chunk), the row's last CTA folds the partials; large M: one CTA per (row, 16
-// heads) folds as it goes (P184 attn_core_pf: per (row, 32 heads), each key tile gathered once for both head sets) — the
+// heads) folds as it goes (P2020 attn_core_pf: per (row, 32 heads), each key tile gathered once for both head sets) — the
 // same operations (scheduling only). fold is commutative bit for bit (no contraction), so
 // attn_merge2(A, B) == attn_merge2(B, A).
 #pragma once
@@ -54,7 +54,7 @@ struct AttnCache {
 
 // kv_b_proj prepared for the absorbed form (attn_wkvb_prep), H heads: W_UK_h[n][k] = kv_b[448h + k][n] (n < 512 latent,
 // k < 192), W_UV_h[v][n] = kv_b[448h + 192 + v][n]; each as bf16 hi and lo = fp16 − hi (exact). lo null: all zero.
-// P291 attn_kvb12: a lossless 12-bit copy of uk_hi or uv_hi (layout: p291_kvb12.cuh); lo null: not built.
+// P2023 attn_kvb12: a lossless 12-bit copy of uk_hi or uv_hi (layout: p291_kvb12.cuh); lo null: not built.
 struct AttnW12 {
   const uint8_t* lo = nullptr;    // [H·N/64][K/64][6144] blocks
   const uint8_t* base = nullptr;  // [H][N]
@@ -75,7 +75,7 @@ struct AttnWkvb {
   const bf16* uv_hi = nullptr;  // [H][256][512]
   const bf16* uv_lo = nullptr;
   int heads = 0;
-  AttnW12 uk12, uv12;  // P291 (optional; uv12 not built: attn_out keeps the bf16 copy)
+  AttnW12 uk12, uv12;  // P2023 (optional; uv12 not built: attn_out keeps the bf16 copy)
 };
 
 constexpr int kAttnChunk = 128;    // list entries per chunk (fixed: part of the arithmetic)
@@ -85,7 +85,7 @@ constexpr int kAttnSlab = 16 * kKvLora + 32;  // floats of one 16-head partial: 
 // fp16 kv_b [H·448, 512] (device) → the four arrays (device, [H][512][192] / [H][256][512] bf16 each). Returns true when
 // some lo is non-zero (the caller keeps the lo arrays; else passes null).
 bool attn_wkvb_prep(const half* kvb, int H, bf16* uk_hi, bf16* uk_lo, bf16* uv_hi, bf16* uv_lo, cudaStream_t s);
-// P291 attn_kvb12: the host fp16 kv_b [H·448, 512] → w.uk12 (device memory from alloc(ctx, bytes), uploaded
+// P2023 attn_kvb12: the host fp16 kv_b [H·448, 512] → w.uk12 (device memory from alloc(ctx, bytes), uploaded
 // synchronously). False (w unchanged) when some value is not exactly a bf16 (lo non-zero) or a 64-row tile has more
 // exceptions than the kernel holds.
 bool attn_wkvb_pack12(const uint16_t* kvb, int H, AttnWkvb& w, void* (*alloc)(void* ctx, size_t bytes), void* ctx);
@@ -110,7 +110,7 @@ void attn_q_absorb(const bf16* q, const AttnWkvb& w, const AttnRow* rows, int M,
 // DSA split vs one rank) agree only to the bf16-P level (~1e-3 rel); exact_p brings that to fp32 order. 2× P·V MMAs.
 size_t attn_core_ws_bytes(int M, int nh, int ld);
 // The engine marks a decode / verify step (each sequence a few rows): attn_core then keeps the decode bits at any M (no
-// prefill-rule P520 at M ≥ 65). Unmarked, M ≥ 65 is a prefill chunk. Host state, read when a call is issued.
+// prefill-rule P2025 at M ≥ 65). Unmarked, M ≥ 65 is a prefill chunk. Host state, read when a call is issued.
 void attn_dec_step(bool on);
 void attn_core(const bf16* q576, int H, int h0, int nh, const float* sink, const int* list, int ld, const bf16* krow,
                const AttnRow* rows, int M, AttnCache c, bf16* o, float* o32, float* part, void* ws, cudaStream_t s,

@@ -7,6 +7,7 @@
 #include <climits>
 
 #include "core/log.h"
+#include "kernels/idxsel/idxsel.cuh"     // the selection (dense path, P2114's T0 / candidates, the merge)
 #include "kernels/misc/p380_pdl.cuh"  // P380 dec_pdl
 #include "model/patches.h"
 
@@ -21,9 +22,8 @@ constexpr float kWScale = 0.02209708691207961f;  // 16^-½ · 128^-½ (vLLM's do
 constexpr int kSC = 128;                 // score chunk: local groups per block (2 pages)
 constexpr int kTR = 32;                  // score tile: rows per block (one sequence)
 constexpr int kKS = 144;                 // smem key row stride (conflict-free 16 B fragment loads)
-constexpr int kC0 = 8192;                // level-0 selection chunk (local groups per block)
-constexpr int kFan = 8;                  // lists merged per block
-constexpr int kTop = kIdxGroups;         // 511
+using idxsel::kC0;                       // level-0 selection chunk (local groups per block)
+using idxsel::kFan;                      // lists merged per block
 constexpr unsigned kFull = 0xffffffffu;
 
 __device__ __forceinline__ float bfr(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
@@ -39,18 +39,9 @@ __device__ __forceinline__ float exp_ftz(float x) {
   const float r = expf(x);
   return r < 1.17549435e-38f ? 0.f : r;
 }
-__device__ __forceinline__ uint32_t okey(float f) {
-  if (f == 0.f) f = 0.f;  // −0 ranks with +0
-  const uint32_t u = __float_as_uint(f);
-  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
-}
-__device__ __forceinline__ uint64_t key64(uint32_t k, int g) { return (uint64_t(k) << 32) | uint32_t(~uint32_t(g)); }
-
-__device__ __forceinline__ int find_seq(const IdxSeq* s, int B, int r) {
-  for (int i = 0; i < B; i++)
-    if (r >= s[i].row0 && r < s[i].row0 + s[i].n) return i;
-  return -1;
-}
+using idxsel::find_seq;  // the selection's order key (okey: −0 ranks with +0), key64 = okey << 32 | ~g, row → sequence
+using idxsel::key64;
+using idxsel::okey;
 
 __device__ __forceinline__ void cp_async16(void* smem, const void* gmem) {
   const uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
@@ -374,7 +365,7 @@ __global__ void __launch_bounds__(128) k_query(const bf16* __restrict__ qi, cons
 // w, w + 8; else warp w has rows 4w … 4w+3, every n-tile).
 // One score: d_h = q8_h · k8 over 4 m16n8k32 MMAs (k fed as 32t + 8kk + i, the same map for A and B); per lane the
 // pair (h, h + 8): w_h·relu(d_h) + w_{h+8}·relu(d_{h+8}), then xor 4, 8, 16 (head bits 0, 1, 2); × s_g.
-// R8 (P562 idx_mdec): a tile of 5 … 8 rows (a verify block) as two 4-row halves × 4 warps each (n-tiles w & 3 + 4i),
+// R8 (P2118 idx_mdec): a tile of 5 … 8 rows (a verify block) as two 4-row halves × 4 warps each (n-tiles w & 3 + 4i),
 // not 2 busy warps of 8 — the same per-(row, group) code: same bits.
 template <bool PDL = false, bool R8 = false>  // (P380)
 __global__ void __launch_bounds__(256) k_score(const uint8_t* __restrict__ q8, const float* __restrict__ wq,
@@ -467,215 +458,7 @@ __global__ void __launch_bounds__(256) k_score(const uint8_t* __restrict__ q8, c
   }
 }
 
-// ---- selection ---------------------------------------------------------------------------------------------------
-// Exact top-K by the unique key (okey(score) << 32 | ~g): radix select, 8-bit digits from the top, stopping once the
-// threshold bin is taken whole. Returns T: selected ⇔ key64 ≥ T. Block of 512 threads.
-struct RadixSh {
-  int hist[256];
-  int wsum[8];
-  int bsel, need, hb;
-};
-template <class GF>
-__device__ uint64_t radix_kth(const uint32_t* sk, int n, GF gof, int K, RadixSh& sh) {
-  uint64_t pre = 0, msk = 0;
-  int need = K;
-  const int tid = threadIdx.x, lane = tid & 31;
-  for (int shift = 56; shift >= 0; shift -= 8) {
-    if (tid < 256) sh.hist[tid] = 0;
-    __syncthreads();
-    for (int b0 = 0; b0 < n; b0 += blockDim.x) {
-      const int i = b0 + tid;
-      int bin = -1;
-      if (i < n) {
-        const int g = gof(i);
-        if (g >= 0) {
-          const uint64_t k = key64(sk[i], g);
-          if ((k & msk) == pre) bin = int((k >> shift) & 255);
-        }
-      }
-      const unsigned m = __match_any_sync(kFull, bin);
-      if (bin >= 0 && lane == __ffs(m) - 1) atomicAdd(&sh.hist[bin], __popc(m));
-    }
-    __syncthreads();
-    int v = 0, h = 0;
-    if (tid < 256) {
-      h = sh.hist[255 - tid], v = h;
-#pragma unroll
-      for (int o = 1; o < 32; o <<= 1) {
-        const int u = __shfl_up_sync(kFull, v, o);
-        if (lane >= o) v += u;
-      }
-      if (lane == 31) sh.wsum[tid >> 5] = v;
-    }
-    __syncthreads();
-    if (tid < 256) {
-      int base = 0;
-      for (int j = 0; j < (tid >> 5); j++) base += sh.wsum[j];
-      const int incl = base + v, excl = incl - h;
-      if (incl >= need && excl < need) sh.bsel = 255 - tid, sh.need = need - excl, sh.hb = h;
-    }
-    __syncthreads();
-    const int b = sh.bsel;
-    need = sh.need;
-    pre |= uint64_t(b) << shift, msk |= uint64_t(255) << shift;
-    const bool done = sh.hb == need;
-    __syncthreads();
-    if (done) break;
-  }
-  return pre;
-}
-
-// exclusive block scan of one int per thread (512 threads); *total = the sum
-__device__ int block_excl(int v, int* wsum, int* total) {
-  const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-  int x = v;
-#pragma unroll
-  for (int o = 1; o < 32; o <<= 1) {
-    const int u = __shfl_up_sync(kFull, x, o);
-    if (lane >= o) x += u;
-  }
-  if (lane == 31) wsum[w] = x;
-  __syncthreads();
-  int base = 0, all = 0;
-  for (int j = 0; j < 16; j++) {
-    if (j < w) base += wsum[j];
-    all += wsum[j];
-  }
-  *total = all;
-  __syncthreads();
-  return base + x - v;
-}
-
-__device__ __forceinline__ void list_tail(IdxCand* o, int cnt) {
-  for (int i = cnt + threadIdx.x; i < kIdxList; i += blockDim.x) o[i] = {i == kIdxList - 1 ? uint32_t(cnt) : 0u, INT_MAX};
-}
-
-// level 0: grid (chunks of 8192 local groups, rows) → lists [row][chunk][512], g ascending
-template <bool PDL = false>  // (P380)
-__global__ void __launch_bounds__(512) k_sel0(const float* __restrict__ L, int ldl, const IdxSeq* __restrict__ seqs,
-                                              int B, int r0, IdxCache c, IdxCand* __restrict__ out, int nch) {
-  if constexpr (PDL) p380::enter();
-  __shared__ uint32_t sk[kC0];
-  __shared__ RadixSh sh;
-  __shared__ int wsum[16];
-  const int r = r0 + blockIdx.y, ch = blockIdx.x, tid = threadIdx.x;
-  IdxCand* o = out + ((size_t)blockIdx.y * nch + ch) * kIdxList;
-  const int si = find_seq(seqs, B, r);
-  const int ul = si < 0 ? 0 : idx_local_groups((seqs[si].pos0 + r - seqs[si].row0) / 4, c.rank, c.nrank);
-  const int lo = ch * kC0, n = max(0, min(kC0, ul - lo)), K = min(kTop, n);
-  const float* Lr = L + (size_t)blockIdx.y * ldl + lo;
-  for (int i = tid; i < n; i += 512) sk[i] = okey(Lr[i]);
-  __syncthreads();
-  const int rank = c.rank, nrank = c.nrank;
-  auto gof = [=](int i) { return idx_global(lo + i, rank, nrank); };
-  const uint64_t T = n > K ? radix_kth(sk, n, gof, K, sh) : 0;
-  constexpr int kPer = kC0 / 512;
-  int cnt = 0;
-#pragma unroll
-  for (int j = 0; j < kPer; j++) {
-    const int i = kPer * tid + j;
-    cnt += i < n && key64(sk[i], gof(i)) >= T;
-  }
-  int total;
-  int pos = block_excl(cnt, wsum, &total);
-#pragma unroll
-  for (int j = 0; j < kPer; j++) {
-    const int i = kPer * tid + j;
-    if (i < n && key64(sk[i], gof(i)) >= T) o[pos++] = {sk[i], gof(i)};
-  }
-  list_tail(o, total);
-}
-
-// merge ≤ kFan sorted lists (row r: list l at in + r·rs + l·ls) → the top min(511, Σ counts), g ascending.
-// Final: expand to idx [row][2048] instead (row positions from seqs).
-template <bool kFinal, bool PDL = false>  // (PDL: P380)
-__global__ void __launch_bounds__(512) k_merge(const IdxCand* __restrict__ in, long rs, long ls, int nin,
-                                               IdxCand* __restrict__ out, int nout, const IdxSeq* __restrict__ seqs,
-                                               int B, int* __restrict__ idx) {
-  if constexpr (PDL) p380::enter();
-  __shared__ uint32_t sk[kFan * kIdxList];
-  __shared__ int sg[kFan * kIdxList];
-  __shared__ short pre[kFan][kIdxList + 1];
-  __shared__ int cnt[kFan];
-  __shared__ RadixSh sh;
-  const int row = blockIdx.y, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
-  const int l0 = kFan * blockIdx.x, nl = min(kFan, nin - l0);
-  if (tid < kFan) cnt[tid] = tid < nl ? int(in[row * rs + (l0 + tid) * ls + kIdxList - 1].key) : 0;
-  __syncthreads();
-  for (int i = tid; i < kFan * kIdxList; i += 512) {
-    const int li = i / kIdxList, j = i % kIdxList;
-    if (li < nl && j < cnt[li]) {
-      const IdxCand e = in[row * rs + (l0 + li) * ls + j];
-      sk[i] = e.key, sg[i] = e.g;
-    } else {
-      sk[i] = 0, sg[i] = INT_MAX;
-    }
-  }
-  __syncthreads();
-  int total = 0;
-  for (int j = 0; j < kFan; j++) total += cnt[j];
-  const int K = min(kTop, total);
-  auto gof = [&](int i) { return sg[i] == INT_MAX ? -1 : sg[i]; };
-  const uint64_t T = total > K ? radix_kth(sk, nl * kIdxList, gof, K, sh) : 0;
-  // per-list exclusive prefix of the selected (warp per list, 16 entries per lane)
-  if (w < nl) {
-    int c = 0;
-    bool f[16];
-#pragma unroll
-    for (int j = 0; j < 16; j++) {
-      const int i = w * kIdxList + 16 * lane + j;
-      f[j] = sg[i] != INT_MAX && key64(sk[i], sg[i]) >= T;
-      c += f[j];
-    }
-    int x = c;
-#pragma unroll
-    for (int o = 1; o < 32; o <<= 1) {
-      const int u = __shfl_up_sync(kFull, x, o);
-      if (lane >= o) x += u;
-    }
-    int e = x - c;
-#pragma unroll
-    for (int j = 0; j < 16; j++) {
-      pre[w][16 * lane + j] = short(e);
-      e += f[j];
-    }
-    if (lane == 31) pre[w][kIdxList] = short(x);
-  }
-  __syncthreads();
-  int* orow = kFinal ? idx + (size_t)row * kIdxTop : nullptr;
-  IdxCand* olist = kFinal ? nullptr : out + ((size_t)row * nout + blockIdx.x) * kIdxList;
-  for (int i = tid; i < nl * kIdxList; i += 512) {
-    const int li = i / kIdxList, j = i % kIdxList, g = sg[i];
-    if (g == INT_MAX || key64(sk[i], g) < T) continue;
-    int pos = pre[li][j];
-    for (int m = 0; m < nl; m++) {
-      if (m == li) continue;
-      int lo = 0, hi = cnt[m];  // lower_bound of g in list m
-      const int* a = sg + m * kIdxList;
-      while (lo < hi) {
-        const int mid = (lo + hi) >> 1;
-        if (a[mid] < g) lo = mid + 1;
-        else hi = mid;
-      }
-      pos += pre[m][lo];
-    }
-    if (kFinal) {
-      reinterpret_cast<int4*>(orow)[pos] = make_int4(4 * g, 4 * g + 1, 4 * g + 2, 4 * g + 3);
-    } else {
-      olist[pos] = {sk[i], g};
-    }
-  }
-  if (kFinal) {
-    const int si = find_seq(seqs, B, row);
-    const int p = si < 0 ? -1 : seqs[si].pos0 + row - seqs[si].row0, U = p < 0 ? 0 : p / 4;
-    for (int i = 4 * K + tid; i < kIdxTop; i += 512) {
-      const int t = 4 * U + i - 4 * K;
-      orow[i] = (p >= 0 && t <= p) ? t : -1;
-    }
-  } else {
-    list_tail(olist, K);
-  }
-}
+// ---- selection: kernels/idxsel (k_sel0 + merge tree, P2114's k_t0 / k_csel, the final merge) with IdxRule -------------
 
 int round_up(int a, int b) { return (a + b - 1) / b * b; }
 
@@ -730,7 +513,7 @@ void idx_score(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, in
                IdxCache c, float* L, int ldl, cudaStream_t s) {
   const int ul = idx_local_groups(max_pos / 4, c.rank, c.nrank);
   if (rows <= 0 || ul <= 0) return;
-  const bool r8 = patch::on(patch::idx_mdec);  // P562
+  const bool r8 = patch::on(patch::idx_mdec);  // P2118
   if (p380::on(rows))  // P380
     p380::launch(r8 ? k_score<true, true> : k_score<true>, dim3(cdiv(ul, kSC), cdiv(rows, kTR) + B), dim3(256), 0, s, q8,
                  wq, seqs, B, r0, rows, c, L, ldl);
@@ -773,20 +556,8 @@ void idx_select(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, i
     const int rows = std::min(P, M - r0);
     if (M > 64 && patch::on(patch::idx_score_pf)) idx_score_p330(q8, wq, seqs, B, r0, rows, max_pos, c, L, p.ldl, s);
     else idx_score(q8, wq, seqs, B, r0, rows, max_pos, c, L, p.ldl, s);
-    IdxCand* o0 = p.nch == 1 ? cand + (size_t)r0 * kIdxList : la;
-    if (p380::on(M)) p380::launch(k_sel0<true>, dim3(p.nch, rows), dim3(512), 0, s, L, p.ldl, seqs, B, r0, c, o0, p.nch);
-    else k_sel0<<<dim3(p.nch, rows), 512, 0, s>>>(L, p.ldl, seqs, B, r0, c, o0, p.nch);
-    IdxCand *in = la, *nx = lb;
-    for (int n = p.nch; n > 1;) {
-      const int no = cdiv(n, kFan);
-      IdxCand* o = no == 1 ? cand + (size_t)r0 * kIdxList : nx;
-      if (p380::on(M))  // P380
-        p380::launch(k_merge<false, true>, dim3(no, rows), dim3(512), 0, s, in, long(n) * kIdxList, kIdxList, n, o, no,
-                     seqs, B, nullptr);
-      else k_merge<false><<<dim3(no, rows), 512, 0, s>>>(in, long(n) * kIdxList, kIdxList, n, o, no, seqs, B, nullptr);
-      std::swap(in, nx);
-      n = no;
-    }
+    idxsel::select_dense<IdxRule>(L, p.ldl, seqs, B, r0, rows, c.rank, c.nrank, p.nch, la, lb,
+                                  cand + (size_t)r0 * kIdxList, p380::on(M), s);  // (P380)
   }
 }
 
@@ -804,11 +575,7 @@ void idx_p330_prof(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B
   p330::profile(q8, wq, seqs, B, M, max_pos, c, cand, ws, ws_bytes, s, ms);
 }
 void idx_merge(const IdxCand* cand, int nrank, const IdxSeq* seqs, int B, int M, int* idx, cudaStream_t s) {
-  if (M > 0 && p380::on(M))  // P380
-    p380::launch(k_merge<true, true>, dim3(1, M), dim3(512), 0, s, cand, long(kIdxList), long(M) * kIdxList, nrank,
-                 nullptr, 1, seqs, B, idx);
-  else if (M > 0)
-    k_merge<true><<<dim3(1, M), 512, 0, s>>>(cand, kIdxList, long(M) * kIdxList, nrank, nullptr, 1, seqs, B, idx);
+  if (M > 0) idxsel::merge_final<IdxRule>(cand, nrank, seqs, B, M, idx, nullptr, p380::on(M), s);  // (P380)
 }
 
 }  // namespace hy4

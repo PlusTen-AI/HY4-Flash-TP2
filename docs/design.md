@@ -17,7 +17,7 @@ The model's math is [model.md](model.md). This page is how the engine computes i
 Every kernel is deterministic and batch-invariant: a row's result is the same chain of operations whatever M is or
 whatever else is in the step (K splits by shape only, fixed attention key chunks of 128, no float atomics). Decode,
 verify rows, copy rounds and cache reuse therefore give the same bits for the same token. Prefill kernels may sum in
-their own order (P510's 128×128 EXL3 tiles, P520's one-pass attention core): the same rounding points, deterministic,
+their own order (P1308's 128×128 EXL3 tiles, P2025's one-pass attention core): the same rounding points, deterministic,
 batch- and chunk-size-invariant, but not decode's last bits; they are held to the reference gate instead (below).
 
 ## TP = 2
@@ -76,13 +76,13 @@ layers × (1152 + 33) B / 2 ≈ 7.1 KB; fixed per slot: 30 SWA rings × (512 + l
   at the source row's selection plus the block's causal rows — the block's rows are written into the target's cache
   (the next verify overwrites them); then 5 sequential steps of hidden correction + the target's lm_head + argmax.
   Greedy drafts (the official default); a sampling request draws each draft from its row q with the request's own
-  sampling instead (P250), and P254 takes the 5 draft steps' logits from a standalone EXL3 K4 copy of the target
-  lm_head (`[paths] draft_head`; verification keeps the checkpoint's head). The whole drafting is one CUDA graph (P251).
+  sampling instead (P3201), and P3203 takes the 5 draft steps' logits from a standalone EXL3 K4 copy of the target
+  lm_head (`[paths] draft_head`; verification keeps the checkpoint's head). The whole drafting is one CUDA graph (P751).
 - **Verify**: one target step over `[last, d_0 … d_4]` of every sequence (all logits); accept with `spec_accept` and
   the greedy drafts' one-hot q (vLLM's rule: accept with p(d), else resample from p without d; P016 block verification
-  for T > 0, the same distribution; greedy requests: argmax matching); with P250 the drawn q rows replace the one-hot
+  for T > 0, the same distribution; greedy requests: argmax matching); with P3201 the drawn q rows replace the one-hot
   q (standard speculative sampling). A forced token (`spec_last`) has no target row: that sequence's next round
-  verifies no drafts. How many drafts a round verifies: P253's gate — draft s while Π_{j≤s} σ(conf_j) ≥ `[decode]
+  verifies no drafts. How many drafts a round verifies: P803's gate — draft s while Π_{j≤s} σ(conf_j) ≥ `[decode]
   gate` (0.25), conf_j from the checkpoint's confidence head on the drafts before j only, so the length is a stopping
   time of the drafts and the output distribution is unchanged.
 - **Copy drafts** (P168): one request alone whose reply repeats text its history holds verifies the tokens that
@@ -93,12 +93,12 @@ layers × (1152 + 33) B / 2 ≈ 7.1 KB; fixed per slot: 30 SWA rings × (512 + l
 
 | family | what |
 |---|---|
-| `exl3` | EXL3 linears: decode (M ≤ 64, a warp per 16-column tile decoding the trellis in registers, fixed k ranges, ordered sums), prefill tiles (P320, P510), K 4–8 |
-| `moe` | router + top-16, routed experts as 16-row items (decode queue P410, paired tile loads P480; prefill gate/up P270), slot-order combine |
+| `exl3` | EXL3 linears: decode (M ≤ 64, a warp per 16-column tile decoding the trellis in registers, fixed k ranges, ordered sums), prefill tiles (P1304, P1308), K 4–8 |
+| `moe` | router + top-16, routed experts as 16-row items (decode queue P2711, paired tile loads P2712; prefill gate/up P2709), slot-order combine |
 | `attn` | MLA: absorb (W_UK), DSA / SWA cores with the sink over bf16 rows, the position-split merge, W_UV · gate |
 | `indexpool` | group pooling, e4m3 keys / queries, scores, exact top-511, the cross-rank merge |
 | `ihc`, `engram` | the iHC boundary (pre / post fused), Engram hashes, ring-codec rows, projections and the gated update |
-| `dhead`, `sample` | the DFly draft head and draft rows, sampling and `spec_accept` (P016 block verification) |
+| `dhead`, `sample` | the DFly drafting kernels (argmax keys, draft rows, correction k-group partials, L2 prefetch), sampling and `spec_accept` (P016 block verification) |
 | `linear`, `comm`, `misc`, `glue` | bf16 / fp16 linears, the dual-rail RDMA collectives (P001), L2 prefetch (P350) and small kernels (the common layer's); `glue`: the DFly key lists |
 
 ## Patches (`engine/src/model/patches.def`)
@@ -108,8 +108,8 @@ stays; a patch adds a variant (`kernels/<family>/pNNN_<name>.cu(h)` or a branch 
 `[patches] name = false` in `serve.local.toml`, or `HY4_PATCHES="+name,-name"`. A patch that changes arithmetic must
 give the base's bits ([engine/tests/patch_check.py](../engine/tests/patch_check.py): a long prefill, prefill chunks,
 decode, multi-row and mixed-slot steps, DFly drafts and verify rows, copy rounds, checkpoint restores, all with the
-patch off against on). Patches that change only the drafts or how many are verified (P250–P254) keep the output
-distribution; their drafts differ by design. A prefill kernel under the prefill rule (P510, P520) passes the reference
+patch off against on). Patches that change only the drafts or how many are verified (P3201–P3203) keep the output
+distribution; their drafts differ by design. A prefill kernel under the prefill rule (P1308, P2025) passes the reference
 gate instead.
 
 ## Numerics against the reference

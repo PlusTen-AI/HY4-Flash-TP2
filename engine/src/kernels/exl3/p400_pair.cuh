@@ -1,10 +1,10 @@
-// p400_pair.cuh — P400 exl3_pair and P401 exl3_epi (included by exl3.cu after the base kernels; decode / verify sizes,
-// M ≤ 16, the P185 partial path, K 8, bf16 x).
-// P400: two matrices that read the same x (q_a + kv_a; the shared expert's gate + up) as one fused grid — matrix 0's
+// p400_pair.cuh — P1305 exl3_pair and P1306 exl3_epi (included by exl3.cu after the base kernels; decode / verify sizes,
+// M ≤ 16, the P1301 partial path, K 8, bf16 x).
+// P1305: two matrices that read the same x (q_a + kv_a; the shared expert's gate + up) as one fused grid — matrix 0's
 // (column block, group) CTAs, then matrix 1's — and one finish grid over both matrices' column blocks. Every CTA is the
-// base P185 CTA of its matrix (its own suh, k groups, MMA chain from +0, partial rows), every finish the base's
+// base P1301 CTA of its matrix (its own suh, k groups, MMA chain from +0, partial rows), every finish the base's
 // v = G0, v += G1, … and output transform: the same values in the same order, same bits.
-// P401: the next elementwise kernel folded into the finish — the gate + up pair as bf16(silu(bf16 g) · bf16 u) (misc
+// P1306: the next elementwise kernel folded into the finish — the gate + up pair as bf16(silu(bf16 g) · bf16 u) (misc
 // k_silu_mul's operations on the base's bf16 outputs), fp32(bf16(v)) (misc f32_round_bf16), y += v then bf16(y) (misc
 // f32_to_bf16; y is written too) — same operations, same bits.
 #pragma once
@@ -91,7 +91,7 @@ __device__ __forceinline__ void cta(const FArgs& a, int bx) {
   }
 }
 
-// P400: CTAs [0, n0) of matrix a0, the rest of a1 (both PDL dependents of the previous kernel)
+// P1305: CTAs [0, n0) of matrix a0, the rest of a1 (both PDL dependents of the previous kernel)
 template <int K, class XT, int PF, bool H8, int MB>
 __global__ void __launch_bounds__(kThreads, MB) fused2(FArgs a0, FArgs a1, int n0) {
   if (int(blockIdx.x) < n0) cta<K, XT, PF, H8>(a0, int(blockIdx.x));
@@ -129,7 +129,7 @@ struct F2 {
   void* y1;
   int M, out0, out1, nb0;
 };
-// P400 finish: column blocks [0, nb0) of matrix 0, the rest of matrix 1, bf16 out each; SILU (P401, out0 == out1):
+// P1305 finish: column blocks [0, nb0) of matrix 0, the rest of matrix 1, bf16 out each; SILU (P1306, out0 == out1):
 // column block blockIdx.x of both, y0 = bf16(silu(bf16 g) · bf16 u) (misc k_silu_mul on the two bf16 outputs)
 template <int SN, bool SILU>
 __global__ void __launch_bounds__(128) fin2(F2 f) {
@@ -167,7 +167,7 @@ __global__ void __launch_bounds__(128) fin2(F2 f) {
   }
 }
 
-// P401 single-matrix finish: EPI 0 y = fp32(bf16(v)); EPI 1 y += v (fp32, stored) and yb = bf16(y)
+// P1306 single-matrix finish: EPI 0 y = fp32(bf16(v)); EPI 1 y += v (fp32, stored) and yb = bf16(y)
 template <int SN, int EPI>
 __global__ void __launch_bounds__(128) fin1(const float* z, const half* svh, float* y, bf16* yb, int M, int out) {
   pdl_launch();
@@ -213,13 +213,13 @@ cudaLaunchConfig_t pdl_cfg(dim3 grid, int threads, size_t smem, cudaStream_t st,
   c.numAttrs = 1;
   return c;
 }
-// the shapes these paths take: K 8, a split shape (P185 partials), M ≤ 16, a workspace, P182 + P185 on
+// the shapes these paths take: K 8, a split shape (P1301 partials), M ≤ 16, a workspace, P1300 + P1301 on
 bool fits(const Exl3Mat& w, int M, const void* ws) {
   return ws && w.K == 8 && M >= 1 && M <= kNoclRows && nocl_bytes(w, M) && patch::on(patch::exl3_pdl) &&
          patch::on(patch::exl3_nocl);
 }
 // the fused grid of both matrices (partials: matrix 0's at ws, matrix 1's after them). M ≤ 8: the H8 CTA with 8 tiles
-// ahead, 6 an SM (the pairs' 96–104 CTAs: measured faster than P300's 24 tiles ahead at 2–3 an SM, 24.9 vs 27.9 µs)
+// ahead, 6 an SM (the pairs' 96–104 CTAs: measured faster than P1302's 24 tiles ahead at 2–3 an SM, 24.9 vs 27.9 µs)
 void launch2(const FArgs& a0, const FArgs& a1, int M, cudaStream_t st) {
   const int n0 = a0.out / 128 * a0.S, n1 = a1.out / 128 * a1.S, T = std::max(a0.T, a1.T);
   const bool h8 = M <= 8;

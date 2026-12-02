@@ -37,7 +37,7 @@ std::vector<torch::Tensor> pack(int rank, torch::Tensor gate, torch::Tensor up, 
   return {tgu, td};
 }
 
-// P480: a packed (tgu / td) CPU int32 tensor → pair-interleaved copy (moe_pair_interleave); set_il(True) for it
+// P2712: a packed (tgu / td) CPU int32 tensor → pair-interleaved copy (moe_pair_interleave); set_il(True) for it
 torch::Tensor interleave(torch::Tensor t, int k2) {
   TORCH_CHECK(!t.is_cuda() && t.dtype() == torch::kInt32 && hy4::moe_k2_ok(k2));
   auto o = t.contiguous().clone();
@@ -58,7 +58,7 @@ torch::Tensor tile_dq(torch::Tensor tiles, int k2) {
   return out;
 }
 
-// P550: an interleaved packed tgu / td CPU int32 tensor [E, words] → quad copy (moe_quad_pack, `rows` k tile rows an expert)
+// P2713: an interleaved packed tgu / td CPU int32 tensor [E, words] → quad copy (moe_quad_pack, `rows` k tile rows an expert)
 torch::Tensor quad(torch::Tensor t, int k2, int rows) {
   TORCH_CHECK(!t.is_cuda() && t.dtype() == torch::kInt32 && hy4::moe_k2_ok(k2) && t.dim() == 2);
   auto o = t.contiguous().clone();
@@ -67,7 +67,7 @@ torch::Tensor quad(torch::Tensor t, int k2, int rows) {
   });
   return o;
 }
-// swap the layer's expert tensors (same k2): P480 pairs / P550 quads
+// swap the layer's expert tensors (same k2): P2712 pairs / P2713 quads
 void set_w(torch::Tensor tgu, torch::Tensor td, bool il, bool q) {
   TORCH_CHECK(tgu.is_cuda() && td.is_cuda() && tgu.is_contiguous() && td.is_contiguous());
   g_keep.push_back(tgu), g_keep.push_back(td);

@@ -1,4 +1,4 @@
-// p280_core_pf.cuh — P280 attn_pf2: the large-M attn_core after P184 (one CTA per (row, 32 heads)), selected by
+// p280_core_pf.cuh — P2021 attn_pf2: the large-M attn_core after P2020 (one CTA per (row, 32 heads)), selected by
 // patch::on(attn_pf2). Included by attn.cu inside its anonymous namespace (CoreP, the constants, helpers, fold formulas).
 //
 // Bitwise contract — every output element is the base's (attn.cu k_core<false, XP>): the same compacted key list and
@@ -6,17 +6,13 @@
 // steps each from +0) added and × 1/16, the same online softmax and fold per (head, tile), the same P·V chain per
 // (head, dim) (o·f, then the tile's two k16 MMAs in order), the same final / partial. Scheduling only:
 //  - two groups of 4 warps (heads 0–15 | 16–31) take turns on the tensor cores — G0 QK, G1 QK, G0 P·V, G1 P·V, … (named
-//    barriers 1 | 2) — so each group's softmax and fold run under the other group's MMAs (P184: all 8 warps in step,
+//    barriers 1 | 2) — so each group's softmax and fold run under the other group's MMAs (P2020: all 8 warps in step,
 //    tensor cores idle during the softmax)
 //  - softmax: 8 lanes per head (4 heads a warp at once); lane λ holds keys λ, λ+8, λ+16, λ+24, so the base's
 //    xor-butterfly sum over 32 lanes (pairs j|j+16, j|j+8, j|j+4, j|j+2, j|j+1) is the same adds: the first two levels
 //    in the thread, the last three by shuffles xor 4, 2, 1; the max is order-free
 //  - tile loads by group 1 (cp.async, rows past the tile zero-filled as the base), completion on an mbarrier
 //  - a tile of ≤ 16 keys skips the QK MMAs of keys 16…31 (padding: their scores are never read)
-// P420 attn_pv16 (PV = true): a tile of ≤ 16 keys also skips the P·V k16 step of keys 16…31 — there P = +0 (e^−inf)
-//    and the key rows are the zero fill, so the base's MMA is D = C + Σ(+0·+0); measured on GB10 (lc_probe: ±0,
-//    every subnormal class, normals, ±inf, NaN) that is bitwise C + 0.0f (−0 → +0, all else unchanged), so the skip
-//    adds +0.0f instead (same bits; also for exact_p's lo MMA: (C + 0) + 0 = C + 0)
 #pragma once
 #ifdef P280_PROF
 #define PT(v) { long long _t = clock64(); v += _t - T0; T0 = _t; }
@@ -28,23 +24,12 @@ namespace p280 {
 
 constexpr int NH = 32;
 
-// mbarriers (sm_80+ cp.async arrive, sm_90 try_wait) and named barriers
-__device__ __forceinline__ void mb_init(uint64_t* b, int cnt) {
-  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(sm(b)), "r"(cnt) : "memory");
-}
-__device__ __forceinline__ void mb_expect(uint64_t* b, uint32_t bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(sm(b)), "r"(bytes) : "memory");
-}
-__device__ __forceinline__ void mb_wait(uint64_t* b, uint32_t parity) {
-  asm volatile("{\n.reg .pred P1;\nLAB_WAIT:\nmbarrier.try_wait.parity.shared::cta.b64 P1, [%0], %1;\n@P1 bra DONE;\nbra LAB_WAIT;\n"
-               "DONE:\n}\n" ::"r"(sm(b)), "r"(parity) : "memory");
-}
-__device__ __forceinline__ void bar_sync(int id, int n) {
-  asm volatile("bar.sync %0, %1;\n" ::"r"(id), "r"(n) : "memory");
-}
-__device__ __forceinline__ void bar_arrive(int id, int n) {
-  asm volatile("bar.arrive %0, %1;\n" ::"r"(id), "r"(n) : "memory");
-}
+// mbarriers and named barriers (kernels/latent/dev.cuh)
+using latent::bar_arrive;
+using latent::bar_sync;
+using latent::mb_expect;
+using latent::mb_init;
+using latent::mb_wait;
 
 struct Smem {
   bf16 k[2][kKT][kRS];
@@ -62,7 +47,7 @@ struct Smem {
 // grid: (row, 32-head pair) row-major, P.nhs even. 256 threads = two groups of 4 warps (heads 0–15 | 16–31 of the CTA)
 // that take turns on the tensor cores (token barriers 1 | 2): G0 QK, G1 QK, G0 P·V, G1 P·V, … — each group's softmax
 // runs under the other group's MMAs.
-template <bool XP, bool PV>
+template <bool XP>
 __global__ void __launch_bounds__(kT, 1) k_core_pf(CoreP P) {
   extern __shared__ __align__(16) uint8_t smraw[];
   Smem& S = *reinterpret_cast<Smem*>(smraw);
@@ -239,36 +224,22 @@ __global__ void __launch_bounds__(kT, 1) k_core_pf(CoreP P) {
 #pragma unroll
       for (int j = 0; j < 16; j++) o[j][0] *= f0, o[j][1] *= f0, o[j][2] *= f1, o[j][3] *= f1;
       uint32_t pa[2][4], pq[2][4];
-      if (PV && n <= 16) {  // P420: k16 step 0 only, step 1 (P = 0, rows zero) as + 0.0f
-        ldsm_x4(pa[0][0], pa[0][1], pa[0][2], pa[0][3], &S.p[grp][lane & 15][(lane >> 4) * 8]);
-        if (XP) ldsm_x4(pq[0][0], pq[0][1], pq[0][2], pq[0][3], &S.pl[grp][lane & 15][(lane >> 4) * 8]);
 #pragma unroll
-        for (int j = 0; j < 16; j++) {
-          uint32_t b0, b1;
-          ldsm_x2_t(b0, b1, &S.k[buf][(lane & 15)][128 * wg + 8 * j]);
-          mma_bf16(o[j], pa[0][0], pa[0][1], pa[0][2], pa[0][3], b0, b1);
-          if (XP) mma_bf16(o[j], pq[0][0], pq[0][1], pq[0][2], pq[0][3], b0, b1);
-#pragma unroll
-          for (int e = 0; e < 4; e++) o[j][e] = __fadd_rn(o[j][e], 0.f);
-        }
-      } else {
-#pragma unroll
-        for (int ks = 0; ks < kKT / 16; ks++) {
-          ldsm_x4(pa[ks][0], pa[ks][1], pa[ks][2], pa[ks][3], &S.p[grp][lane & 15][16 * ks + (lane >> 4) * 8]);
-          if (XP) ldsm_x4(pq[ks][0], pq[ks][1], pq[ks][2], pq[ks][3], &S.pl[grp][lane & 15][16 * ks + (lane >> 4) * 8]);
-        }
-#pragma unroll
-        for (int jh = 0; jh < 2; jh++)  // dims in two halves (fewer live B fragments); each o[j]: k16 0 then 1
-#pragma unroll
-          for (int ks = 0; ks < kKT / 16; ks++)
-#pragma unroll
-            for (int j = 8 * jh; j < 8 * jh + 8; j++) {
-              uint32_t b0, b1;
-              ldsm_x2_t(b0, b1, &S.k[buf][16 * ks + (lane & 15)][128 * wg + 8 * j]);
-              mma_bf16(o[j], pa[ks][0], pa[ks][1], pa[ks][2], pa[ks][3], b0, b1);
-              if (XP) mma_bf16(o[j], pq[ks][0], pq[ks][1], pq[ks][2], pq[ks][3], b0, b1);
-            }
+      for (int ks = 0; ks < kKT / 16; ks++) {
+        ldsm_x4(pa[ks][0], pa[ks][1], pa[ks][2], pa[ks][3], &S.p[grp][lane & 15][16 * ks + (lane >> 4) * 8]);
+        if (XP) ldsm_x4(pq[ks][0], pq[ks][1], pq[ks][2], pq[ks][3], &S.pl[grp][lane & 15][16 * ks + (lane >> 4) * 8]);
       }
+#pragma unroll
+      for (int jh = 0; jh < 2; jh++)  // dims in two halves (fewer live B fragments); each o[j]: k16 0 then 1
+#pragma unroll
+        for (int ks = 0; ks < kKT / 16; ks++)
+#pragma unroll
+          for (int j = 8 * jh; j < 8 * jh + 8; j++) {
+            uint32_t b0, b1;
+            ldsm_x2_t(b0, b1, &S.k[buf][16 * ks + (lane & 15)][128 * wg + 8 * j]);
+            mma_bf16(o[j], pa[ks][0], pa[ks][1], pa[ks][2], pa[ks][3], b0, b1);
+            if (XP) mma_bf16(o[j], pq[ks][0], pq[ks][1], pq[ks][2], pq[ks][3], b0, b1);
+          }
     }
     PT(t8)
     if (!(grp == 1 && ncc >= nch)) bar_arrive(bo, 256);  // the other group's turn (G1's last one has no taker)
@@ -331,16 +302,13 @@ inline bool run(const CoreP& P, int rs, bool exact_p, cudaStream_t s) {
   if (ok < 0) {
     ok = smem <= smem_max();
     if (ok) {
-      CUDA_CHECK(cudaFuncSetAttribute(k_core_pf<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-      CUDA_CHECK(cudaFuncSetAttribute(k_core_pf<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-      CUDA_CHECK(cudaFuncSetAttribute(k_core_pf<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-      CUDA_CHECK(cudaFuncSetAttribute(k_core_pf<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+      CUDA_CHECK(cudaFuncSetAttribute(k_core_pf<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+      CUDA_CHECK(cudaFuncSetAttribute(k_core_pf<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     }
   }
   if (!ok) return false;
-  const bool pv = patch::on(patch::attn_pv16);  // P420
-  if (exact_p) (pv ? k_core_pf<true, true> : k_core_pf<true, false>)<<<rs / 2, kT, smem, s>>>(P);
-  else (pv ? k_core_pf<false, true> : k_core_pf<false, false>)<<<rs / 2, kT, smem, s>>>(P);
+  if (exact_p) k_core_pf<true><<<rs / 2, kT, smem, s>>>(P);
+  else k_core_pf<false><<<rs / 2, kT, smem, s>>>(P);
   return true;
 }
 

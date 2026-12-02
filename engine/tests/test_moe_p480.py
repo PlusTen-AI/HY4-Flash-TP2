@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""test_moe_p480.py — P480 moe_pair_ld (kernels/moe: tile pairs word-interleaved at load, one 8-byte load a lane) on one
+"""test_moe_p480.py — P2712 moe_pair_ld (kernels/moe: tile pairs word-interleaved at load, one 8-byte load a lane) on one
 layer, K 4 (sc_4.00bpw), K 3.5 (sc_3.50bpw) and K 3 (K3: sc_3.00bpw; K3s: random 48-wide trellises with the K 4
 layer's scales), rank 0:
   bits  yl with the interleaved packing vs the base packing, bitwise: T = 1 … 4096, real + random routing, decode base /
-        P410, prefill P270 (default) / base / P271; intermediates poisoned
-  time  the experts call base packing → P480: decode T = 1 / 4 / 6 (CUDA graph replay), prefill T = 4096 (one call),
-        L2 flushed before each, median; real routing ids (reference dumps); decode also with P410; sets in turns
+        P2711, prefill P2709 (default) / base; intermediates poisoned
+  time  the experts call base packing → P2712: decode T = 1 / 4 / 6 (CUDA graph replay), prefill T = 4096 (one call),
+        L2 flushed before each, median; real routing ids (reference dumps); decode also with P2711; sets in turns
   tools/agent.sh k35 python3 engine/tests/test_moe_p480.py --part bits            (build + bits: no GPU lock)
   tools/agent.sh k35 --gpu python3 engine/tests/test_moe_p480.py --part time --no-build"""
 import argparse
@@ -95,7 +95,7 @@ NR = rid.shape[0]
 use(next(iter(SETS)), False)
 _, rw = m.route(x)
 ok = True
-DEC, PF = ["moe_dec_q"], ["moe_pf_gu", "moe_pf_dncomb"]
+DEC, PF = ["moe_dec_q"], ["moe_pf_gu"]
 
 
 def setp(on):
@@ -104,9 +104,8 @@ def setp(on):
 
 
 if "bits" in parts:
-    states = [("dec base", {"moe_dec_q": False}), ("dec P410", {"moe_dec_q": True}),
-              ("pf P270", {"moe_pf_gu": True, "moe_pf_dncomb": False}), ("pf base", {"moe_pf_gu": False}),
-              ("pf P271", {"moe_pf_gu": True, "moe_pf_dncomb": True})]
+    states = [("dec base", {"moe_dec_q": False}), ("dec P2711", {"moe_dec_q": True}),
+              ("pf P2709", {"moe_pf_gu": True}), ("pf base", {"moe_pf_gu": False})]
     cases = [(0, 1), (7, 2), (9, 4), (100, 6), (200, 8), (300, 16), (400, 32), (500, 33), (600, 64), (0, 1000), (0, 4096)]
     for name in SETS:
         bad = []
@@ -128,10 +127,10 @@ if "bits" in parts:
                         ys.append(m.experts(xl[t0:t0 + T].contiguous(), i2, w2).view(torch.int16).clone())
                     if not torch.equal(ys[0], ys[1]):
                         bad.append(f"{tag} {src} T={T}: {(ys[0] != ys[1]).any(1).sum().item()} rows")
-            setp({"moe_dec_q": False, "moe_pf_gu": True, "moe_pf_dncomb": False})
+            setp({"moe_dec_q": False, "moe_pf_gu": True})
         ok &= not bad
-        print(f"[p480] bits {name}: P480 packing vs base packing, T = 1 … 4096 × (real, random) × (decode base, P410; "
-              f"prefill P270, base, P271): " + ("bitwise identical" if not bad else "DIFFERENT: " + "; ".join(bad[:10])),
+        print(f"[p480] bits {name}: P2712 packing vs base packing, T = 1 … 4096 × (real, random) × (decode base, P2711; "
+              f"prefill P2709, base): " + ("bitwise identical" if not bad else "DIFFERENT: " + "; ".join(bad[:10])),
               flush=True)
 
 if "time" in parts:
@@ -209,6 +208,6 @@ if "time" in parts:
                     mb = r_[0][1] * slice_bytes(k2) / 1e6
                     out.append(f"T=4096 {r_[0][0]:.3f} → {r_[1][0]:.3f} ms ({fl / r_[0][0] / 1e9:.1f} → "
                                f"{fl / r_[1][0] / 1e9:.1f} TFLOPS)")
-                print(f"[p480] time r{rd} {name} {'P410' if dq else 'base'}: " + " · ".join(out), flush=True)
+                print(f"[p480] time r{rd} {name} {'P2711' if dq else 'base'}: " + " · ".join(out), flush=True)
             setp({"moe_dec_q": False})
 print(f"[p480] {'all ok' if ok else 'FAIL'}")

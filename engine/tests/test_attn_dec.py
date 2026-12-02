@@ -28,7 +28,7 @@ dev = "cuda"
 BF, F32, I32 = torch.bfloat16, torch.float32, torch.int32
 DSA_T, SWA_T, RING = 1e7, 1e4, 520
 E = torch.empty(0, device=dev)
-m.dec_step(True)  # decode / verify rows at any M (M ≥ 65: never the prefill-rule P520)
+m.dec_step(True)  # decode / verify rows at any M (M ≥ 65: never the prefill-rule P2025)
 gen = torch.Generator().manual_seed(7)
 torch.manual_seed(7)
 PATCHES = [p for p in a.patches.split(",") if p]
@@ -123,7 +123,7 @@ def swa_case(M, nseq=1):
 
 # ---- 1. bitwise: patch vs base ----------------------------------------------------------------------------------
 SINK = (torch.randn(32, device=dev) * 2).float()
-KVB = {}  # P291: (uk_hi, uv_hi, handle) of a random fp16-as-bf16 kv_b with real-like exponents (or the checkpoint's)
+KVB = {}  # P2023: (uk_hi, uv_hi, handle) of a random fp16-as-bf16 kv_b with real-like exponents (or the checkpoint's)
 
 
 def kvb_rand():

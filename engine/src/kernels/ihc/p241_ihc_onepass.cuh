@@ -1,4 +1,4 @@
-// p241_ihc_onepass.cuh — P241 ihc_onepass (included by ihc.cu after the base kernels): a boundary (post step + pre
+// p241_ihc_onepass.cuh — P2410 ihc_onepass (included by ihc.cu after the base kernels): a boundary (post step + pre
 // statistics + gated reduction + norm) at T ≥ 65 as one launch of persistent 4-CTA clusters instead of k_stats +
 // k_finish. Each CTA keeps the fn weights of its 48/C slices in registers for the whole call (read once per cluster,
 // not once per 8 tokens; C = 48 / slices a CTA); per group of 8 tokens: phase 1 (every CTA: its slices of each token — the post step, R'
@@ -165,7 +165,7 @@ void launch(const IhcW& w, bf16* R, const bf16* y, const float* post_in, int T, 
   cudaLaunchConfig_t cfg{dim3(C, 1), dim3(384), 0, s, at, 1};
   if (!fit) {
     CUDA_CHECK(cudaOccupancyMaxActiveClusters(&fit, k_one<C, NM, POST, ROUND>, &cfg));
-    if (fit < 1) qlog::fail("ihc", "P241: no %d-CTA cluster fits", C);
+    if (fit < 1) qlog::fail("ihc", "P2410: no %d-CTA cluster fits", C);
   }
   cfg.gridDim = dim3(C, std::min(fit, cdiv(T, kG)));
   CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_one<C, NM, POST, ROUND>, (const float*)w.fn, (const float*)w.sb,
