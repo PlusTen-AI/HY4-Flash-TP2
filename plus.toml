@@ -1,0 +1,17 @@
+# plus.toml — this engine's names and its common-layer pin. Read at run time by the server and the tests
+# (server/names.py), the shell tools (tools/names.sh: sed) and the build (engine/tests/ext.py, engine/CMakeLists.txt:
+# -DPLUS_NS=<short> -DPLUS_ENVP=<env> -D<env>_PATCH=PLUS_PATCH). Keep every line `key = "value"` (no quotes inside).
+short = "hy4"                       # C++ namespace, metric prefix hy4_, extension and temp names
+env = "HY4"                         # environment HY4_<SECTION>_<KEY>, HY4_PATCHES, …; patches.def entries HY4_PATCH(…)
+project = "hy4-flash"               # docker label project=…, the nodes' work folder
+served = "tencent/Hy4-flash"        # the official Hugging Face name served in the API
+ckpt = "Hy4-flash-EXL3-4bpw"        # the checkpoint folder (/models/<ckpt> in the containers)
+image = "hy4-plus"                  # image name: hy4-plus:dev (development), :<Dockerfile sha256[:8]> (deployed)
+container = "hy4-tp2-plus"          # the server's container (the development server: hy4-tp2-plus-dev)
+
+# the plus tree only (tools/export.sh; not read by the engine): the common layer's revision this model is exported
+# with — a plus commit or tag; "" = the tree's current common/ (a living engine)
+common = ""
+# model files that replace a common file of the same path (each with its reason)
+overrides = [
+]

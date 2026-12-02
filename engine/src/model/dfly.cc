@@ -22,6 +22,7 @@
 
 #include "core/log.h"
 #include "kernels/dhead/dhead.h"
+#include "kernels/glue/glue.h"  // dfly_lists
 #include "kernels/misc/misc.h"
 #include "model/layer.h"
 #include "model/model.h"
@@ -29,9 +30,6 @@
 
 namespace hy4 {
 
-void chk_stage(cudaStream_t s, const char* what, int line);  // model.cc
-void chk_begin(cudaStream_t s);
-int sync_mode();  // model.cc
 // P590 draft_bf16 (dfly_bf16.cc)
 void dfly_bf16_load(const std::vector<std::pair<const Exl3Mat*, std::string>>& mats, const std::string& model_dir,
                     int rank);
@@ -39,11 +37,14 @@ void dfly_bf16_scope(bool on);
 #define CHK(what) chk_stage(s_, what, 4096 + __LINE__)
 
 namespace {
+// zeroed device array. The memset runs on the legacy stream, which does not order with the engine's non-blocking
+// streams: wait for it, so work issued later on s_ (P250's lazily made q rows: the drafter writes them at once) never races the zeroing.
 template <typename T>
 T* dmalloc(size_t n) {
   T* p = nullptr;
   CUDA_CHECK(cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)));
   CUDA_CHECK(cudaMemset(p, 0, std::max<size_t>(n, 1) * sizeof(T)));
+  CUDA_CHECK(cudaStreamSynchronize(nullptr));
   return p;
 }
 constexpr int kLd = 2056;  // draft key list width (2048 selected + 6 block rows, rounded)
@@ -931,6 +932,7 @@ std::vector<std::vector<int>> Engine::spec_round(const std::vector<SpecSeq*>& se
     throw;
   }
   verify_ = false;
+  verified_ = kv;  // (iface 1 spec_verified: the drafts each sequence verified — caps, P250, P253 applied)
   CUDA_CHECK(cudaEventRecord(d.ev[1], s_));
   CUDA_CHECK(cudaMemcpyAsync(d.a_pst, ss.data(), (B + 1) * 4, cudaMemcpyHostToDevice, s_));
   CUDA_CHECK(cudaMemcpyAsync(d.a_qst, qst.data(), (B + 1) * 4, cudaMemcpyHostToDevice, s_));
@@ -1049,6 +1051,7 @@ std::vector<int> Engine::spec_copy(SpecSeq& q, const std::vector<int>& copy, int
   for (int i = 0; i < M; i++) pos[i] = q.pos + i;
   for (int i = 0; i < k; i++) ids[i + 1] = copy[i];
   kv_ensure({q.slot}, {long(q.pos) + M});  // (KvFull: the round did not happen)
+  verified_.assign(1, k);
   CUDA_CHECK(cudaEventRecord(d.ev[0], s_));
   const bool pen = q.penal();
   if (pen) {

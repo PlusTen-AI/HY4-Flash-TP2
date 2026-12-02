@@ -22,7 +22,12 @@ batch- and chunk-size-invariant, but not decode's last bits; they are held to th
 
 ## TP = 2
 
-[tools/tensor_table.py](../tools/tensor_table.py) is the placement; `engine/src/model/model.cc` the step.
+[tools/tensor_table.py](../tools/tensor_table.py) is the placement; `engine/src/model/model.cc` the step. The server
+calls the engine through the common layer's fixed interface ([iface.md](iface.md): `init(cfg)` → the engine's facts;
+every step names its kind — Hy4's binding keeps 0.2.2's rule: the step's shape picks the kernels, one row a sequence
+the decode ones, any other the prefill ones, whose steps of ≤ 64 rows are the decode chain; a verify step is a verify
+step). The common layer also runs more than two nodes as a ring (`cluster.world` > 2);
+this engine is built for two (`server/model.py` WORLDS).
 
 - **DSA** (12 layers: 0, 1, 5, …, 41): the MLA latent rows and the IndexPool group keys are **split by position** —
   token t lives on rank `(t >> 8) & 1` (256-token pages alternate; a group of 4 follows its tokens). q_a / kv_a /
@@ -94,7 +99,7 @@ layers × (1152 + 33) B / 2 ≈ 7.1 KB; fixed per slot: 30 SWA rings × (512 + l
 | `indexpool` | group pooling, e4m3 keys / queries, scores, exact top-511, the cross-rank merge |
 | `ihc`, `engram` | the iHC boundary (pre / post fused), Engram hashes, ring-codec rows, projections and the gated update |
 | `dhead`, `sample` | the DFly draft head and draft rows, sampling and `spec_accept` (P016 block verification) |
-| `linear`, `comm`, `misc` | bf16 / fp16 linears, the dual-rail RDMA collectives (P001), L2 prefetch (P350) and small kernels |
+| `linear`, `comm`, `misc`, `glue` | bf16 / fp16 linears, the dual-rail RDMA collectives (P001), L2 prefetch (P350) and small kernels (the common layer's); `glue`: the DFly key lists |
 
 ## Patches (`engine/src/model/patches.def`)
 

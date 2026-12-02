@@ -5,7 +5,7 @@
 // writes nothing: every kernel's bits are unchanged.
 #pragma once
 
-namespace hy4 {
+namespace PLUS_NS {
 namespace {
 
 constexpr int kPfThreads = 128;
@@ -70,4 +70,4 @@ void l2_prefetch(const L2Range* rs, int n, size_t budget, long long delay_ns, do
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace hy4
+}  // namespace PLUS_NS

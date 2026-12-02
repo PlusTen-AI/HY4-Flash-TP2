@@ -1,5 +1,5 @@
-// p380_pdl.cuh — P380 dec_pdl (decode / verify, M ≤ kMaxM): the step's small kernels that were plain launches (the
-// attention's prep / absorb / core / merge / W_UV / ring store, the IndexPool's, the head's row gathers) become
+// p380_pdl.cuh — P380 dec_pdl (decode / verify, M ≤ kMaxM): the step's small kernels that were plain launches (e.g.
+// attention prep / core / merge pieces, row gathers; MODEL: the model's small kernels take the same form) become
 // programmatic dependents. Such a kernel takes a trailing template parameter `bool PDL = false`; its PDL instance starts
 // with p380::enter() — griddepcontrol.launch_dependents (a programmatic dependent behind it may become resident and
 // request its weights), then griddepcontrol.wait (nothing the predecessors write is read and nothing they read is
@@ -11,7 +11,7 @@
 #include "core/common.h"
 #include "model/patches.h"
 
-namespace hy4 {
+namespace PLUS_NS {
 namespace p380 {
 
 constexpr int kMaxM = 64;
@@ -32,4 +32,4 @@ inline void launch(void (*k)(P...), dim3 grid, dim3 block, size_t smem, cudaStre
 }
 
 }  // namespace p380
-}  // namespace hy4
+}  // namespace PLUS_NS

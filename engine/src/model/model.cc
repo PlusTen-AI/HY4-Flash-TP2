@@ -19,11 +19,14 @@
 namespace hy4 {
 
 namespace {
+// zeroed device array. The memset runs on the legacy stream, which does not order with the engine's non-blocking
+// streams: wait for it, so work issued later on s_ (mem_free_gib's first copy into mem_d_, …) never races the zeroing.
 template <typename T>
 T* dmalloc(size_t n) {
   T* p = nullptr;
   CUDA_CHECK(cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)));
   CUDA_CHECK(cudaMemset(p, 0, std::max<size_t>(n, 1) * sizeof(T)));
+  CUDA_CHECK(cudaStreamSynchronize(nullptr));
   return p;
 }
 // managed memory, preferred location + accessed by this GPU (the growing caches, checkpoints)
@@ -63,19 +66,15 @@ int dfly_k(int L) {
   return -1;
 }
 
-// HY4_SYNC (debugging, also set_sync_mode): 1 = synchronize after every stage of a step and name the first stage whose
-// kernel failed; 2 = that, and add each stage's wall time (since the previous stage) to a per-line table (prof_take)
-int g_sync = [] { const char* e = std::getenv("HY4_SYNC"); return e ? std::atoi(e) : 0; }();
-int g_layer = -1;
+// HY4_SYNC (debugging, also the binding's sync_mode): core/stage.h's mode from the environment at load — 1 = synchronize
+// after every stage of a step and name the first stage whose kernel failed; 2 = that, and add each stage's wall time
+// (since the previous stage) to a per-line table (prof_take; model.cc lines, dfly.cc lines + 4096)
+[[maybe_unused]] const bool g_sync_env = [] {
+  if (const char* e = std::getenv("HY4_SYNC")) set_sync_mode(std::atoi(e));
+  return true;
+}();
 // P361 ihc_norm (forward, decode / verify): the sublayer's post-all-reduce RMSNorm left to the next ihc_pre_norm
 bool g_defer_a = false, g_defer_f = false;
-struct ProfEnt {
-  const char* what = "";
-  double ms = 0;
-  long n = 0;
-};
-std::vector<ProfEnt> g_prof(8192);  // by source line (model.cc and dfly.cc: dfly.cc lines + 4096)
-std::chrono::steady_clock::time_point g_t;
 // HY4_EXACT_P=1 (gate diagnostics only, not a serving option): attention P as bf16 hi + lo instead of bf16 (attn.h
 // exact_p) — separates FlashMLA's P rounding point from everything else when comparing with the fp32 reference
 bool exact_p() {
@@ -84,36 +83,7 @@ bool exact_p() {
 }
 }  // namespace
 
-void chk_stage(cudaStream_t s, const char* what, int line) {
-  if (!g_sync) return;
-  cudaError_t e = cudaStreamSynchronize(s);
-  if (e == cudaSuccess) e = cudaGetLastError();
-  if (e != cudaSuccess) qlog::fail("sync", "layer %d · %s (line %d): %s", g_layer, what, line, cudaGetErrorString(e));
-  if (g_sync == 2) {
-    const auto now = std::chrono::steady_clock::now();
-    auto& p = g_prof.at(line);
-    p.what = what, p.ms += std::chrono::duration<double, std::milli>(now - g_t).count(), p.n++;
-    g_t = now;
-  }
-}
-void chk_begin(cudaStream_t s) {
-  if (g_sync == 2) {
-    CUDA_CHECK(cudaStreamSynchronize(s));
-    g_t = std::chrono::steady_clock::now();
-  }
-}
-void chk_layer(int L) { g_layer = L; }
 #define CHK(what) chk_stage(s_, what, __LINE__)
-
-void set_sync_mode(int m) { g_sync = m; }
-int sync_mode() { return g_sync; }  // (dfly.cc P251: no graph while stages synchronize)
-std::vector<ProfLine> prof_take() {
-  std::vector<ProfLine> out;
-  for (int i = 0; i < int(g_prof.size()); i++)
-    if (g_prof[i].n) out.push_back(ProfLine{g_prof[i].what, i, g_prof[i].ms, g_prof[i].n});
-  g_prof.assign(8192, ProfEnt{});
-  return out;
-}
 
 // ---- loading ---------------------------------------------------------------------------------------------------------
 void* Engine::dev_alloc(size_t bytes) {
@@ -538,8 +508,7 @@ Engine::~Engine() {
   for (auto* p : dkv_) cudaFree(p);
   for (auto& ic : ic_) cudaFree(ic.pool), cudaFree(ic.tail);
   for (auto* p : skv_) cudaFree(p);
-  for (auto& v : ck_)
-    for (auto& e : v) cudaFree(e.buf);
+  for (auto& e : ck_) cudaFree(e.buf);
   for (void* p : std::initializer_list<void*>{R_, inp_, aout_, fout_, zb_, cqr_, cq_, kvr_, krow_, q_, q576_, o_, g_,
                                               y_, kt_, hw_, qi_, q8_, ex_, ep_, g1_, u1_, a1_, xl_, yl_, post_a_,
                                               post_f_, ihc_ws_, part_, recv_, idx_y_, wq_, z32_, mw_, cand_, cand2_,
@@ -704,8 +673,8 @@ void Engine::reset(int slot) {
   src_pos_.at(slot) = -1;
   if (kv_cover_[slot]) kv_discard(slot, 0);
   kv_cover_[slot] = 0;
-  if (!ck_.empty())  // P146: the slot's checkpoints go with its caches
-    for (int k = 0; k < ckpt_cap(); k++) ckpt_drop(slot, k);
+  for (int k = 0; k < ckpt_cap(); k++)  // P146: the slot's checkpoints go with its caches
+    if (ck_[k].slot == slot) ckpt_drop(k);
 }
 
 void Engine::set_history(int slot, int n) {
@@ -760,22 +729,19 @@ size_t Engine::ckpt_bytes(long) const {
 }
 size_t Engine::ckpt_held(int slot) const {
   size_t n = 0;
-  if (!ck_.empty())
-    for (auto& e : ck_.at(slot))
-      if (e.pos >= 0) n += ckpt_need(e.pos);
+  for (auto& e : ck_)
+    if (e.pos >= 0 && e.slot == slot) n += ckpt_need(e.pos);
   return n;
 }
-void Engine::ckpt_init(int per_slot) {
-  if (!ckpt_on() || per_slot < 1) return;
+void Engine::ckpt_init(int n) {
+  if (!ckpt_on() || n < 1) return;
   if (ck_.empty()) {
-    ck_.assign(c_.slots, std::vector<Ckpt>(per_slot));
-    for (auto& v : ck_)
-      for (auto& e : v) e.buf = static_cast<uint8_t*>(mmalloc(ckpt_bytes(0)));
-  } else if (ckpt_cap() != per_slot) {
-    qlog::fail("ckpt", "%d entries a slot asked, %d made", per_slot, ckpt_cap());
+    ck_.assign(n, Ckpt{});
+    for (auto& e : ck_) e.buf = static_cast<uint8_t*>(mmalloc(ckpt_bytes(0)));
+  } else if (ckpt_cap() != n) {
+    qlog::fail("ckpt", "%d buffers asked, %d made", n, ckpt_cap());
   }
-  for (int s = 0; s < c_.slots; s++)
-    for (int k = 0; k < per_slot; k++) ckpt_drop(s, k);
+  for (int k = 0; k < n; k++) ckpt_drop(k);
 }
 void Engine::ckpt_move(int slot, uint8_t* p, bool save) {
   auto cp = [&](void* ck, const void* live, size_t n) {
@@ -786,38 +752,41 @@ void Engine::ckpt_move(int slot, uint8_t* p, bool save) {
   p += skv_.size() * rb;
   for (size_t d = 0; d < ic_.size(); d++) cp(p + d * tb, reinterpret_cast<uint8_t*>(ic_[d].tail) + size_t(slot) * tb, tb);
 }
-bool Engine::ckpt_save(int slot, int k) {
-  auto& e = ck_.at(slot).at(k);
+bool Engine::ckpt_save(int slot, int id) {
+  auto& e = ck_.at(id);
   const long q = hist_.at(slot);
-  if (e.pos >= 0) ckpt_drop(slot, k);
+  if (e.pos >= 0) ckpt_drop(id);  // (another slot's too: its pages discarded, the count taken again below)
   if (ckpt_need(q) > kv_free()) return false;
   ckpt_move(slot, e.buf, true);
-  e.pos = q;
+  e.pos = q, e.slot = slot;
   return true;
 }
-void Engine::ckpt_restore(int slot, int k) {
-  auto& e = ck_.at(slot).at(k);
+long Engine::ckpt_restore(int slot, int id) {
+  auto& e = ck_.at(id);
   const long q = e.pos;
-  if (q < 0 || q > hist_.at(slot)) qlog::fail("ckpt", "slot %d entry %d at %ld: history %d", slot, k, q, hist_.at(slot));
+  if (e.slot != slot || q < 0 || q > hist_.at(slot))
+    qlog::fail("ckpt", "slot %d buffer %d (slot %d) at %ld: history %d", slot, id, e.slot, q, hist_.at(slot));
   ckpt_move(slot, e.buf, false);
   hist_[slot] = int(q);
   toks_[slot].resize(q);
   src_pos_[slot] = -1;
   for (int j = 0; j < ckpt_cap(); j++)  // the slot rewrites its rows from q on
-    if (ck_[slot][j].pos > q) ckpt_drop(slot, j);
+    if (ck_[j].slot == slot && ck_[j].pos > q) ckpt_drop(j);
   kv_cover_[slot] = std::min(cap_pos_, q + kKvSlack);
   kv_discard(slot, kv_cover_[slot]);
+  return q;
 }
-bool Engine::ckpt_copy(int dst, int src, int k) {
-  const auto& e = ck_.at(src).at(k);
+long Engine::ckpt_share(int dst, int id) {
+  const auto& e = ck_.at(id);
+  const int src = e.slot;
   const long q = e.pos;
-  if (dst == src || q < 0 || q > hist_.at(src)) qlog::fail("ckpt", "copy to slot %d from slot %d entry %d at %ld", dst,
-                                                          src, k, q);
-  if (kv_need(q) > kv_free() + kv_held(dst) + ckpt_held(dst)) return false;
+  if (src < 0 || dst == src || q < 0 || q > hist_.at(src))
+    qlog::fail("ckpt", "share to slot %d of buffer %d (slot %d) at %ld", dst, id, src, q);
+  if (kv_need(q) > kv_free() + kv_held(dst) + ckpt_held(dst)) return -1;
   reset(dst);
   kv_ensure({dst}, {q});
   const size_t rb = size_t(drows_) * kRowB, pb = size_t(dpages_) * kIdxPage;
-  for (size_t d = 0; d < dkv_.size(); d++) {
+  for (size_t d = 0; d < dkv_.size(); d++) {  // the positional rows below q copied (nothing is mapped twice here)
     uint8_t* kv = reinterpret_cast<uint8_t*>(dkv_[d]);
     CUDA_CHECK(cudaMemcpyAsync(kv + dst * rb, kv + src * rb, size_t(rows_for(q)) * kRowB, cudaMemcpyDeviceToDevice, s_));
     CUDA_CHECK(cudaMemcpyAsync(ic_[d].pool + dst * pb, ic_[d].pool + src * pb, size_t(pages_for(q)) * kIdxPage,
@@ -826,16 +795,16 @@ bool Engine::ckpt_copy(int dst, int src, int k) {
   ckpt_move(dst, e.buf, false);
   hist_[dst] = int(q);
   toks_[dst].assign(toks_[src].begin(), toks_[src].begin() + q);
-  return true;
+  return q;
 }
-void Engine::ckpt_drop(int slot, int k) {
-  auto& e = ck_.at(slot).at(k);
+void Engine::ckpt_drop(int id) {
+  auto& e = ck_.at(id);
   if (e.pos >= 0 && g_discard) {
     void* p = e.buf;
     size_t n = ckpt_bytes(0) / kChunk * kChunk;
     if (n && cudaMemDiscardBatchAsync(&p, &n, 1, 0, s_) != cudaSuccess) cudaGetLastError(), g_discard = false;
   }
-  e.pos = -1;
+  e.pos = -1, e.slot = -1;
 }
 
 // ---- taps -----------------------------------------------------------------------------------------------------------
@@ -1660,7 +1629,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   const bool dec_kind = verify_ || M == B;  // a verify (spec_round / spec_copy) or one row a sequence
   const bool small = (M <= std::min(c_.logit_rows, 4 * kExl3Fused) ||
                       (patch::on(patch::conc_rows) && dec_kind && M <= std::min(c_.logit_rows, kDecRowsMax))) &&
-                     !g_sync;
+                     !sync_mode();
   side_attn_ = small && patch::on(patch::attn_side);
   side_ffn_ = small && patch::on(patch::shared_side);
   eng_early_ = small && patch::on(patch::engram_early);
@@ -1760,7 +1729,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   }
   last_rows_ = R, last_M_ = M;
   last_lrows_ = lr;
-  if (g_sync) CHK("step end");
+  if (sync_mode()) CHK("step end");
   return lg_;
 }
 

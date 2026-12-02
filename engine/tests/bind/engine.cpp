@@ -1,18 +1,30 @@
-// Binding of the whole engine (engine/src): init, step (logits copied out), reset, gate taps — and the server's calls
-// (server/scheduler.py "Engine calls"): run (a step whose last row of each sequence is sampled on the GPU: penalties,
-// temperature, min_p, top-k, top-p), penalty state per slot, Engram / DFly init, speculative rounds, P125 pool, P146
-// checkpoints. Built by the server and the gate (tests/ext.py, family "engine": every source under src/). Every rank
-// makes the same calls (the server mirrors rank 0's to rank 1, positional arguments only); rank 0's results are used.
+// Binding of the whole engine (engine/src) — iface 1 (common/docs/iface.md: init(cfg) → facts, fill / step / run by
+// kind, draft_init(kind, args), speculative rounds, P125 pool books, P146 checkpoints in one pool all slots share) for
+// the common server, plus the model's own test calls (gate taps, draft_at, the pre-iface init / step / fill / run forms
+// the model's engine/tests use). Built by the server and the tests (tests/ext.py, family "engine": every source under
+// src/). Every rank makes the same calls (the server mirrors rank 0's to the others, positional arguments only); rank
+// 0's results are used.
+//
+// Kind table (iface 1 §1.3) — Hy4 keeps its 0.2.2 rule: the engine picks the kernels by the step's shape, not by the
+// kind. A step of one row a sequence (M == B) runs the decode kernels; any other the prefill kernels, whose small steps
+// (M ≤ 64) are the decode chain's anyway (kernels/attn: M ≤ 64 decode bits, kernels/exl3: the tiled prefill paths from
+// 65 rows). So PROMPT / LAST / INJECT / DECODE all take that rule — a prompt's last row as a step of its own (the
+// server's P146 point before it) is a decode-bits row, as 0.2.2's scheduler ran it with checkpoints on — and VERIFY
+// is a verify step (all rows stashed as draft sources, decode bits at any M).
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <map>
 #include <memory>
+#include <string>
 #include <tuple>
 #include <vector>
 
+#include "core/iface.h"
 #include "core/log.h"
+#include "iface_bind.h"
 #include "kernels/sample/sample.h"
 #include "model/model.h"
 #include "model/patches.h"
@@ -80,6 +92,23 @@ void init(const std::string& model, const std::string& table, int rank, const st
   samp_init(c.logit_rows);
   g_pen.assign(slots, hy4::PenSeen{nullptr, nullptr, nullptr});
 }
+// iface 1 init(cfg) → facts (iface_bind.h). The pool and the drafter are the patches' (P125 kv_pool, draft_init):
+// cfg.pool / cfg.draft only checked; world 2 only (the model's TP2 layout); links (world > 2) and extra unused.
+py::dict init_cfg(const py::dict& d) {
+  const hy4::ifb::Cfg c = hy4::ifb::read_cfg(d);
+  if (c.world != 2) qlog::fail("init", "world %d — this engine builds for 2 ranks (server/model.py WORLDS)", c.world);
+  if (c.draft && c.draft_kind != "dfly") qlog::fail("init", "drafter %s (this engine: dfly)", c.draft_kind.c_str());
+  {
+    py::gil_scoped_release nogil;
+    init(c.model, c.table, c.rank, c.head_ip, c.slots, int(c.ctx), c.max_rows, c.logit_rows, c.port, c.pool);
+  }
+  // verify_rows: a copy round's rows of one sequence (the penalty kernels count ≤ kPenMaxX extra tokens a row)
+  py::dict f = hy4::ifb::facts(c.world, hy4::kVocab, std::min(g_e->cfg().logit_rows, hy4::kPenMaxX + 1),
+                               hy4::kDflyBlock - 1);
+  f["drafter"] = "dfly";
+  return f;
+}
+
 void engine_close() {
   if (g_e) cudaStreamSynchronize(g_e->stream());
   g_sq.clear();
@@ -101,12 +130,35 @@ torch::Tensor step(const std::vector<int>& ids, const std::vector<int>& pos, con
   const float* lg = g_e->step(ids, pos, slot, seq_start, all_logits, rows);
   return rows_out(lg, g_e->logit_rows_last());
 }
+// iface 1 step: kind VERIFY = a verify step (test_verify), the others the shape rule (the kind table above)
+torch::Tensor step_k(int kind, const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+                     const std::vector<int>& ss, bool all_logits, const std::vector<int>& rows) {
+  hy4::ifb::check_kind(kind, hy4::ifb::kStepKinds, "step");
+  if (kind != hy4::kVerify) return step(ids, pos, slot, ss, all_logits, rows);
+  g_e->test_verify(true);
+  try {
+    torch::Tensor t = step(ids, pos, slot, ss, all_logits, rows);
+    g_e->test_verify(false);
+    return t;
+  } catch (...) {
+    g_e->test_verify(false);
+    throw;
+  }
+}
 
 // A step that only fills caches (a prompt chunk before its last): its logits are not used.
 void fill(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
           const std::vector<int>& seq_start) {
   for (int s : slot) g_sq.erase(s);
   g_e->step(ids, pos, slot, seq_start, false);
+}
+// iface 1 fill (PROMPT / INJECT): nxt (the token after the chunk) is not needed — the drafter's source is the last row
+// of the step that gives the first token (each sequence's last row of every step is kept as it runs)
+void fill_k(int kind, const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+            const std::vector<int>& ss, const std::vector<int>& nxt) {
+  (void)nxt;
+  hy4::ifb::check_kind(kind, hy4::ifb::kFillKinds, "fill");
+  fill(ids, pos, slot, ss);
 }
 
 // A step, then one token per sequence from its last row. Per sequence b: temp (0 = greedy), top_k (0 = off), top_p,
@@ -152,6 +204,17 @@ std::vector<int> run(const std::vector<int>& ids, const std::vector<int>& pos, c
   CUDA_CHECK(cudaMemcpyAsync(out.data(), g_s.tok, B * 4, cudaMemcpyDeviceToHost, s));
   CUDA_CHECK(cudaStreamSynchronize(s));
   return out;
+}
+
+// iface 1 run (LAST / DECODE): the shape rule, then the sampling as run()
+std::vector<int> run_k(int kind, const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+                       const std::vector<int>& ss, const std::vector<double>& temp, const std::vector<int>& top_k,
+                       const std::vector<double>& top_p, const std::vector<double>& min_p,
+                       const std::vector<int64_t>& seed, const std::vector<int64_t>& ctr,
+                       const std::vector<double>& rep, const std::vector<double>& freq,
+                       const std::vector<double>& pres) {
+  hy4::ifb::check_kind(kind, hy4::ifb::kRunKinds, "run");
+  return run(ids, pos, slot, ss, temp, top_k, top_p, min_p, seed, ctr, rep, freq, pres);
 }
 
 // Penalty state of a slot: the prompt's tokens marked, no generated tokens yet.
@@ -301,6 +364,29 @@ size_t kv_pool_init(double reserve_gib, double max_gib, bool warm) {
   return g_e->kv_pool_init(reserve_gib, max_gib);
 }
 
+// iface 1 draft_init(kind, args) → facts: the DFly2 drafter (model.dfly_layers.*) on every rank. args (server/model.py
+// draft_args): "gate" (P253's threshold) and "head" (P254's draft head file) — the engine reads them as HY4_DFLY_GATE /
+// HY4_DFLY_HEAD (a key left out keeps the environment's / the default)
+py::dict draft_init(const std::string& kind, const py::dict& args) {
+  if (kind != "dfly") qlog::fail("engine", "draft_init: drafter %s (this engine: dfly)", kind.c_str());
+  for (const auto& kv : args) {
+    const std::string k = kv.first.cast<std::string>();
+    std::string v;
+    if (k == "gate") v = std::to_string(kv.second.cast<double>());
+    else if (k == "head") v = kv.second.cast<std::string>();
+    else qlog::fail("engine", "draft_init: unknown argument %s", k.c_str());
+    if (!v.empty()) setenv(k == "gate" ? "HY4_DFLY_GATE" : "HY4_DFLY_HEAD", v.c_str(), 1);
+  }
+  {
+    py::gil_scoped_release nogil;
+    g_e->dfly_init();
+  }
+  py::dict f;
+  f["drafts"] = hy4::kDflyBlock - 1;
+  f["drafter"] = "dfly";
+  return f;
+}
+
 // (resid [Ln, n, 4, H], attn [Ln, n, H], ffn [Ln, n, H], route [Ln, n, 16], engram [4, n, 4, H], sel [12, n, 2048],
 // hidden [n, H]) copies of the taps (layers: the listed ones, empty = all 42)
 std::vector<torch::Tensor> taps(const std::vector<int>& layers) {
@@ -335,35 +421,82 @@ std::vector<torch::Tensor> taps(const std::vector<int>& layers) {
 // reading bodies and streaming while a step, a prompt chunk or the load is in flight. Nothing here calls into Python.
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   using nogil = py::call_guard<py::gil_scoped_release>;
+  // ---- iface 1 (common/docs/iface.md §1.2; registered first: the pre-iface forms below are overloads) ----------------
+  m.def("init", &init_cfg, py::arg("cfg"));
+  m.def("close", &engine_close, nogil());
+  m.def("fill", &fill_k, nogil());
+  m.def("step", &step_k, py::arg("kind"), py::arg("ids"), py::arg("pos"), py::arg("slot"), py::arg("ss"),
+        py::arg("all_logits"), py::arg("rows") = std::vector<int>{}, nogil());
+  m.def("run", &run_k, nogil());
+  m.def("reset", &reset, nogil());
+  m.def("pen_begin", &pen_begin, nogil());
+  m.def("pen_add", &pen_add, nogil());
+  m.def("draft_init", &draft_init, py::arg("kind"), py::arg("args"));
+  m.def("spec_begin", &spec_begin, py::arg("slot"), py::arg("temp"), py::arg("seed"), py::arg("lrow"),
+        py::arg("top_k") = 0, py::arg("top_p") = 1.0, py::arg("min_p") = 0.0, py::arg("rep") = 1.0,
+        py::arg("freq") = 0.0, py::arg("pres") = 0.0, py::arg("draft") = true, nogil());
+  m.def("spec_round", &spec_round, py::arg("slots"), py::arg("draft_next") = true, py::arg("caps") = std::vector<int>{},
+        nogil());
+  m.def("spec_copy", &spec_copy, py::arg("slot"), py::arg("copy"), py::arg("cap") = 0, py::arg("follow") = -1,
+        py::arg("draft_next") = true, nogil());
+  m.def("spec_draft", &spec_draft, nogil());
+  // the server put token in place of the last one: no target row produced it — its drafts go, the next round verifies none
+  m.def("spec_last", [](int s, int tok) {
+    auto& q = g_sq.at(s);
+    if (tok != q.last) q.src_ok = false;
+    q.last = tok, q.drafts.clear(), q.conf.clear();
+  }, py::arg("slot"), py::arg("token"));
+  m.def("spec_drafts", [](int s) { return g_sq.at(s).drafts; });
+  m.def("spec_conf", [](int s) { return g_sq.at(s).conf; });  // per draft: the confidence head's logit (or empty)
+  m.def("spec_verified", []() { return g_e->spec_verified(); });
+  m.def("spec_stats", &spec_stats, py::arg("reset") = true);
+  // P146 prefix_ckpt (model.h): n buffers all slots share; a restored or shared slot's speculative sequence starts again
+  m.def("ckpt_on", []() { return g_e->ckpt_on(); });
+  m.def("ckpt_init", [](int n) { g_e->ckpt_init(n); }, nogil());
+  m.def("ckpt_save", [](int s, int id) { return g_e->ckpt_save(s, id); }, nogil());
+  m.def("ckpt_restore", [](int s, int id) { g_sq.erase(s); return g_e->ckpt_restore(s, id); }, nogil());
+  m.def("ckpt_share", [](int d, int id) { g_sq.erase(d); return g_e->ckpt_share(d, id); }, nogil());
+  m.def("ckpt_drop", [](int id) { g_e->ckpt_drop(id); }, nogil());
+  m.def("ckpt_need", [](long pos) { return g_e->ckpt_need(pos); });
+  m.def("ckpt_chunks", [](int id) { return g_e->ckpt_chunks(id); });
+  m.def("ckpt_pos", [](int id) { return g_e->ckpt_pos(id); });
+  m.def("ckpt_slot", [](int id) { return g_e->ckpt_slot(id); });
+  // P125 kv_pool: the pool (every rank, the server mirrors it) and its books (rank 0's queries, not mirrored). Nothing
+  // is mapped twice here (a share copies the rows): a slot's chunks are all its own
+  m.def("kv_pool_init", &kv_pool_init, py::arg("reserve_gib"), py::arg("max_gib") = 0.0, py::arg("warm") = true, nogil());
+  m.def("kv_on", []() { return g_e->kv_pool(); });
+  m.def("kv_total", []() { return g_e->kv_total(); });
+  m.def("kv_free", []() { return g_e->kv_free(); });
+  m.def("kv_need", [](long tokens) { return g_e->kv_need(tokens); });
+  m.def("kv_held", [](int slot) { return g_e->kv_held(slot); });
+  m.def("kv_sole", [](int slot) { return g_e->kv_held(slot); });
+  m.def("kv_shared", [](long) { return size_t(0); });
+  m.def("kv_copies", [](long) { return size_t(0); });
+  m.def("mem_free", []() { return g_e->mem_free_gib(); }, nogil());  // [rank0, rank1] MemFree GiB (collective)
+  m.def("history", [](int s) { return g_e->history(s); });
+  m.def("set_history", [](int s, int n) { g_sq.erase(s), g_e->set_history(s, n); });
+  m.def("patch", [](const std::string& n, bool on) { hy4::patch::set(n, on); });  // tests: A / B in one process
+  m.def("patch_on", [](const std::string& n) { return hy4::patch::on(n); });
+  m.def("sync", &sync_device);
+  m.def("sync_mode", [](int x) { hy4::set_sync_mode(x); });
+  m.def("prof", &prof);
+  m.def("spec_logits", &spec_logits, nogil());
+  m.def("spec_pos", [](int s) { return g_sq.at(s).pos; });
+
+  // ---- the model's own tests --------------------------------------------------------------------------------------
+  // pre-iface forms (engine/tests: gate, step_prof, conc_prof, …): init(model, table, rank, head_ip, slots, ctx,
+  // max_rows, logit_rows, port), step / fill / run without a kind (the shape rule), dfly_init()
   m.def("init", &init, py::arg("model"), py::arg("table"), py::arg("rank"), py::arg("head_ip"), py::arg("slots"),
         py::arg("ctx"), py::arg("max_rows"), py::arg("logit_rows"), py::arg("port"), py::arg("pool_warm") = false, nogil());
-  m.def("close", &engine_close, nogil());
   m.def("step", &step, py::arg("ids"), py::arg("pos"), py::arg("slot"), py::arg("seq_start"), py::arg("all_logits"),
         py::arg("rows") = std::vector<int>{}, nogil());
   m.def("fill", &fill, nogil());
   m.def("run", &run, nogil());
-  m.def("pen_begin", &pen_begin, nogil());
-  m.def("pen_add", &pen_add, nogil());
-  m.def("sync_mode", [](int x) { hy4::set_sync_mode(x); });
-  m.def("sync", &sync_device);
-  m.def("prof", &prof);
-  m.def("reset", &reset, nogil());
-  m.def("history", [](int s) { return g_e->history(s); });
-  m.def("set_history", [](int s, int n) { g_sq.erase(s), g_e->set_history(s, n); });
-  m.def("test_verify", [](bool v) { g_e->test_verify(v); });  // tests: step() as a verify step (step kind)
   m.def("engram_init", []() { g_e->engram_init(); }, nogil());
   m.def("dfly_init", []() { g_e->dfly_init(); }, nogil());
-  // P146 prefix_ckpt (model.h): a restored or copied slot's speculative sequence starts again (spec_begin)
-  m.def("ckpt_on", []() { return g_e->ckpt_on(); });
-  m.def("ckpt_init", [](int n) { g_e->ckpt_init(n); }, nogil());
+  m.def("test_verify", [](bool v) { g_e->test_verify(v); });  // tests: step() as a verify step (step kind)
   m.def("ckpt_cap", []() { return g_e->ckpt_cap(); });
-  m.def("ckpt_save", [](int s, int k) { return g_e->ckpt_save(s, k); }, nogil());
-  m.def("ckpt_restore", [](int s, int k) { g_sq.erase(s), g_e->ckpt_restore(s, k); }, nogil());
-  m.def("ckpt_copy", [](int d, int s, int k) { g_sq.erase(d); return g_e->ckpt_copy(d, s, k); }, nogil());
-  m.def("ckpt_drop", [](int s, int k) { g_e->ckpt_drop(s, k); }, nogil());
-  m.def("ckpt_pos", [](int s, int k) { return g_e->ckpt_pos(s, k); });
   m.def("ckpt_bytes", [](long pos) { return g_e->ckpt_bytes(pos); });
-  m.def("ckpt_need", [](long pos) { return g_e->ckpt_need(pos); });
   m.def("ckpt_held", [](int s) { return g_e->ckpt_held(s); });
   m.def("set_taps", [](const std::vector<int>& rows) { g_e->set_taps(rows); });
   m.def("taps", &taps, py::arg("layers") = std::vector<int>{});
@@ -380,28 +513,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     }
     return out;
   });
-  m.def("spec_begin", &spec_begin, py::arg("slot"), py::arg("temp"), py::arg("seed"), py::arg("lrow"),
-        py::arg("top_k") = 0, py::arg("top_p") = 1.0, py::arg("min_p") = 0.0, py::arg("rep") = 1.0,
-        py::arg("freq") = 0.0, py::arg("pres") = 0.0, py::arg("draft") = true, nogil());
-  m.def("spec_draft", &spec_draft, nogil());
-  m.def("spec_round", &spec_round, py::arg("slots"), py::arg("draft_next") = true, py::arg("caps") = std::vector<int>{},
-        nogil());
-  m.def("spec_copy", &spec_copy, py::arg("slot"), py::arg("copy"), py::arg("cap") = 0, py::arg("follow") = -1,
-        py::arg("draft_next") = true, nogil());
-  m.def("spec_logits", &spec_logits, nogil());
   m.def("draft_logits", &draft_logits, nogil());
-  m.def("spec_stats", &spec_stats, py::arg("reset") = true);
-  m.def("spec_drafts", [](int s) { return g_sq.at(s).drafts; });
-  m.def("spec_conf", [](int s) { return g_sq.at(s).conf; });  // per draft: the confidence head's logit (or empty)
-  m.def("spec_pos", [](int s) { return g_sq.at(s).pos; });
-  // the server put token in place of the last one: no target row produced it — its drafts go, the next round verifies none
-  m.def("spec_last", [](int s, int tok) {
-    auto& q = g_sq.at(s);
-    if (tok != q.last) q.src_ok = false;
-    q.last = tok, q.drafts.clear(), q.conf.clear();
-  }, py::arg("slot"), py::arg("token"));
-  m.def("patch", [](const std::string& n, bool on) { hy4::patch::set(n, on); });  // tests: A / B in one process
-  m.def("patch_on", [](const std::string& n) { return hy4::patch::on(n); });
   // test: greedy drafts at anchor (last, pos) of slot from its kept source (the last row of its last step, position
   // pos − 1) → the 5 drafts
   m.def("draft_at", [](int s, int last, int pos) {
@@ -410,12 +522,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     g_e->spec_draft({&q});
     return q.drafts;
   }, nogil());
-  // P125 kv_pool: the pool (both ranks, the server mirrors it) and its accounting (rank 0's queries, not mirrored)
-  m.def("kv_pool_init", &kv_pool_init, py::arg("reserve_gib"), py::arg("max_gib") = 0.0, py::arg("warm") = true, nogil());
-  m.def("kv_on", []() { return g_e->kv_pool(); });
-  m.def("kv_need", [](long tokens) { return g_e->kv_need(tokens); });
-  m.def("kv_held", [](int slot) { return g_e->kv_held(slot); });
-  m.def("kv_free", []() { return g_e->kv_free(); });
-  m.def("kv_total", []() { return g_e->kv_total(); });
-  m.def("mem_free", []() { return g_e->mem_free_gib(); }, nogil());  // [rank0, rank1] MemFree GiB (collective)
 }

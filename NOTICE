@@ -3,8 +3,8 @@ Copyright 2026 PlusTen-AI
 
 Licensed under the Apache License, Version 2.0 (LICENSE), except the file listed under "Tencent Hy License" below.
 
-Tencent Hy License 1.0 (server/hy4_proto/LICENSE.Tencent-Hy, a copy of the checkpoint's LICENSE):
-  server/hy4_proto/chat_template.jinja — from the checkpoint tencent/Hy4-flash @ 1e3e400, unchanged except one
+Tencent Hy License 1.0 (server/proto/LICENSE.Tencent-Hy, a copy of the checkpoint's LICENSE):
+  server/proto/chat_template.jinja — from the checkpoint tencent/Hy4-flash @ 1e3e400, unchanged except one
   leading comment line naming its license. Copyright Tencent. The license's terms apply to it.
 
 This product includes code ported from or written after:
@@ -15,11 +15,13 @@ This product includes code ported from or written after:
     engine/src/kernels/exl3/exl3.cu, exl3_common.cuh, exl3_dq.cuh (lane form), exl3_tiled.cuh, p320_pf.cuh,
     p510_pf2.cuh and engine/src/kernels/moe/moe.cu (each file says so).
   DeepSeekV4.1-Flash-Pico, MIT License, Copyright (c) 2026 Andy Shu — the host staging region of the RDMA all-reduce
-    (engine/src/kernels/comm/rdma_ar.cu, P132), and the design of copy drafts (server/copy_draft.py; the design only,
-    no code). The paced L2 prefetch of engine/src/kernels/misc/p350_l2pf.cuh follows Pico's and TensorFold's
-    measurement on GB10 (the finding, no code).
+    (engine/src/kernels/comm/rdma_ar.cu, P132), the ring transport of more than two nodes
+    (engine/src/kernels/comm/ring.{h,cu}: its all-exchange with neighbour relays, buffer sets and flow control —
+    written anew), and the design of copy drafts (server/copy_draft.py; the design only, no code). The paced L2
+    prefetch of engine/src/kernels/misc/p350_l2pf.cuh follows Pico's and TensorFold's measurement on GB10 (the
+    finding, no code).
   vLLM (https://github.com/vllm-project/vllm @ c58be70), Apache-2.0, Copyright contributors to the vLLM project —
-    server/hy4_proto/tool_args.py (the argument typing of vllm/tool_parsers/hy_v4_tool_parser.py), the IndexPool
+    server/proto/tool_args.py (the argument typing of vllm/tool_parsers/hy_v4_tool_parser.py), the IndexPool
     Triton kernels copied verbatim into engine/tests/test_indexpool.py (hy_v4_flash/nvidia/indexpool_ops.py), and
     files that say so.
 

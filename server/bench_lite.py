@@ -64,17 +64,18 @@ def metrics():
     for line in urllib.request.urlopen(BASE.rsplit("/v1", 1)[0] + "/metrics", timeout=10).read().decode().splitlines():
         if line and not line.startswith("#"):
             k, v = line.rsplit(" ", 1)
-            m[k if k.startswith("hy4_") else k.split("{")[0]] = float(v)
+            m[k if not k.startswith("vllm:") else k.split("{")[0]] = float(v)  # the engine's own: labels kept
     return m
 
 
 def rounds(d):
     """per batch size from /metrics deltas: decode steps, ms inside the step, ms between step starts (no prefill chunk
     in between)"""
-    keys = sorted({k.split("{")[1] for k in d if k.startswith("hy4_decode_steps")})
+    keys = sorted({k.split("{")[1] for k in d if "_decode_steps_total{" in k})
+    pre = next((k.split("decode_steps_total{")[0] for k in d if "_decode_steps_total{" in k), "")  # <short>_
     out = []
     for lab in keys:
-        g = lambda n: d.get(f"hy4_decode_{n}_total{{{lab}", 0)  # noqa: E731
+        g = lambda n: d.get(f"{pre}decode_{n}_total{{{lab}", 0)  # noqa: E731
         n = g("steps")
         if n < 1:
             continue

@@ -14,8 +14,8 @@ returns text. Then tell the person the URL, the model name (`tencent/Hy4-flash`)
 - **Ask before you touch anything that is not this repo.** Other containers, GPU processes, ports, files outside the
   repo folder and the checkpoint folders: report them and let the person decide. Never stop another workload to make
   room on your own. Never delete a checkpoint folder.
-- **Settings go in `serve.local.toml`** (git ignores it). Do not edit `serve.toml`. Do not put an API key on a command
-  line; it goes in `serve.local.toml` or `HY4_SERVER_API_KEY`.
+- **Settings go in `serve.local.toml`** (git ignores it). Do not edit `serve.toml` or `serve.model.toml`. Do not put an
+  API key on a command line; it goes in `serve.local.toml` or `HY4_SERVER_API_KEY`.
 - **Long steps are normal.** The first image build takes 10–30 min, the engine's first build a few minutes, a
   checkpoint download 120–138 GiB. Run them in the background and follow the output; do not cancel them for being slow.
 - **Say what you measured and what you assumed.** Do not report success before the checks below pass.
@@ -105,6 +105,7 @@ One line per item, ending in `[check] ready to start`. What a red line means:
 | Line | Fix |
 | --- | --- |
 | `settings` | `worker` or `weights` not set in `serve.local.toml` |
+| `model` | `cluster.world` is not 2: this engine runs on two machines; remove `world` / `nodes` from `serve.local.toml` |
 | `ssh` | key login or Python ≥ 3.11 on the worker: report to the person |
 | `link` (or a `[link]` error) | the worker address, the subnet, or the MTU ping on a rail failed: recheck step 2 |
 | `docker <node>` | Docker for this user or the NVIDIA Container Toolkit missing on that machine: report |
@@ -156,6 +157,8 @@ Tell the person:
 
 - **Update:** `git pull --ff-only && ./start.sh restart`. A changed `docker/Dockerfile` means a new image tag, built
   at that start; the old tag stays until the person removes it (`docker image ls hy4-plus` on both machines).
+  From 0.2.2: its `serve.local.toml` keeps working (`decode.dfly` is read as `decode.draft`); a `server.checkpoints`
+  set there is now the total all slots share (0.2.2: a slot's).
 - **Other weights:** download them into a sibling folder (`paths.weights` set to it, `./start.sh download 3.5`), then
   `./start.sh restart`. Keep the folders the person wants; delete one only when they say so (the Engram file stays
   in the others: it is a hardlink).

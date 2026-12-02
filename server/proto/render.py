@@ -1,14 +1,19 @@
-"""The checkpoint's chat_template.jinja run as Hugging Face runs it (transformers' chat-template environment: sandboxed
-jinja2, trim_blocks / lstrip_blocks, loopcontrols, its own tojson without HTML escaping, raise_exception), with every
-client string marked so the tokenizer can tell the template's own text from the client's.
+"""The checkpoint's chat_template.jinja (beside this file, the model's copy) run as Hugging Face runs it (transformers'
+chat-template environment: sandboxed jinja2, trim_blocks / lstrip_blocks, loopcontrols, its own tojson without HTML
+escaping, raise_exception), with every client string marked so the tokenizer can tell the template's own text from the
+client's. The template's markers and its own steps on a message are the model's (server/chat_model.py: THINK …
+MSG_STARTS, prepare_message); the rest is common.
 
 Marking: before rendering, each non-empty string the template can print that came from the client (message content,
 reasoning, roles the template does not know, tool-call names / argument keys and values, tool names / descriptions /
 parameter schemas, keys included) is wrapped as O + text + C, where O / C are two Unicode noncharacters that occur in
-no client string of the request (chosen per request, so any text is allowed). The template only compares, tests for
-emptiness and concatenates client strings (json.dumps keeps the marks inside the quotes), so the rendered text is the
-plain one with each client string marked in place. Splitting at the marks gives the spans: template text, where the
-added tokens are the template's markers, and client text, which is never matched against the added tokens."""
+no client string of the request (chosen per request, so any text is allowed). The template compares, tests for
+emptiness and concatenates client strings (json.dumps keeps the marks inside the quotes); whatever more it does to a
+client string (MODEL: e.g. splitting an assistant content at its think-end marker, strip()) chat_model.prepare_message
+does first, on the plain string, exactly as the template does it (so the template's own steps then find nothing left
+to do). So the rendered text is the plain one with each client string marked in place. Splitting at the marks gives the
+spans: template text, where the added tokens are the template's markers, and client text, which is never matched
+against the added tokens."""
 from __future__ import annotations
 
 import json
@@ -20,25 +25,15 @@ import jinja2
 import jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
+import chat_model as M  # MODEL: the template's markers and message steps (server/chat_model.py)
+
 TEMPLATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chat_template.jinja")
 
-HYTK = ":opensource"
-START = f"<｜hy_start{HYTK}｜>"
-MIDDLE = f"<｜hy_middle{HYTK}｜>"
-END = f"<｜hy_end{HYTK}｜>"
-THINK = f"<think{HYTK}>"
-THINK_END = f"</think{HYTK}>"
-CALLS = f"<tool_calls{HYTK}>"
-CALLS_END = f"</tool_calls{HYTK}>"
-CALL = f"<tool_call{HYTK}>"
-CALL_END = f"</tool_call{HYTK}>"
-KEY = f"<arg_key{HYTK}>"
-KEY_END = f"</arg_key{HYTK}>"
-VALUE = f"<arg_value{HYTK}>"
-VALUE_END = f"</arg_value{HYTK}>"
-EFFORTS = ("no_think", "high")  # the template's reasoning_effort values
-KNOWN_ROLES = ("system", "user", "assistant", "tool")  # roles the template compares against (others print their name)
-KWARGS = ("preserved_thinking", "raw_last_assistant", "fallback_strategy")  # client template kwargs passed through
+# the template's marker texts (its added tokens) the server uses — the thinking block and the tool-call block (chat.py's
+# streaming parser and tool_choice forcing), the call body's grammar, the roles it knows, the chat_template_kwargs it
+# takes, the role markers that open a message (P146's last-message checkpoint): chat_model.py
+THINK, THINK_END, CALLS, CALLS_END, CALL, CALL_END = M.THINK, M.THINK_END, M.CALLS, M.CALLS_END, M.CALL, M.CALL_END
+GRAMMAR, KNOWN_ROLES, KWARGS, MSG_STARTS = M.GRAMMAR, M.KNOWN_ROLES, M.KWARGS, M.MSG_STARTS
 
 # noncharacters: never assigned, so text that has them is rare — the pair is still checked per request
 _MARKS = [chr(c) for c in range(0xFDD0, 0xFDF0)] + [chr((p << 16) | 0xFFFE) for p in range(1, 17)] + \
@@ -124,6 +119,7 @@ class _Marker:
         return x
 
     def message(self, m):
+        m = M.prepare_message(m)
         out = dict(m)
         if m["role"] not in KNOWN_ROLES:
             out["role"] = self.s(m["role"])
@@ -170,15 +166,16 @@ def _opens_thinking(spans):
     for client, s in reversed(spans):
         if client:
             continue
-        a, b = s.rfind(THINK), s.rfind(THINK_END)
+        a, b = (s.rfind(THINK) if THINK else -1), (s.rfind(THINK_END) if THINK_END else -1)
         if a >= 0 or b >= 0:
             return a > b
     return False
 
 
-def render(template, messages, tools=None, effort="high", kwargs=None, add_generation_prompt=True, plain=True):
-    """messages / tools: already normalised as vLLM hands them to the template (chat.normalize_*). effort: the
-    template's reasoning_effort. plain: mark client text (False: one template span — a plain tokenizer's view)."""
+def render(template, messages, tools=None, tvars=None, kwargs=None, add_generation_prompt=True, plain=True):
+    """messages / tools: already normalised as vLLM hands them to the template (chat.normalize_*). tvars: the template
+    variables of the thinking decision (chat_model.template_vars, MODEL:). plain: mark client text (False: one template
+    span — a plain tokenizer's view)."""
     kw = {k: v for k, v in (kwargs or {}).items() if k in KWARGS}
     if plain:
         o, c = _pick_marks(messages, tools)
@@ -189,7 +186,7 @@ def render(template, messages, tools=None, effort="high", kwargs=None, add_gener
         msgs, tl = messages, tools
     try:
         text = template.render(messages=msgs, tools=tl, add_generation_prompt=add_generation_prompt,
-                               reasoning_effort=effort, **kw)
+                               **(tvars or {}), **kw)
     except jinja2.exceptions.TemplateError as e:
         raise TemplateError(str(e)) from e
     except (TypeError, KeyError, AttributeError, ValueError) as e:

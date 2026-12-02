@@ -1,14 +1,14 @@
 // weights.h — tensor table (tools/tensor_table.py writes it) + this rank's slice of each tensor, read into host-visible
-// memory. Placement rules (the table's `tp` column, TP = 2, rank r):
-//   rep             both ranks hold the whole tensor
-//   own:k           only rank k holds it (rank 1 gets 0 bytes)
-//   d<k>            dim k halved: rank r keeps index range [r·n/2, (r+1)·n/2) of dim k (all other dims whole);
-//                   col = d0, row = d1 (plain [out, in] weights). EXL3 trellis [in/16, out/16, 16K]: out split = d1,
-//                   in split = d0; suh / svh d0 with them.
+// memory. Placement rules (the table's `tp` column, TP = world W (2 unless the engine passes more), rank r):
+//   rep             every rank holds the whole tensor
+//   own:k           only rank k holds it (the others get 0 bytes)
+//   d<k>            dim k split in W: rank r keeps index range [r·n/W, (r+1)·n/W) of dim k (all other dims whole);
+//                   col = d0, row = d1 (plain [out, in] weights). MODEL: a multi-tensor format's parts say here which dim
+//                   each split cuts (tools/tensor_table.py format_tp writes them).
 //   heads:G:<n><r|s>,…   dim0 = G groups (heads) × the fields' rows, group-major; each field kept for every group (r)
-//                   or for this rank's half of the groups (s). Output field-major: field 0 of each kept group, then
-//                   field 1 … (DSA kv_b: heads:32:192r,256s → W_UK [32·192] then this rank's W_UV [16·256])
-//   rng:a,b,c       dim0 rows [a, b) on rank 0, [b, c) on rank 1 (Engram table: this rank's hash heads)
+//                   or for this rank's 1/W of the groups (s). Output field-major: field 0 of each kept group, then
+//                   field 1 … (e.g. heads:32:192r,256s, W 2 → field 0 of all 32 groups, then field 1 of this rank's 16)
+//   rng:b0,…,bW     dim0 rows [b_r, b_r+1) on rank r (W + 1 bounds; e.g. a table whose rows split by heads)
 //   skip            not in the table for the loader
 #pragma once
 #include <cstdint>
@@ -16,7 +16,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace hy4 {
+namespace PLUS_NS {
 
 struct TensorInfo {
   std::string file, dtype, tp, block, part;
@@ -26,7 +26,7 @@ struct TensorInfo {
 
 class Weights {
  public:
-  Weights(const std::string& model_dir, const std::string& table_tsv, int rank);
+  Weights(const std::string& model_dir, const std::string& table_tsv, int rank, int world = 2);
   ~Weights();
   bool has(const std::string& name) const { return t_.count(name) != 0; }
   const TensorInfo& info(const std::string& name) const;
@@ -47,6 +47,7 @@ class Weights {
   // Whole tensor as stored (no split, no decode).
   std::vector<uint8_t> raw(const std::string& name) const;
   int rank() const { return rank_; }
+  int world() const { return world_; }
   void drop_cache() const;  // posix_fadvise(DONTNEED) on every shard file (no root): GB10's driver wants free pages
   size_t count() const { return t_.size(); }
   std::vector<std::string> names() const;
@@ -57,7 +58,7 @@ class Weights {
 
  private:
   std::string dir_;
-  int rank_;
+  int rank_, world_ = 2;
   std::unordered_map<std::string, TensorInfo> t_;
   std::unordered_map<std::string, int> fds_;
 };
@@ -67,4 +68,4 @@ int load_threads();
 
 size_t dtype_size(const std::string& dt);
 
-}  // namespace hy4
+}  // namespace PLUS_NS

@@ -1,16 +1,16 @@
 // misc.h — small glue kernels of the step assembly (model/): elementwise ops at the reference's rounding points
-// (tools/ref/hy4_ref.py, dfly_ref.py), row gathers and the DFly / verify helper rows. Each output element is one fixed
+// (tools/ref/<model>_ref.py), row gathers and the draft / verify helper rows. Each output element is one fixed
 // chain of operations on its own inputs (no reductions): deterministic and batch-invariant.
 #pragma once
 #include "core/common.h"
 
-namespace hy4 {
+namespace PLUS_NS {
 
 // out[i] = bf16(bf16(silu(g[i])) · u[i]), silu(x) = x / (1 + expf(−x)) in fp32 (vLLM SiluAndMul, no clamp)
 void silu_mul(const bf16* g, const bf16* u, size_t n, bf16* out, cudaStream_t s);
 // out[i] = bf16(a[i] + b[i]) (fp32 add, one rounding)
 void add_bf16(const bf16* a, const bf16* b, size_t n, bf16* out, cudaStream_t s);
-// rows m < M of x (stride ldx elements): x[m][i] = bf16(x[m][i] + bf16(g[i] · f[m][i])) — DFly mtp_fusion (slot 0)
+// rows m < M of x (stride ldx elements): x[m][i] = bf16(x[m][i] + bf16(g[i] · f[m][i])) — e.g. a drafter's gated fusion
 void gate_add(bf16* x, long ldx, const bf16* g, const bf16* f, long ldf, int M, int n, cudaStream_t s);
 // fp32 ⇄ bf16
 void bf16_to_f32(const bf16* a, size_t n, float* out, cudaStream_t s);
@@ -23,10 +23,7 @@ void gather_rows(const void* src, long src_ld, const int* rows, int n, void* dst
 // q [n][V]: row i = −inf everywhere but 0 at tok[i] (the one-hot draft distribution of a greedy draft at any
 // temperature / truncation); tok: device [n]
 void onehot_rows(float* q, int V, const int* tok, int n, cudaStream_t s);
-// DFly key lists of B blocks of 6 rows: row 6b + j = sel_b (2048 entries, the source row's selection of this draft
-// layer: sel + (slot[b]·nsel + layer)·2048) then anchor[b] + k for k ≤ j, −1 up to ld (ld ≥ 2054). slot, anchor: device
-void dfly_lists(const int* sel, int nsel, int layer, const int* slot, const int* anchor, int B, int* list, int ld,
-                cudaStream_t s);
+// MODEL: the model's own glue kernels (e.g. its drafter's row lists) go here or in its own kernel family.
 
 // P350 l2pf: the ranges' bytes (in order, up to budget bytes in all; each cut to whole 16-byte units from its first
 // 16-byte-aligned byte) touched into L2 by one block's paced 8 KiB bulk prefetches (p350_l2pf.cuh): after delay_ns,
@@ -43,4 +40,4 @@ struct L2pfList {
 };
 void l2_prefetch(const L2Range* rs, int n, size_t budget, long long delay_ns, double gbps, cudaStream_t s);
 
-}  // namespace hy4
+}  // namespace PLUS_NS

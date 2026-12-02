@@ -22,7 +22,7 @@ built-in DFly2 drafter, two-rail RDMA between them. No quality is traded for spe
 
 ```
 ┌──────────────────────────────────────────────────────────────────┬───────────────────────┐
-│ Hy4 flash on 2x DGX Spark · 131K-token context                   │            plus 0.2.0 │
+│ Hy4 flash on 2x DGX Spark · 131K-token context                   │            plus 1.0.0 │
 ├──────────────────────────────────────────────────────────────────┼───────────────────────┤
 │ one agent writing                                                │            66.1 tok/s │
 │   code · JSON · counting                                         │    76 · 87 · 98 tok/s │
@@ -46,7 +46,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 0.2.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.0.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash) (`1e3e400`) as quantized by
 [`turboderp/Hy4-flash-exl3`](https://huggingface.co/turboderp/Hy4-flash-exl3) (EXL3, three branches: see
 [Weights](#weights)) at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7
@@ -110,9 +110,9 @@ Left out: vision (the engine is text only) and the opt-in FP8 KV cache of the of
 
 ## Performance
 
-Measured on one pair (2026-11-28) with `server/bench_lite.py`: a 131K-token context, effort max, default sampling
-(T 0.9, top_p 1), seed 1; served defaults (4 slots, DFly2 5 drafts, gate 0.25, copy drafts on), weights 4.0 bpw.
-Decode is tokens written after the first over the writing time.
+Measured on one pair (2026-11-28, engine 0.2.0) with `server/bench_lite.py`: a 131K-token context, effort max,
+default sampling (T 0.9, top_p 1), seed 1; served defaults (4 slots, DFly2 5 drafts, gate 0.25, copy drafts on),
+weights 4.0 bpw. Decode is tokens written after the first over the writing time.
 
 The summary is at the top. In detail:
 
@@ -215,7 +215,8 @@ curl http://localhost:8888/v1/chat/completions -H 'Content-Type: application/jso
 
 ## How it starts
 
-1. **Settings**: `serve.toml`, then `serve.local.toml`, then `HY4_<SECTION>_<KEY>` variables, then `--set`.
+1. **Settings**: `serve.toml`, then `serve.model.toml`, then `serve.local.toml`, then `HY4_<SECTION>_<KEY>` variables,
+   then `--set`.
 2. **The worker** gets the head's copy of the repo at the same path.
 3. **The link**: the route to `worker_addr` gives the interface, this node's address, the RDMA device and its RoCE v2
    GID; the port's other half is found on both nodes and used as a second rail.
@@ -250,21 +251,25 @@ If a rank stops, both go down and the start says where the logs are. Logs of ear
 - A request is placed when the pool holds its prompt plus `min(max_tokens, output_reserve)` (32,768) beside the
   running requests' reservations; otherwise it waits. A longer reply takes more as it goes and ends with
   `finish_reason: length` only when the pool is full. A prompt no pool could hold gets a 400.
-- **Prefix checkpoints**: before every prompt's last row and every 8,192 prefill tokens a slot keeps what cannot step
-  back (the 30 sliding-window rings and the 12 IndexPool tail rings) in the pool. A prompt that leaves the history
-  part-way (an agent that drops the last reply's reasoning, an edited earlier message, the same prompt sent again)
-  restores the longest one at or below the common prefix instead of reading it again.
+- **Prefix checkpoints**: before every prompt's last row, at the start of its last message, 1,024 tokens before its
+  end and every 8,192 prefill tokens, what cannot step back (the 30 sliding-window rings and the 12 IndexPool tail
+  rings) is kept in the pool — 128 checkpoints all slots share, least recently used first out. A prompt that leaves
+  the history part-way (an agent that drops the last reply's reasoning, an edited earlier message, the same prompt
+  sent again) restores the longest one below the common prefix instead of reading it again.
 - While either node's free memory is under `memory_floor_gib` (4), new requests wait and `/health` says so.
 
 ## Settings
 
-`serve.toml` holds every setting with its default and an explanation; put only what differs in `serve.local.toml`
-([serve.local.toml.example](serve.local.toml.example)).
+`serve.toml` holds every common setting with its default and an explanation, `serve.model.toml` this model's
+defaults and its own settings; put only what differs in `serve.local.toml`
+([serve.local.toml.example](serve.local.toml.example)). 0.2.2's `decode.dfly` still works (in `serve.local.toml`, as
+`HY4_DECODE_DFLY` and with `--set`).
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `cluster.worker` | **required** | The worker as ssh reaches it: `user@host` or a `~/.ssh/config` name |
 | `cluster.worker_addr` | the host of `worker` | The worker's address on the CX7 cable; one address is enough (the second rail is found) |
+| `cluster.world` | `2` | Ranks; this model's engine runs on two (the common layer also runs a ring of more nodes) |
 | `paths.weights` | **required** | The checkpoint folder, the same path on both nodes |
 | `paths.draft_head` | `<weights>/../Hy4-flash-draft-head-EXL3/…` | The DFly draft head file (missing: drafts read the checkpoint's head) |
 | `server.port`, `server.api_key` | `8888`, empty | HTTP port; with a key, `/v1/*` needs `Authorization: Bearer <key>` (`/health`, `/metrics` stay open) |
@@ -272,8 +277,8 @@ If a rank stops, both go down and the start says where the logs are. Logs of ear
 | `server.slots` | `4` | Requests served at the same time |
 | `server.context`, `server.max_tokens` | `1048576`, `131072` | Tokens a request at most; reply tokens of a request that sends no `max_tokens` |
 | `server.memory_free_gib`, `server.kv_pool_gib` | `12`, `0` | Memory kept free on each node; a cap on the pool (0 = all the room) |
-| `server.checkpoints`, `server.checkpoint_every` | `8`, `8192` | Prefix checkpoints a slot keeps, and how often a prefill takes one |
-| `decode.dfly`, `decode.gate` | `true`, `0.25` | DFly2 (`false`: plain decoding, the drafter not loaded); verify a draft while the drafter's confidence product is ≥ the gate |
+| `server.checkpoints`, `server.checkpoint_every` | `128`, `8192` | Prefix checkpoints all slots share, and how often a prefill takes one |
+| `decode.draft` (was `decode.dfly`), `decode.gate` | `true`, `0.25` | DFly2 (`false`: plain decoding, the drafter not loaded); verify a draft while the drafter's confidence product is ≥ the gate |
 | `decode.copy`, `copy_rows`, `copy_match` | `true`, `64`, `8` | Copy drafts for a request decoding alone |
 | `thinking.budget_low` / `_medium` / `_high` | `2048`, `8192`, `0` | Thinking-token budget per effort level (0 = none); a request's `thinking_budget` wins |
 | `thinking.loop_guard` | `true` | Close a looping thinking (a ≤ 8-token pattern over the last 256) once per reply |
@@ -308,7 +313,7 @@ markers are control tokens.
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists 87 numbered patches, one line each, 76 on by
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 92 numbered patches, one line each, 80 on by
 default. The base implementation always stays; a patch adds a variant and has an off switch. A patch that changes
 arithmetic must be bitwise equal to the base (patch_check); the DFly2 ones change only the drafts or how many are
 verified, never the output distribution. Prefill kernels that sum in their own order (P510, P520) pass the
@@ -328,22 +333,28 @@ reference gate instead.
 | 410–480 | MoE decode queue, long-context indexer scores, EXL3 two-tile loads, paired expert tile loads |
 | 510–520 | Prefill kernels in their own order: EXL3 128×128 tiles, a one-pass attention core |
 | 530–590 | Up to 16 sequences a step, more cached step graphs, EXL3 mid-size row kernels, verify-block attention and indexer rows, K3.5 / K3 expert tile quads |
+| 670–673 | The common layer's grouped linears and layer-program switches (Hy4's step does not take these paths) |
 
-Off by default (measured, not faster here, or not lossless together with another): 132, 210, 230, 252, 271, 291,
-382, 420, 440, 532, 590.
+Off by default (measured, not faster here, or not lossless together with another): 132, 193, 210, 230, 252, 271,
+291, 382, 420, 440, 532, 590.
 
 ## Layout
 
-- `engine/src` — the engine: `core` (weights, communication, the KV pool), `model` (the step, DFly2, `patches.def`),
-  `kernels/<family>` (exl3, moe, attn, indexpool, ihc, engram, dhead, linear, comm, sample, misc). Built at the first
-  start of each machine.
+- `engine/src` — the engine: `core` (weights, communication, the KV pool, the engine interface), `model` (the step,
+  DFly2, `patches.def`), `kernels/<family>` (exl3, moe, attn, indexpool, ihc, engram, dhead, glue, linear, comm,
+  sample, misc). Built at the first start of each machine.
 - `engine/tests` — the gate, patch_check and the kernel tests (development).
 - `server` — the HTTP front, the scheduler (DFly2 and copy rounds, prefix checkpoints, admission by the pool), the
-  command link between the ranks, settings, `control.py` (what `start.sh` / `stop.sh` run), `hy4_proto/` (Hy4's
-  template, the token-level parser, tool argument typing).
+  command link between the ranks, settings, `control.py` (what `start.sh` / `stop.sh` run), `chat.py` (the chat
+  front), `model.py` and `chat_model.py` (the model's server hooks and its parser on token ids), `proto/` (Hy4's
+  template, tool argument typing).
 - `docker/Dockerfile` — the image; `tools/tensor_table.py` — the checkpoint's placement over the two ranks;
   `tools/ref/` — the reference forwards.
-- `docs/model.md` — the model's math; `docs/design.md` — how the engine computes it; [CHANGELOG.md](CHANGELOG.md).
+- `docs/model.md` — the model's math; `docs/design.md` — how the engine computes it; `docs/iface.md` — the engine
+  interface the server calls; [CHANGELOG.md](CHANGELOG.md).
+- The engine core, the `comm` / `linear` / `misc` / `sample` kernels, most of `server/`, `checks/` and `tools/` are a
+  common layer shared, file for file, with the other GB10 engines of this family; `plus.toml` holds this engine's names
+  (environment prefix, image, container, served name).
 
 ## Troubleshooting
 
@@ -361,7 +372,7 @@ Off by default (measured, not faster here, or not lossless together with another
 ## Credits
 
 Hy4 flash and its checkpoint are Tencent's; the EXL3 quantization is turboderp's
-([ExLlamaV3](https://github.com/turboderp-org/exllamav3)). The chat template (`server/hy4_proto/chat_template.jinja`)
+([ExLlamaV3](https://github.com/turboderp-org/exllamav3)). The chat template (`server/proto/chat_template.jinja`)
 is copied unchanged from the checkpoint. The model's math is written from [vLLM](https://github.com/vllm-project/vllm)
 (`c58be70`, Apache-2.0), used as the reference only. EXL3 kernel structure after ExLlamaV3 and
 [TensorFold](https://github.com/ashhart/TensorFold); other sources are listed in [NOTICE](NOTICE).
@@ -369,6 +380,6 @@ is copied unchanged from the checkpoint. The model's math is written from [vLLM]
 ## License
 
 Apache License 2.0: see [LICENSE](LICENSE); the chat template keeps the Tencent Hy License 1.0
-([server/hy4_proto/LICENSE.Tencent-Hy](server/hy4_proto/LICENSE.Tencent-Hy)), and the code written from other
+([server/proto/LICENSE.Tencent-Hy](server/proto/LICENSE.Tencent-Hy)), and the code written from other
 projects is listed in [NOTICE](NOTICE). The model weights are not in this repository and keep their own license:
 read and accept it on [Hugging Face](https://huggingface.co/tencent/Hy4-flash).

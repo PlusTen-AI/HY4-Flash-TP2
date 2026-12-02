@@ -3,37 +3,38 @@
 
 table (no GPU, no engine; any machine with the TSV):  python3 engine/tests/mem_report.py --table <table.tsv>
   [--free 118 --reserve 15 --fixed 4 --slots 4]
-  Per rank, the weight bytes per group from tools/tensor_table.py's rules (experts, Engram table rows, attention,
-  …), then the KV pool those leave: free − weights − fixed (CUDA context, workspaces, per-slot state) − reserve
-  (server.memory_free_gib), and the tokens it holds at Hy4's per-token cache bytes on one rank (DSA MLA rows and
-  IndexPool keys are split by position: 12 × (1152 + 33) / 2 = 7,110 B a token; SWA rings are replicated, a fixed
-  30 × 512 × 1152 B a slot).
+  Per rank, the weight bytes per group from tools/tensor_table.py's rules (server/model.py MEM_GROUPS), then the KV
+  pool those leave: free − weights − fixed (CUDA context, workspaces, per-slot state) − reserve
+  (server.memory_free_gib), and the tokens it holds at the model's per-token cache bytes on one rank
+  (server/model.py TOKEN_BYTES; fixed per-slot state SLOT_BYTES).
 
 live (the engine, through tools/tp2.sh, which appends --rank and --head-ip):
   tools/tp2.sh mem python3 /work/src/engine/tests/mem_report.py --live [--slots 4 --ctx 1048576 --chunk 8192]
 Per rank, at each point: /proc/meminfo MemAvailable / MemFree / Cached and the CUDA free memory (GB10: one pool with the
 host), this process's host RSS and the node's AnonPages (other processes on the node move MemFree too), as GiB and as
-the change since the previous point: before init · after init (target weights incl. the Engram rows, fixed per-slot
-state, workspaces) · after engram_init (this rank's Engram rows, managed) · after dfly_init (the draft) · after the pool (P125 kv_pool_init as
+the change since the previous point: before init · after init (target weights, fixed per-slot
+state, workspaces) · after each of the model's init calls (server/model.py INIT_CALLS, then draft_init) · after the pool (P125 kv_pool_init as
 the server calls it: a warm-up of the serving paths, then the pool takes min MemFree of both nodes − --reserve) · after
 one prefill chunk and one verify-shaped step, and (ctx > 78K) a chunk at position 70,000 (nothing should be allocated
 any more) · after close (the engine destroyed, torch's cached blocks released: should be back at "before init"). With
-P125 off (HY4_PATCHES=-kv_pool): every slot's ctx positions at init, no pool point."""
+P125 off (XX_PATCHES=-kv_pool): every slot's ctx positions at init, no pool point."""
 import argparse
-import json
 import os
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
+sys.path[:0] = [HERE, os.path.join(os.path.dirname(os.path.dirname(HERE)), "server")]
+import iface  # noqa: E402
+import model as M  # noqa: E402
+import names  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--live", action="store_true", help="measure the engine (else: the table estimate)")
 ap.add_argument("--slots", type=int, default=4)
 ap.add_argument("--ctx", type=int, default=65536, help="tokens per request at most (P125: address ranges only)")
 ap.add_argument("--chunk", type=int, default=4096)
-ap.add_argument("--block", type=int, default=6, help="DFly2 block (anchor + 5): logit rows = slots × block")
-ap.add_argument("--model", default="/models/Hy4-flash-EXL3-4bpw")
+ap.add_argument("--block", type=int, default=M.DRAFTS + 1, help="verify rows a slot (last + drafts): logit rows = slots × block")
+ap.add_argument("--model", default=f"/models/{names.CKPT}")
 ap.add_argument("--table", default="/work/cache/table.tsv")
 ap.add_argument("--prompts", default="/work/results/ref/prompts.json")
 ap.add_argument("--reserve", type=float, default=15.0, help="GiB kept free (server.memory_free_gib)")
@@ -48,13 +49,9 @@ ap.add_argument("--port", type=int, default=29611)
 a = ap.parse_args()
 G = 1024 ** 3
 prev = {}
-TOKEN_B = 12 * (1152 + 33) / 2  # DSA MLA row + IndexPool key share, split by position over the two ranks
-SWA_B = 30 * 512 * 1152         # SWA rings, replicated: per slot
-GROUPS = [("experts", ("expert",)), ("Engram table rows", ("engram_rows",)),
-          ("attention (DSA, SWA, indexer)", ("dsa", "swa", "dsa_indexer")),
-          ("dense / shared / latent / router", ("dense", "shared", "latent", "router")),
-          ("embed / lm_head / iHC / norms", ("embed", "lm_head", "head", "hc")), ("Engram projections", ("engram",)),
-          ("DFly2 draft", ("dfly_attn", "dfly_mlp", "dfly_head"))]
+TOKEN_B = M.TOKEN_BYTES or 1.0  # MODEL: growing cache bytes a token on one rank (server/model.py)
+SLOT_B = M.SLOT_BYTES             # MODEL: fixed cache bytes a slot on one rank
+GROUPS = M.MEM_GROUPS            # MODEL: [(label, (tensor_table blocks, …)), …]
 
 
 def table_report():
@@ -70,7 +67,7 @@ def table_report():
             rows.append(r)
     B = TT.check(rows)
     seen = {b for _, bs in GROUPS for b in bs}
-    extra = [b for b in B if b not in seen and b != "vit"]
+    extra = [b for b in B if b not in seen and b != "skip"]
     if extra:
         raise SystemExit(f"[mem] blocks without a group: {extra}")
     for rk in (0, 1):
@@ -81,10 +78,10 @@ def table_report():
     pool = a.free - w - a.fixed - a.reserve
     if a.cap:
         pool = min(pool, a.cap)
-    swa = a.slots * SWA_B / G
-    tok = (pool - swa) * G / TOKEN_B
+    slot = a.slots * SLOT_B / G
+    tok = (pool - slot) * G / TOKEN_B
     print(f"[mem] pool = free {a.free:g} − weights {w:.2f} − fixed {a.fixed:g} (assumed: CUDA context, workspaces) − "
-          f"reserve {a.reserve:g} = {pool:.2f} GiB a rank · − SWA rings {a.slots} × {SWA_B / 2**20:.1f} MiB → "
+          f"reserve {a.reserve:g} = {pool:.2f} GiB a rank · − fixed slot state {a.slots} × {SLOT_B / 2**20:.1f} MiB → "
           f"{tok / 1e6:.2f}M tokens at {TOKEN_B:.0f} B a token a rank")
 
 
@@ -118,12 +115,14 @@ E = ext.load("engine", ext.engine_sources(), log=(a.log or "/tmp/build{r}.log").
              ldflags=ext.ENGINE_LDFLAGS)
 lr = a.slots * a.block
 pool = E.patch_on("kv_pool")
-E.init(a.model, a.table, a.rank, a.head_ip, a.slots, a.ctx, max(a.chunk, lr), lr, a.port, pool)
+E.init(ext.init_cfg(M, a.model, a.table, a.rank, a.head_ip, a.port, a.slots, a.ctx, max(a.chunk, lr), lr, pool=pool))
 point("after init")
-E.engram_init()
-point("after engram_init")
-E.dfly_init()
-point("after dfly")
+for f in M.INIT_CALLS:  # MODEL: server/model.py (then draft_init, as ext.after_init and the server)
+    getattr(E, f)()
+    point(f"after {f}")
+if M.DRAFTS:
+    E.draft_init(M.DRAFTER, M.draft_args(None))
+    point("after draft_init")
 if pool:
     n = E.kv_pool_init(a.reserve, a.cap, True)
     point("after pool")
@@ -135,15 +134,16 @@ if pool:
     print(f"[mem] rank{a.rank} pool {n:,} chunks · {n * 2 / 1024:.2f} GiB · ≈ {n * 2**21 / per / 1e6:.2f}M tokens "
           f"({per:.0f} B a token) · one request ≤ {lo:,} tokens · free {E.kv_free():,} · MemFree "
           f"{prev['free'] / G:.2f} GiB vs reserve {a.reserve:g}", flush=True)
-base = json.load(open(a.prompts))["doc_long"]
+base, = ext.prompts(a.prompts, ("doc_long",))
 ids = (base * (a.chunk // len(base) + 2))[:a.chunk + a.block]
 E.reset(0)
-E.fill(ids[:a.chunk], list(range(a.chunk)), [0], [0, a.chunk])
-E.step(ids[a.chunk:a.chunk + a.block], list(range(a.chunk, a.chunk + a.block)), [0], [0, a.block], True)
-if a.ctx > 70000 + a.chunk:  # a chunk at position 70,000 too (DSA's long-context select; slot 1, history set)
+E.fill(iface.PROMPT, ids[:a.chunk], list(range(a.chunk)), [0], [0, a.chunk], [])
+E.step(iface.DECODE, ids[a.chunk:a.chunk + a.block], list(range(a.chunk, a.chunk + a.block)), [0], [0, a.block], True,
+       [])  # (a verify width's rows on the decode path, all logits)
+if a.ctx > 70000 + a.chunk:  # a chunk at position 70,000 too (long-context paths; slot 1, history set)
     E.reset(1)
     E.set_history(1, 70000)
-    E.fill(ids[:a.chunk], list(range(70000, 70000 + a.chunk)), [1], [0, a.chunk])
+    E.fill(iface.PROMPT, ids[:a.chunk], list(range(70000, 70000 + a.chunk)), [1], [0, a.chunk], [])
 point("after steps")
 if pool:
     print(f"[mem] rank{a.rank} slot 0 holds {E.kv_held(0):,} chunks ({a.chunk + a.block:,} tokens, need "

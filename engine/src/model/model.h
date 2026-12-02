@@ -19,8 +19,11 @@
 #include <string>
 #include <vector>
 
+#include "core/cache.h"  // KvFull
 #include "core/comm.h"
 #include "core/common.h"
+#include "core/spec.h"   // SpecSeq, SpecStats
+#include "core/stage.h"  // ProfLine, set_sync_mode, prof_take, chk_*
 #include "core/weights.h"
 #include "kernels/attn/attn.h"
 #include "kernels/engram/engram.h"
@@ -32,56 +35,16 @@
 
 namespace hy4 {
 
-// Debugging (model.cc chk): 0 off · 1 synchronize after every stage and name a failing kernel · 2 also time each
-// stage (wall time since the previous one, synchronized) into a per-source-line table that prof_take returns and clears
-struct ProfLine {
-  std::string what;
-  int line;
-  double ms;
-  long n;
-};
-void set_sync_mode(int m);
-std::vector<ProfLine> prof_take();
+// Debugging (core/stage.h): chk_stage marks, sync mode (HY4_SYNC / sync_mode()), per-stage times (prof_take).
 
-// One sequence in speculative generation (DFly2, model/dfly.cc). pos = position of `last` (emitted, not yet through
-// the target); drafts = the drafter's 5 proposals for positions pos + 1 … (greedy, from the target row that produced
-// `last`: its final hidden and the IndexPool selections of layers 25 / 29 / 33 / 37 / 41). src_ok: the slot's kept
-// draft source is that row (false after spec_last replaced `last`: the next round verifies none). cap (> 0): emit at most
-// cap tokens this round (verify at most cap − 1 drafts; P250 prob_draft drafts — drawn from q — are all verified and
-// the cap cuts the emitted tokens only, since a verify length chosen from random drafts would bias them). P250: a
-// sampling sequence's drafts are drawn from the draft rows q with its own sampling. Sampling as kernels/sample: temp 0
-// = greedy, top_k, top_p, min_p, penalties (target rows only; pen owned by the caller, cnt == null = off), seed
-// (Philox key).
-// conf: per draft the checkpoint's confidence head on its corrected hidden h' (model.dfly_layers.confidence_head:
-// fp32 bias + Σ w·h', host, fixed order) — a logit trained towards P(the target accepts it | the drafts before it
-// were); empty without the head. Read by the server's verify-length choice only (it never changes a token; with P250's
-// drawn drafts a length chosen from it is not lossless — keep P230 off then).
-struct SpecSeq {
-  int slot = 0, pos = 0, last = 0, cap = 0;
-  float temp = 0.f, top_p = 1.f, min_p = 0.f;
-  int top_k = 0;
-  float rep = 1.f, freq = 0.f, pres = 0.f;
-  PenSeen pen{nullptr, nullptr, nullptr};
-  uint64_t seed = 0;
-  bool src_ok = false;
-  std::vector<int> drafts;
-  std::vector<float> conf;
-  bool penal() const { return pen.cnt && (rep != 1.f || freq != 0.f || pres != 0.f); }
-};
-// spec_round wall time per phase (cudaEvents, ms summed over rounds): verify = the target step, accept = penalties +
-// spec_accept, commit = history / rollback / draft source, draft = the drafter for the next round
-struct SpecStats {
-  double ms_verify = 0, ms_accept = 0, ms_commit = 0, ms_draft = 0;
-  long rounds = 0, seqs = 0, rows = 0, verified = 0, accepted = 0, emitted = 0;
-};
+// SpecSeq / SpecStats (core/spec.h): one sequence in speculative generation, the round's phase times. Here (DFly2,
+// model/dfly.cc): drafts = the drafter's 5 proposals for positions pos + 1 … (greedy, from the target row that
+// produced `last`: its final hidden and the IndexPool selections of layers 25 / 29 / 33 / 37 / 41); conf = the
+// checkpoint's confidence head on each draft's corrected hidden h' (model.dfly_layers.confidence_head: fp32 bias +
+// Σ w·h', host, fixed order), read by P253's gate only; qp is not used.
 
-// P125 kv_pool: a step (or a spec round) needs pool chunks the pool does not have. Thrown before anything changed; both
-// ranks throw at the same call (their accounting changes in step). The server admits requests by the pool, so this
-// comes only when its accounting was wrong: it ends that slot's request and goes on.
-struct KvFull : std::runtime_error {
-  int slot;
-  KvFull(int s, const std::string& m) : std::runtime_error(m), slot(s) {}
-};
+// P125 kv_pool: a step (or a spec round) needs pool chunks the pool does not have → KvFull (core/cache.h), thrown
+// before anything changed, on both ranks at the same call; the server ends that slot's request and goes on.
 
 struct EngineCfg {
   std::string model_dir, table;
@@ -159,20 +122,24 @@ class Engine {
   // ---- P146 prefix_ckpt (needs P125) ---------------------------------------------------------------------------------
   // What a slot holds beyond its positional rows only moves forward: the 30 SWA rings (positions Q − R … Q − 1 by
   // position % R) and each DSA layer's IndexPool tail ring (raw keys of positions Q − 16 … Q − 1: the open group's
-  // members). A checkpoint copies both at the slot's history Q (one entry: 30 × R × 1152 + 12 × 16 × 256 bytes); restoring
-  // it copies them back, sets the history to Q, drops the slot's entries above Q and gives back the chunks above Q —
-  // the slot is then exactly a slot whose first Q positions just ran. ckpt_copy: an empty slot takes another slot's
-  // first Q positions (rows copied) and that slot's entry. Every call is the same on both ranks.
+  // members). A checkpoint copies both at the slot's history Q (one buffer: 30 × R × 1152 + 12 × 16 × 256 bytes);
+  // restoring it copies them back, sets the history to Q, drops the slot's buffers above Q and gives back the chunks
+  // above Q — the slot is then exactly a slot whose first Q positions just ran. n buffers that all slots share (iface 1:
+  // ckpt_init(n), buffer ids 0 … n − 1, each held by one slot). ckpt_share: an empty slot takes another slot's buffer
+  // (its first Q positions' rows copied, then the buffer restored into it) → Q, or −1 when the pool has no room for the
+  // copy (nothing changed). Every call is the same on both ranks.
   bool ckpt_on() const;
-  void ckpt_init(int per_slot);
-  int ckpt_cap() const { return ck_.empty() ? 0 : int(ck_[0].size()); }
+  void ckpt_init(int n);
+  int ckpt_cap() const { return int(ck_.size()); }
   size_t ckpt_bytes(long pos) const;
   size_t ckpt_need(long pos) const { return (ckpt_bytes(pos) + kChunk - 1) / kChunk; }
-  bool ckpt_save(int slot, int k);
-  void ckpt_restore(int slot, int k);
-  bool ckpt_copy(int dst, int src, int k);
-  void ckpt_drop(int slot, int k);
-  long ckpt_pos(int slot, int k) const { return ck_.empty() ? -1 : ck_.at(slot).at(k).pos; }
+  bool ckpt_save(int slot, int id);
+  long ckpt_restore(int slot, int id);
+  long ckpt_share(int dst, int id);
+  void ckpt_drop(int id);
+  long ckpt_pos(int id) const { return ck_.at(id).pos; }
+  int ckpt_slot(int id) const { return ck_.at(id).slot; }
+  size_t ckpt_chunks(int id) const { return ck_.at(id).pos >= 0 ? ckpt_need(ck_[id].pos) : 0; }
   size_t ckpt_held(int slot) const;
 
   // ---- DFly2 speculative decoding (model/dfly.cc) --------------------------------------------------------------------
@@ -196,6 +163,8 @@ class Engine {
   const float* spec_logits(int* rows) const;   // the last verify step's logits [rows, V]
   const float* draft_logits(int* rows) const;  // the last drafting's logits [5][B][V] (tests)
   SpecStats spec_stats(bool reset);
+  // per sequence of the last spec_round / spec_copy, the drafts (copied tokens) it verified (iface 1 spec_verified)
+  const std::vector<int>& spec_verified() const { return verified_; }
 
   struct AttnW;
   struct FfnW;
@@ -255,8 +224,9 @@ class Engine {
   struct Ckpt {
     uint8_t* buf = nullptr;
     long pos = -1;
+    int slot = -1;  // the slot whose state it holds (−1: empty)
   };
-  std::vector<std::vector<Ckpt>> ck_;
+  std::vector<Ckpt> ck_;
   void ckpt_move(int slot, uint8_t* buf, bool save);
 
   // Engram
@@ -290,6 +260,7 @@ class Engine {
   int* d_st_ = nullptr;     // rows stashed (step-local) [logit_rows]
   int n_st_ = 0;
   bool verify_ = false;     // the step is a verify: all its rows stashed
+  std::vector<int> verified_;  // spec_verified()
   bool kt_keep_ = false;    // P168 long copy rounds: the step's raw IndexPool keys kept (kt_st_)
   bf16* kt_st_ = nullptr;   // [12][logit_rows][128]
   void keep_source(int slot, int lrow_index, int stash_index, long pos);

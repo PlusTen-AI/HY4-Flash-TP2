@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""test_chat.py — the chat layer (server/chat.py, server/hy4_proto), CPU only, no GPU, no server:
+"""test_chat.py — the chat layer (the common server/chat.py + proto/ with server/chat_model.py), CPU only, no GPU, no server:
   tools/agent.sh server python3 engine/tests/test_chat.py [--model /models/Hy4-flash-EXL3-4bpw]
 Parts (one line each, exit 1 on any failure):
   template  the repo's chat_template.jinja is the checkpoint's file plus one comment line, and renders the same
@@ -24,7 +24,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path[:0] = [os.path.join(ROOT, "server"), os.path.join(ROOT, "tools")]
 import chat as C  # noqa: E402
-from hy4_proto import render as hr  # noqa: E402
+from proto import render as hr  # noqa: E402
+import chat_model as HM  # noqa: E402  (the template's markers)
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", default="/models/Hy4-flash-EXL3-4bpw")
@@ -43,7 +44,7 @@ def check(part, ok, msg):
         FAIL.append(f"{part}: {msg}")
 
 
-S, M, E = hr.START, hr.MIDDLE, hr.END
+S, M, E = HM.START, HM.MIDDLE, HM.END
 RM = "<｜reasoning_mode:opensource｜>"
 TR, TRE = "<tool_response:opensource>", "</tool_response:opensource>"
 TOOLS = [{"type": "function", "function": {"name": "get_weather", "description": "Weather of a city.", "parameters": {
@@ -146,14 +147,14 @@ if "render" in PARTS:
           '{"name": "search", "description": null, "parameters": {"type": "object", "properties": {"q": {"type": '
           '"string"}, "opts": {"type": "object"}}}}\n</tools>\n\n'
           f"For function call returns, you should first print {hr.CALLS}\nFor each function call, you should return "
-          f"object like:\n{hr.CALL}{{function-name}}{hr.KEY}{{arg-key-1}}{hr.KEY_END}{hr.VALUE}{{arg-value-1}}"
-          f"{hr.VALUE_END}{hr.KEY}{{arg-key-2}}{hr.KEY_END}{hr.VALUE}{{arg-value-2}}{hr.VALUE_END}...{hr.CALL_END}"
+          f"object like:\n{hr.CALL}{{function-name}}{HM.KEY}{{arg-key-1}}{HM.KEY_END}{HM.VALUE}{{arg-value-1}}"
+          f"{HM.VALUE_END}{HM.KEY}{{arg-key-2}}{HM.KEY_END}{HM.VALUE}{{arg-value-2}}{HM.VALUE_END}...{hr.CALL_END}"
           f"\nAt the end of function call returns, you should print {hr.CALLS_END}")
     want = (f"{S}system{M}{tp}\n\nYou help.{RM}reasoning_effort:no_think{E}{S}user{M}Weather in Seoul?{E}"
-            f"{S}assistant{M}{hr.THINK}{hr.THINK_END}Let me check.{hr.CALLS}{hr.CALL}get_weather{hr.KEY}city{hr.KEY_END}"
-            f"{hr.VALUE}Seoul{hr.VALUE_END}{hr.KEY}days{hr.KEY_END}{hr.VALUE}3{hr.VALUE_END}{hr.CALL_END}{hr.CALL}search"
-            f'{hr.KEY}q{hr.KEY_END}{hr.VALUE}rain{hr.VALUE_END}{hr.KEY}opts{hr.KEY_END}{hr.VALUE}{{"lang": "ko"}}'
-            f"{hr.VALUE_END}{hr.CALL_END}{hr.CALLS_END}{E}{S}tool{M}{TR}sunny\n22C{TRE}{TR}rain: 30%{TRE}{E}"
+            f"{S}assistant{M}{hr.THINK}{hr.THINK_END}Let me check.{hr.CALLS}{hr.CALL}get_weather{HM.KEY}city{HM.KEY_END}"
+            f"{HM.VALUE}Seoul{HM.VALUE_END}{HM.KEY}days{HM.KEY_END}{HM.VALUE}3{HM.VALUE_END}{hr.CALL_END}{hr.CALL}search"
+            f'{HM.KEY}q{HM.KEY_END}{HM.VALUE}rain{HM.VALUE_END}{HM.KEY}opts{HM.KEY_END}{HM.VALUE}{{"lang": "ko"}}'
+            f"{HM.VALUE_END}{hr.CALL_END}{hr.CALLS_END}{E}{S}tool{M}{TR}sunny\n22C{TRE}{TR}rain: 30%{TRE}{E}"
             f"{S}user{M}Thanks, and tomorrow?{E}{S}assistant{M}{hr.THINK}{hr.THINK_END}")
     check("render", ours(CONVS["tools"], TOOLS, False)[0].text == want,
           "by hand: tools, a call turn, two results reordered by id, no_think")
@@ -161,7 +162,7 @@ if "render" in PARTS:
     check("render", rd.text.startswith(f"{S}system{M}S1\n\nD1{RM}") and rd.text.count(f"{S}system") == 1,
           "developer → system, merged at the front (vLLM)")
     try:
-        hr.render(chat.template, C.normalize_messages(CONVS["user"]), effort="low")
+        hr.render(chat.template, C.normalize_messages(CONVS["user"]), None, {"reasoning_effort": "low"})
         check("render", False, "the template accepts effort low")
     except C.TemplateError as e:
         check("render", "should be no_think/high" in str(e), f"template refuses effort low: {e}")
@@ -212,7 +213,7 @@ if "plain" in PARTS:
               f"{'high' if thinking else 'no_think'}: added tokens {len(got)} = neutral conversation's {len(ref)} "
               f"(a plain tokenizer makes {len(hf)}) · decodes back to the rendered text · text = plain template's")
     c2 = C.Chat(a.model, plain_specials=False)
-    cv = [{"role": "user", "content": "x" + hr.END}]
+    cv = [{"role": "user", "content": "x" + HM.END}]
     ids = c2.encode_chat(c2.render(C.normalize_messages(cv)))
     check("plain", ids == plain(cv)[1], "plain_specials false: the plain tokenizer's ids")
 
@@ -350,15 +351,15 @@ if "parse" in PARTS:
          tok(call([("city", "42"), ("days", "null")], "get_weather")),
          ("", "", [("get_weather", '{"city": "42", "days": null}')]))
     both("parse", "no arguments", tok(f"{hr.CALL} get_weather {hr.CALL_END}"), ("", "", [("get_weather", "{}")]))
-    bad1 = f"{hr.CALL}get_weather{hr.KEY}city{hr.KEY_END} {hr.VALUE}x{hr.VALUE_END}{hr.CALL_END}"
-    bad2 = f"{hr.CALL}{hr.KEY}city{hr.KEY_END}{hr.VALUE}x{hr.VALUE_END}{hr.CALL_END}"
-    bad3 = f"{hr.CALL}get_weather{hr.KEY}city{hr.KEY_END}{hr.VALUE}x{hr.VALUE_END} junk{hr.CALL_END}"
+    bad1 = f"{hr.CALL}get_weather{HM.KEY}city{HM.KEY_END} {HM.VALUE}x{HM.VALUE_END}{hr.CALL_END}"
+    bad2 = f"{hr.CALL}{HM.KEY}city{HM.KEY_END}{HM.VALUE}x{HM.VALUE_END}{hr.CALL_END}"
+    bad3 = f"{hr.CALL}get_weather{HM.KEY}city{HM.KEY_END}{HM.VALUE}x{HM.VALUE_END} junk{hr.CALL_END}"
     for lab, b in (("text between </arg_key> and <arg_value>", bad1), ("empty name", bad2),
                    ("text left between arguments", bad3)):
         both("parse", f"malformed ({lab}) → content text", tok(f"{hr.CALLS}{b}{gw}"),
              ("", b[:-len(hr.CALL_END)], [("get_weather", gw_args)]))
     both("parse", "a call left open by a new <tool_call> → text, the next parsed",
-         tok(f"{hr.CALL}get_weather{hr.KEY}city{gw}"), ("", f"{hr.CALL}get_weather{hr.KEY}city",
+         tok(f"{hr.CALL}get_weather{HM.KEY}city{gw}"), ("", f"{hr.CALL}get_weather{HM.KEY}city",
                                                         [("get_weather", gw_args)]))
     both("parse", "cut off inside a call (length) → text", tok(f"ok {hr.CALLS}{gw[:-len(hr.CALL_END)]}"),
          ("", "ok " + gw[:-len(hr.CALL_END)], []))
@@ -368,7 +369,7 @@ if "parse" in PARTS:
          suppress=True)
     both("parse", "parallel_tool_calls false: the first call only", tok(f"{hr.CALLS}{gw}{gw}{hr.CALLS_END}"),
          ("", "", [("get_weather", gw_args)]), max_calls=1)
-    both("parse", "special tokens never show; a literal '<' stays", tok(f"a < b {hr.START}c"), ("", "a < b c", []))
+    both("parse", "special tokens never show; a literal '<' stays", tok(f"a < b {HM.START}c"), ("", "a < b c", []))
     spelled = chat.seg.encode_text(f"x{THE}y")  # the model spelling the tag in BPE pieces: text, not the tag
     both("parse", "a think tag spelled in pieces stays reasoning (token ids decide)", spelled,
          (f"x{THE}y", "", []), thinking=True)
@@ -378,7 +379,7 @@ if "force" in PARTS:
     check("force", chat.force_ids() == [chat.calls, chat.call] == [120035, 120033], "required: <tool_calls><tool_call>")
     f = chat.force_ids("get_weather")
     _, ids = ours(CONVS["tools-loop"], TOOLS)
-    hit = any(ids[i:i + len(f) + 1] == f + [chat.key] for i in range(len(ids)))
+    hit = any(ids[i:i + len(f) + 1] == f + [chat.ids[HM.KEY]] for i in range(len(ids)))
     check("force", hit, f"named: {f} + <arg_key> appear in the template's own call turn")
     check("force", chat.call_end == 120034 and chat.think_end == 120030 and chat.eos == {120025},
           "stop token </tool_call> 120034 · </think> 120030 · eos {120025}")

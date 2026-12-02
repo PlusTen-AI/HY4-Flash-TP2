@@ -1,6 +1,6 @@
 # serve.local.toml — your pair of machines. Copy this file to serve.local.toml (git ignores it) and fill it in.
-# Only what differs from serve.toml goes here; ./start.sh check tells you what is missing. serve.toml holds every
-# setting with its default and explanation; a value here wins over it (and HY4_<SECTION>_<KEY> or --set wins over both).
+# Only what differs from serve.toml / serve.model.toml goes here; ./start.sh check tells you what is missing. They
+# hold every setting with its default and explanation; a value here wins over them (and HY4_<SECTION>_<KEY> or --set wins over both).
 
 [cluster]
 # Required. How the head node reaches the worker by ssh (key login, no password): "user@host" or a ~/.ssh/config name.
@@ -30,7 +30,7 @@ weights = "/home/user/models/Hy4-flash/Hy4-flash-EXL3-4bpw"
 # kv_pool_gib = 0                   # cap on the KV pool (0 = all the room)
 
 # [decode]
-# dfly = true                       # DFly2 speculative decoding, 5 drafts a round (false = plain decoding, the drafter not loaded)
+# draft = true                      # DFly2 speculative decoding, 5 drafts a round (false = plain decoding, the drafter not loaded)
 # copy = true                       # copy drafts when a reply repeats text of its history (file rewrites, echoed code)
 
 # [thinking]

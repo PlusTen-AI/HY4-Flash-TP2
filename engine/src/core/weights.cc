@@ -13,7 +13,7 @@
 
 #include "core/log.h"
 
-namespace hy4 {
+namespace PLUS_NS {
 
 static std::vector<std::string> split(const std::string& s, char d) {
   std::vector<std::string> r;
@@ -31,7 +31,9 @@ size_t dtype_size(const std::string& dt) {
   return 1;  // U8, I8, F8_E4M3, BOOL
 }
 
-Weights::Weights(const std::string& model_dir, const std::string& table_tsv, int rank) : dir_(model_dir), rank_(rank) {
+Weights::Weights(const std::string& model_dir, const std::string& table_tsv, int rank, int world)
+    : dir_(model_dir), rank_(rank), world_(world) {
+  if (world < 1 || rank < 0 || rank >= world) qlog::fail("weights", "rank %d of world %d", rank, world);
   std::ifstream f(table_tsv);
   if (!f) qlog::fail("weights", "no tensor table: %s", table_tsv.c_str());
   std::string line;
@@ -96,10 +98,12 @@ int64_t parse_heads(const std::string& name, const std::string& tp, std::vector<
   }
   return std::stoll(p[1]);
 }
-std::vector<int64_t> parse_rng(const std::string& name, const std::string& tp) {
+std::vector<int64_t> parse_rng(const std::string& name, const std::string& tp, int world) {  // world + 1 bounds
   std::vector<int64_t> b;
   for (auto& s : split(tp.substr(4), ',')) b.push_back(std::stoll(s));
-  if (b.size() != 3 || b[0] > b[1] || b[1] > b[2]) qlog::fail("weights", "%s: bad rule %s", name.c_str(), tp.c_str());
+  bool ok = b.size() == size_t(world) + 1;
+  for (size_t i = 1; ok && i < b.size(); i++) ok = b[i - 1] <= b[i];
+  if (!ok) qlog::fail("weights", "%s: bad rule %s (world %d)", name.c_str(), tp.c_str(), world);
   return b;
 }
 int split_dim(const std::string& tp) {  // d<k> / col / row → k, else −1
@@ -113,7 +117,7 @@ int split_dim(const std::string& tp) {  // d<k> / col / row → k, else −1
 std::vector<Weights::Extent> Weights::extents(const std::string& name) const {
   const auto& ti = info(name);
   const std::string& tp = ti.tp;
-  const int r = rank_;
+  const int r = rank_, W = world_;
   const uint64_t isz = dtype_size(ti.dtype);
   std::vector<Extent> e;
   if (tp == "rep") {
@@ -121,31 +125,31 @@ std::vector<Weights::Extent> Weights::extents(const std::string& name) const {
   } else if (tp.rfind("own:", 0) == 0) {
     if (std::stoi(tp.substr(4)) == r) e.push_back({0, ti.nbytes, 0});
   } else if (int k = split_dim(tp); k >= 0) {
-    if (k >= int(ti.shape.size()) || ti.shape[k] % 2)
+    if (k >= int(ti.shape.size()) || ti.shape[k] % W)
       qlog::fail("weights", "%s: %s on shape of rank %zu", name.c_str(), tp.c_str(), ti.shape.size());
     uint64_t outer = 1, inner = isz;
     for (int i = 0; i < k; i++) outer *= ti.shape[i];
     for (size_t i = k + 1; i < ti.shape.size(); i++) inner *= ti.shape[i];
-    const uint64_t dk = ti.shape[k], h = dk / 2 * inner;
+    const uint64_t dk = ti.shape[k], h = dk / W * inner;
     for (uint64_t o = 0; o < outer; o++) e.push_back({o * dk * inner + r * h, h, o * h});
   } else if (tp.rfind("heads:", 0) == 0) {
     std::vector<Field> fl;
     const int64_t G = parse_heads(name, tp, &fl);
     int64_t per = 0;
     for (auto& f : fl) per += f.rows;
-    if (ti.shape.size() != 2 || G * per != ti.shape[0] || G % 2)
+    if (ti.shape.size() != 2 || G * per != ti.shape[0] || G % W)
       qlog::fail("weights", "%s: %s does not fit dim0 %lld", name.c_str(), tp.c_str(), (long long)ti.shape[0]);
     const uint64_t rb = ti.nbytes / ti.shape[0];
     uint64_t dst = 0;
     int64_t foff = 0;
     for (auto& f : fl) {
-      const int64_t g0 = f.all ? 0 : r * G / 2, g1 = f.all ? G : (r + 1) * G / 2;
+      const int64_t g0 = f.all ? 0 : r * G / W, g1 = f.all ? G : (r + 1) * G / W;
       for (int64_t g = g0; g < g1; g++, dst += f.rows * rb) e.push_back({uint64_t(g * per + foff) * rb, f.rows * rb, dst});
       foff += f.rows;
     }
   } else if (tp.rfind("rng:", 0) == 0) {
-    auto b = parse_rng(name, tp);
-    if (ti.shape.empty() || b[2] != ti.shape[0]) qlog::fail("weights", "%s: %s ≠ dim0", name.c_str(), tp.c_str());
+    auto b = parse_rng(name, tp, W);
+    if (ti.shape.empty() || b[W] != ti.shape[0]) qlog::fail("weights", "%s: %s ≠ dim0", name.c_str(), tp.c_str());
     const uint64_t rb = ti.nbytes / ti.shape[0];
     e.push_back({uint64_t(b[r]) * rb, uint64_t(b[r + 1] - b[r]) * rb, 0});
   } else {
@@ -161,15 +165,15 @@ std::vector<int64_t> Weights::local_shape(const std::string& name) const {
   if (tp.rfind("own:", 0) == 0) {
     if (std::stoi(tp.substr(4)) != rank_) s.assign(1, 0);
   } else if (int k = split_dim(tp); k >= 0) {
-    s[k] /= 2;
+    s[k] /= world_;
   } else if (tp.rfind("heads:", 0) == 0) {
     std::vector<Field> fl;
     const int64_t G = parse_heads(name, tp, &fl);
     int64_t rows = 0;
-    for (auto& f : fl) rows += f.rows * (f.all ? G : G / 2);
+    for (auto& f : fl) rows += f.rows * (f.all ? G : G / world_);
     s[0] = rows;
   } else if (tp.rfind("rng:", 0) == 0) {
-    auto b = parse_rng(name, tp);
+    auto b = parse_rng(name, tp, world_);
     s[0] = b[rank_ + 1] - b[rank_];
   }
   return s;
@@ -183,7 +187,7 @@ uint64_t Weights::local_bytes(const std::string& name) const {
 
 int64_t Weights::row_base(const std::string& name) const {
   const auto& ti = info(name);
-  return ti.tp.rfind("rng:", 0) == 0 ? parse_rng(name, ti.tp)[rank_] : 0;
+  return ti.tp.rfind("rng:", 0) == 0 ? parse_rng(name, ti.tp, world_)[rank_] : 0;
 }
 
 // ---- reading ------------------------------------------------------------------------------------------------------
@@ -292,4 +296,4 @@ std::vector<uint8_t> Weights::slice(const std::string& name, std::vector<int64_t
   return out;
 }
 
-}  // namespace hy4
+}  // namespace PLUS_NS

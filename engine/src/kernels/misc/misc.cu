@@ -5,7 +5,7 @@
 #include "kernels/misc/misc.h"
 #include "kernels/misc/p380_pdl.cuh"  // P380 dec_pdl
 
-namespace hy4 {
+namespace PLUS_NS {
 namespace {
 
 constexpr int kT = 256;
@@ -58,19 +58,6 @@ __global__ void k_onehot(float* q, int V, const int* __restrict__ tok) {
   for (int v = blockIdx.x * blockDim.x + threadIdx.x; v < V; v += gridDim.x * blockDim.x)
     r[v] = v == t ? 0.f : -INFINITY;
 }
-__global__ void k_dfly_lists(const int* __restrict__ sel, int nsel, int layer, const int* __restrict__ slot,
-                             const int* __restrict__ anchor, int* list, int ld) {
-  const int b = blockIdx.x / kDflyBlock, j = blockIdx.x % kDflyBlock;
-  const int* s = sel + (size_t(slot[b]) * nsel + layer) * kIdxTop;
-  int* d = list + size_t(blockIdx.x) * ld;
-  for (int i = threadIdx.x; i < ld; i += blockDim.x) {
-    int v = -1;
-    if (i < kIdxTop) v = s[i];
-    else if (i - kIdxTop <= j) v = anchor[b] + (i - kIdxTop);
-    d[i] = v;
-  }
-}
-
 }  // namespace
 
 void silu_mul(const bf16* g, const bf16* u, size_t n, bf16* out, cudaStream_t s) {
@@ -121,14 +108,7 @@ void onehot_rows(float* q, int V, const int* tok, int n, cudaStream_t s) {
   k_onehot<<<dim3(cdiv(V, 4 * kT), n), kT, 0, s>>>(q, V, tok);
   CUDA_CHECK(cudaGetLastError());
 }
-void dfly_lists(const int* sel, int nsel, int layer, const int* slot, const int* anchor, int B, int* list, int ld,
-                cudaStream_t s) {
-  if (B <= 0) return;
-  if (ld < kIdxTop + kDflyBlock) qlog::fail("misc", "dfly_lists: width %d", ld);
-  k_dfly_lists<<<B * kDflyBlock, 256, 0, s>>>(sel, nsel, layer, slot, anchor, list, ld);
-  CUDA_CHECK(cudaGetLastError());
-}
 
-}  // namespace hy4
+}  // namespace PLUS_NS
 
 #include "kernels/misc/p350_l2pf.cuh"
