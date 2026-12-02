@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.1 — 2026-12-02
+- fix: `/health` answered 500 right after the start (the memory guard's per-node free memory was NaN until its first reading, which JSON cannot carry); those values are now `null` until measured
+- fix (start / stop): a rank stopped in the middle of its engine build left the build's lock file (`.work/cache/ext/<module>/lock`), and the next start's build on that node waited for it forever; `./start.sh start` and `./stop.sh` now remove such a lock once the server's container is gone
+
 ## 1.2.0 — 2026-12-02
 - the step on the common frame (core/program, stage, spec, lanes): `engine/src/model/layer.cc` holds an op table per layer kind; the frame runs decode as a program (side streams, the L2 prefetch windows, CUDA graphs in parts), prefill lanes with the sequence-parallel residual, the DFly2 rounds (core/spec) and the drafter's side stream and graphs; Hy4's hand wiring (its forward and lane loops, graph cache, side forks, round loop) is gone. The side-stream patches (P754–P757, P759) are op gates, P201 / P531 the frame's graph cache, P383 its graph cuts, P350 its prefetch windows (`HY4_L2PF` unchanged), P260 / P261 its lanes; the KV cache and prefix checkpoints stay Hy4's; the Engram lookups and their all-reduce stay at the layer's start in decode
 - P758 `kva_side` retired: the q_a ‖ kv_a pair (P1305 at 1–16 rows, P1311 at 17–128) takes every decode row first, so it never ran — one op `attn.qkva`; `HY4_PATCHES` naming it is an unknown-patch error; 84 patches, 79 on (P759 below)
