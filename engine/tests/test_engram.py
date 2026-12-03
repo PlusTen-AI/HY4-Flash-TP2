@@ -31,7 +31,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--model", default="/models/Hy4-flash-EXL3-4bpw")
 a = ap.parse_args()
 E = ext.load("engram", ["src/kernels/engram/engram.cu", "src/kernels/engram/proj.cu", "src/kernels/engram/load.cu",
-                       "src/model/patches.cc"],
+                       "src/model/patches.cc", "src/core/weights.cc"],
              log="/tmp/build-engram.log")
 M = ext.load("ihc", ["src/kernels/ihc/ihc.cu", "src/kernels/ihc/norm.cu", "src/model/patches.cc"],
              log="/tmp/build-ihc.log")  # CPU fmaf

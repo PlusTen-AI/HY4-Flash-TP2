@@ -27,7 +27,7 @@ returns text. Then tell the person the URL, the model name (`tencent/Hy4-flash`)
 2. Which weights: **4.0 bpw** (the default, closest to BF16), **3.5** or **3.0** (smaller, a little further from
    BF16; see the README's weights table). Several can sit side by side: put each in its own folder under one parent
    folder and the 60 GiB Engram file is shared between them by a hardlink.
-3. Whether that checkpoint is already on both machines, and at which path (the same path on both). If not: a folder
+3. Whether that checkpoint is already on both machines, and at which path (the same path on both) — or only on one of them (then `cluster.weights_on`: the other reads its half from it while loading). If not: a folder
    with enough free space on both (138 / 129 / 120 GiB for 4.0 / 3.5 / 3.0, ~60 GiB less when a sibling folder already
    has the Engram file), and whether to download now.
 4. Optional: a port other than 8888, an API key.
@@ -70,6 +70,7 @@ Set the three required values in `serve.local.toml`:
 [cluster]
 worker = "user@worker-host"        # as ssh reaches it from the head
 worker_addr = ["10.0.0.2"]         # the worker's CX7 address from step 2
+# weights_on = "worker"           # only when the weight files are on one machine: "head" / "worker"
 
 [paths]
 weights = "/path/to/Hy4-flash/Hy4-flash-EXL3-4bpw"   # the same path on both machines
@@ -83,7 +84,7 @@ picks the branch of `turboderp/Hy4-flash-exl3` (none = 4.0); `paths.weights` mus
 ```sh
 ./start.sh download 4.0 --dry-run   # nothing fetched or changed: the branch, each node's folder state, the Engram
                                     # file it would hardlink, the draft head
-./start.sh download 4.0             # into paths.weights on the head, then copied to the worker; then the draft head
+./start.sh download 4.0             # into paths.weights on the head (weights_on: on that machine), then copied to the other (weights_on: its small files); then the draft head
 ```
 
 It builds the image first. Expect hours on a slow line; a rerun resumes. It ends with
@@ -111,7 +112,7 @@ One line per item, ending in `[check] ready to start`. What a red line means:
 | `docker <node>` | Docker for this user or the NVIDIA Container Toolkit missing on that machine: report |
 | `GPU <node>` | another GPU process, or under ~100 GiB available: report what holds it; ask before anything is stopped |
 | `ports <node>` | 8888 or the cluster ports are taken: set `[server] port` (or `[cluster] nccl_port` / `link_port`) in `serve.local.toml` |
-| `weights` | missing, or not the same files on both machines: `./start.sh download <bits>` copies the head's to the worker |
+| `weights` | missing, or not the same files on both machines (with `weights_on`: the weight files on that one, the small files on the other): `./start.sh download <bits>` copies the head's to the worker |
 | `server` / `idle CPU` | the server is already running (a note); an idle server above 3% CPU: report it |
 
 `image … built here on the first start` and `… copied from the head on the first start` are notes, not errors.

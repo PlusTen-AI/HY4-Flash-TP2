@@ -4,7 +4,8 @@
 // POSIX_FADV_DONTNEED after each piece. Mode 0 reads straight into pinned host memory mapped for the GPU (vLLM's
 // cpu_offload form); mode 1 into pinned staging pieces copied to cudaMalloc memory; mode 2 the same into
 // cudaMallocManaged memory (preferred location + accessed by this GPU: the engine's form — random row gathers from
-// large cudaMalloc buffers hit GB10's address-translation cliff).
+// large cudaMalloc buffers hit GB10's address-translation cliff). On a node without the checkpoint (cluster.weights_on)
+// the same bytes come over the link from the node with it (core/weights.h weights_read), in the same pieces.
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -17,6 +18,7 @@
 #include <vector>
 
 #include "core/log.h"
+#include "core/weights.h"
 #include "kernels/engram/engram.h"
 
 namespace hy4 {
@@ -58,19 +60,24 @@ EngramTable engram_table_load(const std::string& file, int layer, int rank, int 
     qlog::fail("engram", "table load: layer %d rank %d mode %d", layer, rank, mode);
   EngramTable t;
   t.mode = mode;
-  const int fd = open(file.c_str(), O_RDONLY);
-  if (fd < 0) qlog::fail("engram", "cannot open %s", file.c_str());
+  const bool link = weights_from_link();  // the file is on the other node: its bytes over the link
+  const int fd = link ? -1 : open(file.c_str(), O_RDONLY);
+  if (!link && fd < 0) qlog::fail("engram", "cannot open %s", file.c_str());
+  auto rd = [&](void* dst, size_t n, uint64_t off) {
+    if (link) weights_read(file, dst, n, off);
+    else pread_full(fd, dst, n, off, file);
+  };
   uint64_t hlen = 0;
-  pread_full(fd, &hlen, 8, 0, file);
+  rd(&hlen, 8, 0);
   std::string hdr(hlen, '\0');
-  pread_full(fd, hdr.data(), hlen, 8, file);
+  rd(hdr.data(), hlen, 8);
   const uint64_t data0 = 8 + hlen;
   const std::string p = "model.layers." + std::to_string(layer) + ".engram_layer.multi_head_embedding.embedding.";
   auto small = [&](const char* leaf, const char* dt, void* dst, size_t n) {
     const Ent e = find(hdr, p + leaf);
     if (e.dtype != dt || e.b - e.a != n) qlog::fail("engram", "%s%s: %s %llu B", p.c_str(), leaf, e.dtype.c_str(),
                                                    (unsigned long long)(e.b - e.a));
-    pread_full(fd, dst, n, data0 + e.a, file);
+    rd(dst, n, data0 + e.a);
   };
   uint16_t hb[16 * 96];
   small("layer_multipliers", "I64", t.mult, sizeof t.mult);
@@ -110,7 +117,7 @@ EngramTable engram_table_load(const std::string& file, int layer, int rank, int 
     CUDA_CHECK(cudaMemAdvise(dev, span, cudaMemAdviseSetAccessedBy, loc));
     t.alloc = dev;
   }
-  int dfd = open(file.c_str(), O_RDONLY | O_DIRECT);
+  int dfd = link ? -1 : open(file.c_str(), O_RDONLY | O_DIRECT);
   t.direct = dfd >= 0;
   const int nth = 8;
   const uint64_t npieces = (span + kPiece - 1) / kPiece;
@@ -124,7 +131,12 @@ EngramTable engram_table_load(const std::string& file, int layer, int rank, int 
     for (uint64_t i; (i = next.fetch_add(1)) < npieces;) {
       const uint64_t off = a0 + i * kPiece, n = std::min(kPiece, a1 - off);
       uint8_t* dst = mode == 0 ? host + (off - a0) : stage;
-      for (uint64_t done = 0; done < n;) {
+      if (link) {  // the rows' bytes (the alignment pad past them zero, as past the end of the file below)
+        const uint64_t m = std::min(n, base + len - off);
+        weights_read(file, dst, m, off);
+        std::memset(dst + m, 0, n - m);
+      }
+      for (uint64_t done = link ? n : 0; done < n;) {
         const ssize_t r = pread(rfd, dst + done, n - done, off + done);
         if (r < 0 && direct) {
           refused = true;
@@ -138,7 +150,7 @@ EngramTable engram_table_load(const std::string& file, int layer, int rank, int 
         done += uint64_t(r);
       }
       if (refused) break;
-      if (!direct) posix_fadvise(fd, off, n, POSIX_FADV_DONTNEED);
+      if (!direct && !link) posix_fadvise(fd, off, n, POSIX_FADV_DONTNEED);
       if (mode != 0) CUDA_CHECK(cudaMemcpy(dev + (off - a0), stage, n, cudaMemcpyHostToDevice));
     }
     if (stage) cudaFreeHost(stage);
@@ -160,7 +172,7 @@ EngramTable engram_table_load(const std::string& file, int layer, int rank, int 
   }
   t.load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   if (dfd >= 0) close(dfd);
-  close(fd);
+  if (fd >= 0) close(fd);
   if (mode == 0) {
     uint8_t* d = nullptr;
     CUDA_CHECK(cudaHostGetDevicePointer((void**)&d, host, 0));

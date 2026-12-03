@@ -184,7 +184,7 @@ Prefill by prompt length, from one cold read of a 990K-token prompt (the server'
 - **The whole machine**: no other GPU process and ~100 GiB available on each Spark (`./start.sh check` says). Each
   rank holds ~70 GiB of weights at 4.0 bpw (its half of the Engram tables ~30 of it); the KV pool takes the rest down
   to `memory_free_gib`.
-- **Disk**: the checkpoint (138 / 129 / 120 GiB) at the same path on both, and ~25 GB for the image on each.
+- **Disk**: the checkpoint (138 / 129 / 120 GiB) at the same path on both (or its weight files on one only: `cluster.weights_on`), and ~25 GB for the image on each.
 
 ## Quick start (on the head)
 
@@ -222,7 +222,7 @@ curl http://localhost:8888/v1/chat/completions -H 'Content-Type: application/jso
    GID; the port's other half is found on both nodes and used as a second rail.
 4. **Image**: `hy4-plus:<first 8 of the Dockerfile's sha256>` (NGC PyTorch 26.07), built on the head when missing and
    sent to the worker (`docker save | load`), so both run the very same image. A tensor table is made once per
-   checkpoint; the checkpoint must be the same files on both nodes.
+   checkpoint; the checkpoint must be the same files on both nodes (with `cluster.weights_on`: its weight files on one).
 5. **Launch**: rank 1, then rank 0, as containers `hy4-tp2-plus`. The first start on a machine compiles the engine
    into `<work>/cache`. Loading, the DFly2 drafter, a warm-up of the serving paths and the KV pool take ~1 min.
 6. **Ready**: `/health` answers; the start prints the engine, link and pool lines and the URL.
@@ -271,6 +271,7 @@ defaults and its own settings; put only what differs in `serve.local.toml`
 | `cluster.worker_addr` | the host of `worker` | The worker's address on the CX7 cable; one address is enough (the second rail is found) |
 | `cluster.world` | `2` | Ranks; this model's engine runs on two (the common layer also runs a ring of more nodes) |
 | `paths.weights` | **required** | The checkpoint folder, the same path on both nodes |
+| `cluster.weights_on` | `both` | Where the checkpoint's weight files are: `both` = a copy on each node; `head` / `worker` = on that node only — the other reads its half from it over the CX7 link while loading (`cluster.weights_port`, `29651`; the start takes longer, serving is the same) and keeps only the small files (config, tokenizer, template) |
 | `paths.draft_head` | `<weights>/../Hy4-flash-draft-head-EXL3/…` | The DFly draft head file (missing: drafts read the checkpoint's head) |
 | `server.port`, `server.api_key` | `8888`, empty | HTTP port; with a key, `/v1/*` needs `Authorization: Bearer <key>` (`/health`, `/metrics` stay open) |
 | `server.served_name` | `tencent/Hy4-flash` | The model name in the API |
@@ -364,7 +365,7 @@ Off by default (measured, not faster here, or not lossless together with another
 | `set ... in serve.local.toml` | `cluster.worker` or `paths.weights` is missing |
 | `ssh <worker> failed` | Key login from the head to the worker is needed (`ssh -o BatchMode=yes <worker> true`) |
 | `[link] ... are not on one subnet` | The CX7 addresses of a rail are on different subnets; check the cable and the addresses |
-| `the checkpoint differs between the nodes` | The same files must be at `paths.weights` on both (`./start.sh download <bits>` copies them) |
+| `the checkpoint differs between the nodes` | The same files must be at `paths.weights` on both (with `cluster.weights_on`: the weight files on that node, the small files on the other) (`./start.sh download <bits>` copies them) |
 | `draft head ... not found` | The draft head is missing on a node: `./start.sh download` fetches it; the server runs without it |
 | `rank N stopped — both ranks are down` | See the rank's log in `<work>/results/serve/` |
 | `not ready in 900 s` | Another process holds memory or the GPU; or raise `server.start_timeout` |
