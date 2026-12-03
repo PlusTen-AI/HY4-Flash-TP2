@@ -1,4 +1,4 @@
-// fmt_exl3.cuh — expert GEMM library, format policy EXL3 (trellis, mul1 codebook; kernels/expert/expert.h): the tile
+// fmt_exl3.cuh — expert GEMM library, format policy EXL3 (trellis, mul1 or mcg codebook; kernels/expert/expert.h): the tile
 // loads, the exact decode of a 16×16 tile into mma.m16n8k16 fp16 B fragments, the f16 MMA, and the 128-point
 // Walsh–Hadamard rotation of the activations (prologue: xh = fp16(H128(x · suh) / √128)) and of the outputs (epilogue:
 // H128(y) / √128 · svh). Header-only; the engine's kernels (dense linears, expert regimes) use it. Every product is
@@ -28,6 +28,24 @@
 // state is the window ending at E(p) = (p/2)·(2KA + 1) + (p even ? KA : 2KA + 1) (tail-biting, mod the ring).
 // Lane L's windows end at 4L·(2KA + 1) + e_j, so they start d_j = e_j − KA bits after f_L = 4L·(2KA + 1) + KA − 16
 // and lie in the 3 words from f_L / 32 (K 3.5: 41 bits), gathered by shuffles from the lanes holding them.
+//
+// ---- codebooks (template argument CB, default kMul1 — every mul1 call site keeps its code and bits) ----------------
+// The codebook changes only the value of a 16-bit state, never the bit extraction (exllamav3 v1.4.2 @ 5f3c537, MIT,
+// Copyright (c) 2025 Turboderp: quant/exl3_dq.cuh dq<bits, cb>, quant/codebook.cuh decode_3inst<cb>):
+//   kMul1 (cb 2)  h = 1024 + bytesum(s · 0x83DCD12D) as fp16, v = fp16(h · k_inv + k_bias)   (one fp16 FMA)
+//   kMcg  (cb 1)  x = s · 0xCBAC1FED (mod 2^32); x = (x & 0x8FFF8FFF) ^ 0x3B603B60; v = fp16(lo16(x)) + fp16(hi16(x))
+//                 (one fp16 add, round to nearest: codebook.cuh decode_mcg_product_2 / decode_3inst<1>). The checkpoint's
+//                 `mcg` scalar only marks the codebook (its value is the multiplier, never read).
+// Half-integer K (HalfK, Tile<7>) is mul1 only. Tile<4> = K 2 (16 words a tile), integer K 2 / 3 / 4 take either codebook.
+//
+// ---- expert groups (Grp<K2, CB>: the Inkling expert regimes) ------------------------------------------------------
+// A group = KT k tiles (KT 4 at K 2, else 2) × 2 tiles m (gate | up of one column tile, or down tiles 2j, 2j + 1),
+// packed at load (Grp::pos) so that one 16-byte load a lane carries the warp's words of all 2·KT tiles: a warp request of
+// 512 B (K 2, K 4) / 384 B (K 3: lanes 24–31 load lanes 0–7's words again, same sectors). Lane L's 4 words are
+//   K 2: word L % 16 of tile m = L / 16 at k tiles kk = 0..3        (pos(kk, m, i) = 4·(16 m + i) + kk)
+//   K 3, K 4: word hold(L) of tile m at k tile kk, component 2 kk + m  (pos(kk, m, i) = 4 i + 2 kk + m)
+// and Grp::dec gives tile (kk, m)'s two B fragments from them (the words reach Tile<K2>::dec / lane_frag as from a plain
+// tile: same values).
 #pragma once
 #include <cuda_fp16.h>
 #include <cstdint>
@@ -47,6 +65,22 @@ __device__ __forceinline__ half2 mul1_2(uint32_t s0, uint32_t s1) {
   const uint32_t b = __dp4a(s1 * 0x83DCD12Du, 0x01010101u, 0x6400u);
   return __hfma2(__halves2half2(__ushort_as_half((unsigned short)a), __ushort_as_half((unsigned short)b)),
                  __half2half2(__ushort_as_half(0x1eee)), __half2half2(__ushort_as_half(0xc931)));
+}
+
+// mcg value of two 16-bit states (low half = s0): exllamav3 decode_3inst_2<1>
+__device__ __forceinline__ half2 mcg_2(uint32_t s0, uint32_t s1) {
+  uint32_t x0 = s0 * 0xCBAC1FEDu, x1 = s1 * 0xCBAC1FEDu;
+  asm("lop3.b32 %0, %0, 0x8fff8fff, 0x3b603b60, 0x6a;" : "+r"(x0));
+  asm("lop3.b32 %0, %0, 0x8fff8fff, 0x3b603b60, 0x6a;" : "+r"(x1));
+  const half2 h0 = *reinterpret_cast<const half2*>(&x0), h1 = *reinterpret_cast<const half2*>(&x1);
+  return __hadd2(__lows2half2(h0, h1), __highs2half2(h0, h1));
+}
+enum Cb : int { kMcg = 1, kMul1 = 2 };  // exllamav3's codebook numbers
+template <int CB>
+__device__ __forceinline__ half2 cb_2(uint32_t s0, uint32_t s1) {
+  static_assert(CB == kMul1 || CB == kMcg, "codebook");
+  if constexpr (CB == kMcg) return mcg_2(s0, s1);
+  else return mul1_2(s0, s1);
 }
 
 // 16-bit state of ring position p in one tile (tile = 8K uint32)
@@ -140,7 +174,7 @@ __device__ __forceinline__ uint32_t window16(uint32_t hi, uint32_t mid, uint32_t
   if (d < 64) return __funnelshift_l(lo, mid, d - 32) >> 16;
   return (lo >> (80 - d)) & 0xffffu;
 }
-template <int K>
+template <int K, int CB = kMul1>
 __device__ __forceinline__ void lane_frag(const uint32_t (&w)[lane_words<K>()], int lane, uint32_t (&b0)[2],
                                           uint32_t (&b1)[2]) {
   constexpr int LW = lane_words<K>();
@@ -152,7 +186,7 @@ __device__ __forceinline__ void lane_frag(const uint32_t (&w)[lane_words<K>()], 
   uint32_t s[8];
 #pragma unroll
   for (int j = 0; j < 8; ++j) s[j] = window16(hi, mid, lo, j * K);
-  const half2 v0 = mul1_2(s[0], s[1]), v1 = mul1_2(s[2], s[3]), v2 = mul1_2(s[4], s[5]), v3 = mul1_2(s[6], s[7]);
+  const half2 v0 = cb_2<CB>(s[0], s[1]), v1 = cb_2<CB>(s[2], s[3]), v2 = cb_2<CB>(s[4], s[5]), v3 = cb_2<CB>(s[6], s[7]);
   b0[0] = *reinterpret_cast<const uint32_t*>(&v0);
   b0[1] = *reinterpret_cast<const uint32_t*>(&v1);
   b1[0] = *reinterpret_cast<const uint32_t*>(&v2);
@@ -299,9 +333,10 @@ __device__ __forceinline__ void finish_store(float (&v)[4], int lane, const half
 
 // ---- expert tiles ----
 // K 4 tile: lane L holds word L; its windows span words L−1, L (lane_start<4>: word L−1, offset 20)
+template <int CB = kMul1>
 __device__ __forceinline__ void dec4(uint32_t w, int lane, uint32_t (&b0)[2], uint32_t (&b1)[2]) {
   const uint32_t ww[2] = {__shfl_sync(0xffffffffu, w, (lane + 31) & 31), w};
-  lane_frag<4>(ww, lane, b0, b1);
+  lane_frag<4, CB>(ww, lane, b0, b1);
 }
 template <int KA>
 struct HalfK {
@@ -336,25 +371,26 @@ struct HalfK {
   }
 };
 
-template <int K2>
+template <int K2, int CB = kMul1>
 struct Tile;
-template <>
-struct Tile<8> {  // K 4: lane L holds word L, its windows span words L − 1, L (dec4)
+template <int CB>
+struct Tile<8, CB> {  // K 4: lane L holds word L, its windows span words L − 1, L (dec4)
   static constexpr int kW = 32;
   static constexpr int kG = 4;  // decode kernels: k tiles a lane loads ahead
   __device__ static __forceinline__ int word(int lane) { return lane; }
   __device__ static __forceinline__ void dec(uint32_t w, int lane, uint32_t (&b0)[2], uint32_t (&b1)[2]) {
-    dec4(w, lane, b0, b1);
+    dec4<CB>(w, lane, b0, b1);
   }
 };
-template <>
-struct Tile<7> : HalfK<3> {  // K 3.5: 28 words, lanes 28–31 load words 0–3 again (same sectors) and use the others'
+template <int CB>
+struct Tile<7, CB> : HalfK<3> {  // K 3.5: 28 words, lanes 28–31 load words 0–3 again (same sectors) and use the others'
+  static_assert(CB == kMul1, "half-integer K: mul1 only");
   static constexpr int kG = 8;  // decode kernels: k tiles a lane loads ahead (loads only; layer 5 T = 6: 4 / 6 / 8 →
                                 // 607 / 594 / 577 µs, T = 1 150 µs at all three)
 };
-template <>
-struct Tile<6> {  // K 3 (sc_3.00bpw): 24 words, lanes 24–31 load words 0–7 again (same sectors) and use the others';
-                  // lane L's windows (37 bits from bit 24L + 3 − 16) lie in words w, w + 1 (lane_start<3>)
+template <int CB>
+struct Tile<6, CB> {  // K 3 (sc_3.00bpw): 24 words, lanes 24–31 load words 0–7 again (same sectors) and use the others';
+                      // lane L's windows (37 bits from bit 24L + 3 − 16) lie in words w, w + 1 (lane_start<3>)
   static constexpr int kW = 24;
   static constexpr int kG = 8;  // decode kernels: k tiles a lane loads ahead (as K 3.5)
   __device__ static __forceinline__ int word(int lane) { return lane < kW ? lane : lane - kW; }
@@ -362,10 +398,26 @@ struct Tile<6> {  // K 3 (sc_3.00bpw): 24 words, lanes 24–31 load words 0–7 
     int wd, off;
     lane_start<3>(lane, wd, off);
     const uint32_t ww[2] = {__shfl_sync(0xffffffffu, w, wd), __shfl_sync(0xffffffffu, w, wd + 1 == kW ? 0 : wd + 1)};
-    lane_frag<3>(ww, lane, b0, b1);
+    lane_frag<3, CB>(ww, lane, b0, b1);
   }
 };
 static_assert(lane_words<3>() == 2, "K 3 windows in two words");
+template <int CB>
+struct Tile<4, CB> {  // K 2: 16 words, lanes 16–31 load words 0–15 again (same sectors) and use the others'; lane L's
+                      // windows (30 bits from bit 16L + 2 − 16) lie in words w, w + 1 (lane_start<2>). src0: the lane
+                      // holding word 0 (Grp<4> keeps the two tiles of a pair in lanes 0–15 / 16–31)
+  static constexpr int kW = 16;
+  static constexpr int kG = 8;
+  __device__ static __forceinline__ int word(int lane) { return lane < kW ? lane : lane - kW; }
+  __device__ static __forceinline__ void dec(uint32_t w, int lane, uint32_t (&b0)[2], uint32_t (&b1)[2], int src0 = 0) {
+    int wd, off;
+    lane_start<2>(lane, wd, off);
+    const uint32_t ww[2] = {__shfl_sync(0xffffffffu, w, src0 + wd),
+                            __shfl_sync(0xffffffffu, w, src0 + (wd + 1 == kW ? 0 : wd + 1))};
+    lane_frag<2, CB>(ww, lane, b0, b1);
+  }
+};
+static_assert(lane_words<2>() == 2, "K 2 windows in two words");
 
 // ---- tile pairs, P2712 moe_pair_ld ---------------------------------------------------------------------------------
 // The expert kernels read tiles in pairs: (gate, up) of a column tile from tgu, (2j, 2j + 1) from td — 2 kW words back
@@ -402,5 +454,35 @@ __device__ __forceinline__ void load_tiles(const uint32_t* p, int m0, int lane, 
   if constexpr (NM == 2) Pair<K2, IL>::load(p, lane, w[0], w[1]);
   else w[0] = ldw(p + Pair<K2, IL>::off(m0, lane));
 }
+
+// ---- expert groups (Grp, file header): KT k tiles × 2 tiles, one 16-byte load a lane ---------------------------------
+__device__ __forceinline__ uint4 ldw4(const uint32_t* p) {  // weight stream: read once, no L1 allocation
+  uint4 v;
+  asm volatile("ld.global.nc.L1::no_allocate.v4.b32 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(p));
+  return v;
+}
+template <int K2, int CB = kMcg>
+struct Grp {
+  static_assert(K2 == 4 || K2 == 6 || K2 == 8, "integer K 2 / 3 / 4");
+  using TL = Tile<K2, CB>;
+  static constexpr int KT = K2 == 4 ? 4 : 2;      // k tiles a group
+  static constexpr int kGW = KT * 2 * TL::kW;     // words a group: 128 (K 2, K 4) / 96 (K 3)
+  // word i of tile m at k tile kk → its place in the group
+  __host__ __device__ static constexpr int pos(int kk, int m, int i) {
+    return K2 == 4 ? 4 * (16 * m + i) + kk : 4 * i + 2 * kk + m;
+  }
+  __device__ static __forceinline__ int hold(int lane) { return K2 == 6 ? (lane < 24 ? lane : lane - 24) : lane; }
+  __device__ static __forceinline__ uint4 load(const uint32_t* g, int lane) { return ldw4(g + 4 * hold(lane)); }
+  // tile (kk, m) of the group whose words this lane loaded as v (kk, m constant after unrolling)
+  __device__ static __forceinline__ void dec(const uint4& v, int kk, int m, int lane, uint32_t (&b0)[2],
+                                             uint32_t (&b1)[2]) {
+    const int c = K2 == 4 ? kk : 2 * kk + m;
+    const uint32_t w = c == 0 ? v.x : c == 1 ? v.y : c == 2 ? v.z : v.w;
+    if constexpr (K2 == 4) TL::dec(w, lane, b0, b1, 16 * m);
+    else TL::dec(w, lane, b0, b1);
+  }
+};
 
 }  // namespace PLUS_NS::exl3

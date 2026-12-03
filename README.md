@@ -46,7 +46,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.2.1** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.4.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash) (`1e3e400`) as quantized by
 [`turboderp/Hy4-flash-exl3`](https://huggingface.co/turboderp/Hy4-flash-exl3) (EXL3, three branches: see
 [Weights](#weights)) at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7
