@@ -556,15 +556,15 @@ void Engine::engram_init() {
 
 // ---- P125 kv_pool (accounting) -------------------------------------------------------------------------------------
 namespace {
-double mem_free_local() {  // MemFree (GiB): GB10's CUDA allocations come from free pages only, not the page cache
+double mem_free_local() {  // MemAvailable (GiB): GB10's driver takes page cache back for CUDA memory
   FILE* f = std::fopen("/proc/meminfo", "r");
   if (!f) qlog::fail("kv pool", "cannot read /proc/meminfo");
   char k[64], u[16];
   long v = -1, x;
   while (std::fscanf(f, "%63s %ld %15s", k, &x, u) == 3)
-    if (!std::strcmp(k, "MemFree:")) v = x;
+    if (!std::strcmp(k, "MemAvailable:")) v = x;
   std::fclose(f);
-  if (v < 0) qlog::fail("kv pool", "no MemFree in /proc/meminfo");
+  if (v < 0) qlog::fail("kv pool", "no MemAvailable in /proc/meminfo");
   return v / 1048576.0;
 }
 size_t chunks(size_t b) { return (b + Engine::kChunk - 1) / Engine::kChunk; }
@@ -678,7 +678,7 @@ size_t Engine::kv_pool_init(double reserve_gib, double max_gib) {
   if (max_gib > 0) want = std::min(want, long(max_gib * 1073741824.0 / kChunk));
   const size_t least = kv_need(std::min<long>(c_.ctx, c_.max_rows + c_.logit_rows));
   if (want < long(least))
-    qlog::fail("kv pool", "room for %.2f GiB of caches (MemFree rank0 %.1f, rank1 %.1f GiB, %.1f GiB kept free%s) — not "
+    qlog::fail("kv pool", "room for %.2f GiB of caches (MemAvailable rank0 %.1f, rank1 %.1f GiB, %.1f GiB kept free%s) — not "
                "even one %d-token sequence", want * double(kChunk) / 1073741824.0, f[0], f[1], reserve_gib,
                max_gib > 0 ? ", capped" : "", c_.max_rows + c_.logit_rows);
   kv_total_ = size_t(want);
@@ -690,7 +690,7 @@ size_t Engine::kv_pool_init(double reserve_gib, double max_gib) {
   }
   const double per_tok = 12.0 * (double(kRowB) / 2 + double(kIdxPage) / 512);
   qlog::ok("kv pool", "rank%d · %ld chunks · %.2f GiB · ≈ %.2fM tokens (%.0f B a token a rank; one request ≤ %ld) · "
-           "MemFree rank0 %.2f, rank1 %.2f GiB (%.1f kept free%s)", c_.rank, want, want * double(kChunk) / 1073741824.0,
+           "MemAvailable rank0 %.2f, rank1 %.2f GiB (%.1f kept free%s)", c_.rank, want, want * double(kChunk) / 1073741824.0,
            want * double(kChunk) / per_tok / 1e6, per_tok, lo, f[0], f[1], reserve_gib, max_gib > 0 ? ", capped" : "");
   return size_t(want);
 }

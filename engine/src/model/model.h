@@ -112,14 +112,14 @@ class Engine {
   // length (cudaMemDiscardBatchAsync). The pool counts chunks: a step needs every sequence's positions (+ kKvSlack)
   // covered (KvFull before anything changed when the pool has too few). kv_pool_init (both ranks, after engram_init /
   // dfly_init and a warm-up of the serving paths): every slot reset, then the pool holds the room left = min over both
-  // nodes of MemFree − reserve_gib, at most max_gib (> 0) — the same chunk count on both ranks. Returns it (0: off).
+  // nodes of MemAvailable − reserve_gib, at most max_gib (> 0) — the same chunk count on both ranks. Returns it (0: off).
   size_t kv_pool_init(double reserve_gib, double max_gib);
   bool kv_pool() const { return pool_on_; }
   size_t kv_need(long tokens) const;  // chunks one sequence of `tokens` positions takes (slack included)
   size_t kv_held(int slot) const;
   size_t kv_free() const;
   size_t kv_total() const { return pool_on_ ? kv_total_ : 0; }
-  // both nodes' MemFree in GiB [rank0, rank1] (a collective: every rank calls it in the same order)
+  // both nodes' MemAvailable in GiB [rank0, rank1] (a collective: every rank calls it in the same order)
   std::vector<double> mem_free_gib();
 
   // ---- P146 prefix_ckpt (needs P125) ---------------------------------------------------------------------------------
