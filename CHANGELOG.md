@@ -2,6 +2,12 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.5.0 — 2026-12-04
+- prefill after the first answer: P708 `rdma_replay_seq` (new, on) — the CUDA-graph cache counts the RDMA transport's calls each captured graph holds and adds them at every replay, so the host keeps the transport's call count and the copy-engine path of large all-reduces (P131 `rdma_ce`) stays on after the first decode graph is captured; before, a server's prefill fell back to the SM-kernel all-reduces for the rest of the process once its first answer had decoded. The same bytes and the same sums; measured (TP2, an 8192-row chunk after a capture, at position 0 / 8192): 3034.3 / 3058.2 → 2934.2 / 2961.9 ms, the time before any capture
+- memory: NCCL's 2 channels (1.4.0) now need P076 `rdma_gather` on as well as P001 `rdma_ar` — both on by default here, so unchanged; with P076 off NCCL keeps its default channels (its all-gathers' speed)
+- the common layer from `common-1.4.1` to `common-1.5.1` (P708, the NCCL rule above; new there and not used here: the `kernels/vision` ViT attention, compiled but never called, and the server's media release and `server.max_media_tokens`, read only by a model with images): the same kernels on this engine's paths; with P708 on, off and before any capture, a prompt chunk's logits after a decode graph and the decode row after the timed chunks are bitwise identical
+- image `hy4-plus:d26bb85e` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.4.0 — 2026-12-03
 - memory: NCCL sets up 2 channels instead of its default (up to 64) while P001 `rdma_ar` is on (the default): the all-reduces and the row gathers go over RDMA, and NCCL carries only the start's small gathers and an odd-sized all-gather. About 1.5 GiB a rank less pinned host, device and heap memory (measured with NCCL 2.30 on another engine of the same common layer), which the KV pool takes; the same sums and bytes. A `NCCL_MAX_NCHANNELS` already set wins
 - fix (server): a streamed reply's first chunk (the role chunk) goes out with the first generated token, as vLLM's, not before the prefill — a client that timed the first chunk read a time to first token of about 0 s; `bench_lite.py` read: a reply whose first token the parser hides gets its first token at its end (the bench's rule); `checks/server_check.py`: the model hook ANSWER_FRAME (default 0, as here)

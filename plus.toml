@@ -11,7 +11,7 @@ container = "hy4-tp2-plus"          # the server's container (the development se
 
 # the plus tree only (tools/export.sh; not read by the engine): the common layer's revision this model is exported
 # with — a plus commit or tag; "" = the tree's current common/ (a living engine)
-common = "common-1.4.1"
+common = "common-1.5.1"
 # model files that replace a common file of the same path (each with its reason)
 overrides = [
 ]

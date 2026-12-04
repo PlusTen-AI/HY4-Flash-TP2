@@ -46,7 +46,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.4.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.5.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash) (`1e3e400`) as quantized by
 [`turboderp/Hy4-flash-exl3`](https://huggingface.co/turboderp/Hy4-flash-exl3) (EXL3, three branches: see
 [Weights](#weights)) at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7
@@ -314,7 +314,7 @@ markers are control tokens.
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists 84 numbered patches, one line each, 79 on by
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 85 numbered patches, one line each, 80 on by
 default. The base implementation always stays; a patch adds a variant and has an off switch. A patch that changes
 arithmetic must be bitwise equal to the base (patch_check); the DFly2 ones change only the drafts or how many are
 verified, never the output distribution. Prefill kernels that sum in their own order (P1308, P2025) pass the reference
@@ -327,6 +327,7 @@ model-only 4000s); each renumbered line of patches.def ends with its earlier num
 | 201–383, 530–531 | Step CUDA graphs (cut in parts, more of them cached), verify lengths by cost, prefill lanes and sequence-parallel projections, a paced L2 prefetch under the collectives, decode PDL, up to 16 sequences a step |
 | 670–671, 772–773 | The common layer's grouped linears, small-step linears up to 64 rows and another decode-linear PDL order (Hy4's step does not take these paths) |
 | 672–673 | The common frame's layer-program switches: side ops chained on their stream, a whole op's all-reduce lane by lane |
+| 708 | The RDMA transport's call count kept through CUDA-graph replays: prefill all-reduces keep the copy-engine path after the first decode graph |
 | 751–759 | The drafting graph and its L2 prefetch; decode side streams (attention, shared expert, Engram, router, IndexPool and the SWA ring) |
 | 803 | The DFly2 confidence gate |
 | 900 | Kernel choices by shape from the model's measured table (`engine/src/model/tune_table.h`): among candidates with the same bits, the faster tile, warp count or GEMM path; other shapes keep the rule (Hy4's table is empty: none of its calls takes a family the table covers) |

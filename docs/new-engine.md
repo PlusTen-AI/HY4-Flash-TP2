@@ -138,8 +138,9 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
 - Server exactness test: sampled alone = alone again; greedy alone = all at once = alone again. Sampled at once may
   differ by design when the draft count adapts per round (lone rounds vs rounds of several).
 - The needle at ~1M needs a larger answer cap (~1K tokens): at that length the model may reason in its reply first.
-- README numbers: the boss's bench (lb) on the final tree. `server/bench_lite.py` mirrors its settings — run it
-  before the bench to catch server gaps, and quote it only when no bench ran on the final tree (say which).
+- README numbers: `server/bench_lite.py` on the final tree (the boss's choice; it mirrors the bench's settings). Rows
+  that were not measured are left out, not written as TBD.
+- Versions: an engine for new weights is 1.0.0 at its first GitHub push (`_template` CHANGELOG starts there).
 - Floors and knockouts before building, and no profiler counters in the dev containers: see `docs/ladder.md`
   (repeated lessons).
 - A PDL-launched kernel may start before its predecessor's writes land: it reads a predecessor's output only after
@@ -150,3 +151,14 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
 - Every decision that sizes a collective (draft count, verify rows, a lane split, a skip) is taken from values both
   ranks hold bit-identically (gathered), or on rank 0 and sent — never from a rank-local value, however equal it
   should be.
+- Before any decode MoE work, time the MoE call against a plain read of the same expert bytes (the same unique experts
+  and layout, L2 flushed) and GB10's measured read bandwidth (Inkling 12-04: 237.6 GB/s for 1 GiB; experts at 0.90–0.95
+  of the same-bytes read → no expert-kernel work; the gap at 21 rows was the router's input rotation, fixed by P2607).
+- A gate bar for a tower or any op the reference runs in a different form: the distance the official form (e.g.
+  flash attention's bf16 P) has from the reference, times a margin — not a fixed tolerance picked by hand (Inkling's
+  vision gate failed twice on an ad-hoc 2e-2 before that).
+- A narrow tower split over two ranks (ViT, 1024 wide) is all-reduce bound: partials in fp32 (bf16 partials cost three
+  times flash attention's own error at layer 0), and the all-reduces under the next lanes' GEMMs (Inkling P4402:
+  1 MP 60.1 → 53.0 ms) — the link floor stays above the FLOP floor.
+- Media: the common frame drops an item's payload after its last feed; a model whose feed reads earlier items again
+  (Qwen: every picture's embeddings at the first chunk with image rows) keeps them with `media.release` (Qwen 1.5.0).
