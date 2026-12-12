@@ -1,5 +1,7 @@
 <h1 align="center">Hy4 flash on two DGX Sparks</h1>
 
+> **Retired (2026-12-12): no further updates.** The last release is 1.5.0; this repository stays as it is.
+
 <p align="center">
   <img src="https://img.shields.io/badge/model-Hy4%20flash-ffffff?style=flat-square&labelColor=000000">
   <img src="https://img.shields.io/badge/hardware-2x%20DGX%20Spark%20(GB10)-bbbbbb?style=flat-square&labelColor=000000">
