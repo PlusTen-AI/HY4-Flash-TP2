@@ -79,6 +79,19 @@ the patch was built, proved bitwise, measured, and left off.
   4-MMA chain per 64-k piece summed in fp32: a single full-K tensor-core chain measured 3–8× the error (the
   accumulator truncates). Dead: 64 × 64 warp tiles, warp-specialized variant, sharing one input rotation across
   matrices (each matrix has its own sign vector), a producer + PDL rotation.
+- prefill, 8-bit forms (a lossy model setting, not a patch): weights int8 / e4m3 decoded from the trellis in registers,
+  activations int8 / e4m3 per row and 128-block (scale + zero-point sum) from the fp32 rotation, mma.m16n8k32 (2× the
+  f16 rate), per-block chains folded in fp32 in order: ×1.3–1.6 a call over A16 at 2048–4096 rows. The GEMM stays at
+  ×1.9–2.4 of its 8-bit floor (the per-tile decode is A16's work, now the larger share), and the separate quantization
+  pass (DRAM-bound, ~0.23 ms a 2048 × 8192 call) hides only on SMs a slab leaves free. Dead: 64-column CTA halves as a
+  2-CTA cluster at 2 CTAs an SM (no faster).
+- prefill, 8-bit forms, operand given (`exl3_linear_q8` over rows that `exl3_operand8` or a model kernel fused with
+  x's producer wrote — the same bytes and scales, so the same bits; nothing calls it unless a model patch does): the
+  GEMM alone in one launch. It saves what the slabs did not hide of the operand pass — at in 8192, 4096 rows
+  −187 … −371 µs a call (wqkv K 6 1,901 → 1,713, shared 8192 → 2048 K 5 1,674 → 1,303), 1024 rows −2 … −82 — and the
+  operand row is 17/32 of the bf16 row for whatever moves it between ranks (the producer's own rank writes it once).
+  The rows layout is its own instantiation of the GEMM kernel: as arguments of the one kernel the same call on x
+  moved −6.8 … +3.9 % by shape (the slabs' schedule), so the workspace kernels keep their source.
 
 **MoE experts + routing**
 - decode: launches 6 → 2 (up; down + combine as PDL), plan built in-kernel; then one persistent launch (route +
@@ -176,5 +189,8 @@ Family: ____  Format: ____  Regimes: decode ≤16 | mid 17–128 | prefill >128 
 - Prefill: 128×128 / 64×128 tiles, 3-stage pipeline, group chaining, lanes-friendly (async collectives).
 - Long ctx: no full score buffers; ticketed persistent items; partials in L2 (evict_last).
 - Tests: per regime vs base bitwise, poisoned intermediates, chunk / batch invariance, cold-repeat determinism.
+- Before the first GPU start of a new or changed kernel: tools/sass_check.sh lists the kernels with an LDL.LU reload —
+  on sm_121a one such kernel (a spilled MMA operand reloaded inside its K loop) died with Xid 13, others run: look at
+  the new ones; make test variants separate compile-time instances.
 - Skip known dead ends (above) unless the floor says otherwise. Report ms before → after, per regime.
 ```

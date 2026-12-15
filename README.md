@@ -46,7 +46,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.5.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.6.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash) (`1e3e400`) as quantized by
 [`turboderp/Hy4-flash-exl3`](https://huggingface.co/turboderp/Hy4-flash-exl3) (EXL3, three branches: see
 [Weights](#weights)) at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7
@@ -281,7 +281,7 @@ defaults and its own settings; put only what differs in `serve.local.toml`
 | `server.checkpoints`, `server.checkpoint_every` | `128`, `8192` | Prefix checkpoints all slots share, and how often a prefill takes one |
 | `decode.draft` (was `decode.dfly`), `decode.gate` | `true`, `0.25` | DFly2 (`false`: plain decoding, the drafter not loaded); verify a draft while the drafter's confidence product is ≥ the gate |
 | `decode.copy`, `copy_rows`, `copy_match` | `true`, `64`, `8` | Copy drafts for a request decoding alone |
-| `thinking.budget_low` / `_medium` / `_high` | `2048`, `8192`, `0` | Thinking-token budget per effort level (0 = none); a request's `thinking_budget` wins |
+| `thinking.budget_low` / `_medium` / `_high` | `0`, `0`, `0` | Thinking-token budget per effort level (0 = none); a request's `thinking_budget` wins |
 | `thinking.loop_guard` | `true` | Close a looping thinking (a ≤ 8-token pattern over the last 256) once per reply |
 | `[patches]` | `patches.def` | Engine patches by name, `true` / `false` (also `HY4_PATCHES="+name,-name"`) |
 
@@ -294,18 +294,18 @@ position). Errors and limits are shaped like vLLM's. A request that sends no sam
 
 **Thinking.** On by default; the reasoning comes back as `reasoning_content` (and `reasoning`). Turn it off with
 `reasoning_effort: "none"` or `chat_template_kwargs: {"enable_thinking": false}`. Hy4's template has one thinking
-level (high) and no_think; the other names map to it with a thinking budget:
+level (high) and no_think; the other names map to high:
 
 ```
 ┌───────────────────────────────────────────────────────────────┬──────────────────────────┐
 │ reasoning_effort                                              │                      Hy4 │
 ├───────────────────────────────────────────────────────────────┼──────────────────────────┤
 │ none (or enable_thinking false)                               │             thinking off │
-│ minimal, low                                                  │       high, budget 2,048 │
-│ medium                                                        │       high, budget 8,192 │
-│ high, xhigh, max, or not sent                                 │                     high │
+│ minimal, low, medium, high, xhigh, max, or not sent           │                     high │
 └───────────────────────────────────────────────────────────────┴──────────────────────────┘
 ```
+
+No thinking budget by default; a budget (setting or request) closes the thinking when reached and the model answers.
 
 **Tool calls** are parsed from Hy4's own tool-call format by token id and returned as OpenAI `tool_calls`
 (`tool_choice` auto / required / named / none, streamed deltas); argument values are typed as vLLM's Hy4 tool parser
@@ -314,7 +314,7 @@ markers are control tokens.
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists 85 numbered patches, one line each, 80 on by
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 86 numbered patches, one line each, 80 on by
 default. The base implementation always stays; a patch adds a variant and has an off switch. A patch that changes
 arithmetic must be bitwise equal to the base (patch_check); the DFly2 ones change only the drafts or how many are
 verified, never the output distribution. Prefill kernels that sum in their own order (P1308, P2025) pass the reference
@@ -323,11 +323,11 @@ model-only 4000s); each renumbered line of patches.def ends with its earlier num
 
 | Patches | What they do |
 | --- | --- |
-| 1–168 | The common layer: two-rail RDMA all-reduce, all-gathers, the small-call path and copy-engine staging, prefill GEMM tiles, a lossless 12-bit copy of bf16 weights, small-step linears, block verification, prefill in lanes, the KV pool, prefix checkpoints, copy drafts |
-| 201–383, 530–531 | Step CUDA graphs (cut in parts, more of them cached), verify lengths by cost, prefill lanes and sequence-parallel projections, a paced L2 prefetch under the collectives, decode PDL, up to 16 sequences a step |
+| 1–168 | The common layer: two-rail RDMA all-reduce, all-gathers, the small-call path, a one-kernel path for 1–2 MiB calls and copy-engine staging, prefill GEMM tiles, a lossless 12-bit copy of bf16 weights, small-step linears, block verification, prefill in lanes, the KV pool, prefix checkpoints, copy drafts |
+| 201–383, 530–531 | Step CUDA graphs (cut in parts, more of them cached), prefill lanes and sequence-parallel projections, a paced L2 prefetch under the collectives, decode PDL, up to 16 sequences a step |
 | 670–671, 772–773 | The common layer's grouped linears, small-step linears up to 64 rows and another decode-linear PDL order (Hy4's step does not take these paths) |
 | 672–673 | The common frame's layer-program switches: side ops chained on their stream, a whole op's all-reduce lane by lane |
-| 708 | The RDMA transport's call count kept through CUDA-graph replays: prefill all-reduces keep the copy-engine path after the first decode graph |
+| 708–709 | The RDMA transport's call count kept through CUDA-graph replays: prefill all-reduces keep the copy-engine path after the first decode graph; the ring's bulk collectives (more than two nodes only) |
 | 751–759 | The drafting graph and its L2 prefetch; decode side streams (attention, shared expert, Engram, router, IndexPool and the SWA ring) |
 | 803 | The DFly2 confidence gate |
 | 900 | Kernel choices by shape from the model's measured table (`engine/src/model/tune_table.h`): among candidates with the same bits, the faster tile, warp count or GEMM path; other shapes keep the rule (Hy4's table is empty: none of its calls takes a family the table covers) |
@@ -339,7 +339,8 @@ model-only 4000s); each renumbered line of patches.def ends with its earlier num
 | 2800 | The Engram projection in 128×128 tiles |
 | 3201–3207 | DFly2: drawn drafts, the K4 draft head, drafting on a side stream, draft rows in place, argmax keys, the embedding half before the step |
 
-Off by default (measured, not faster here, or not lossless together with another): 230, 772, 2023.
+Off by default (measured, not faster here; not measured here; or a path this engine does not take): 133, 709, 759, 772,
+773, 2023.
 
 ## Layout
 

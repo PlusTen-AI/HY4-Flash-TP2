@@ -325,7 +325,7 @@ __device__ __forceinline__ void dn_unit(const Args& A, int j, int t0, int lane, 
   if (p410::ticket(&A.c->it[j], lane) == 6 + 12 - 1 && lane == 0) A.c->it[j] = 0u;
 }
 
-// p410::k_dq<K2, true, 2> on the quad units
+// p410::k_dq<K2, true> on the quad units
 template <int K2>
 __global__ void __launch_bounds__(p410::kThreads, p410::kMinB) k_dq(const Args A) {
   constexpr unsigned kGU = kNtGU, kD = kNtD / 2;  // units an item

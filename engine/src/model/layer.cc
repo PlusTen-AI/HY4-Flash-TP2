@@ -40,6 +40,16 @@ POp side(POp o, int stream, patch::Id gate) {
   o.side = true, o.stream = stream, o.gate = gate;
   return o;
 }
+// all-gather of a flat block of `bytes` a rank (as rows of ≤ 1 MiB), asynchronous: its ticket — the DSA candidates' and
+// partials' gathers below. Hy4's own copy of core/lanes' ag_flat_async (Hy4 was its one user; it leaves the common
+// frame), the same piece and call: the same bytes
+int flat_gather_async(Comm& c, const void* send, void* recv, size_t bytes, cudaStream_t s) {
+  size_t w = bytes;
+  int m = 1;
+  while (w > (size_t(1) << 20) && w % 32 == 0) w /= 2, m *= 2;
+  const AgPiece q{send, recv, (long long)w, (long long)w, 0, (long long)bytes, int(w)};
+  return c.all_gather_rows_async(&q, 1, m, s);
+}
 }  // namespace
 
 void Engine::build_program() {
@@ -336,7 +346,7 @@ void Engine::build_program() {
       o.coll.kind = PColl::kCustom, o.coll.reads = {b.CAND}, o.coll.writes = {b.CAND2}, o.coll.window = 2;
       o.coll.custom = [this](const PCtx& c, PComm&, bool async) {
         IdxCand *s = cand_ + size_t(c.r0) * kIdxList, *r = cand2_ + size_t(2) * c.r0 * kIdxList;
-        if (async) return ag_flat_async(*comm_, s, r, size_t(c.n) * kIdxList * sizeof(IdxCand), c.s);
+        if (async) return flat_gather_async(*comm_, s, r, size_t(c.n) * kIdxList * sizeof(IdxCand), c.s);
         comm_->all_gather_f32(reinterpret_cast<float*>(s), reinterpret_cast<float*>(r), size_t(c.n) * kIdxList * 2, c.s);
         return -1;
       };
@@ -371,7 +381,7 @@ void Engine::build_program() {
       o.coll.custom = [this](const PCtx& c, PComm&, bool async) {
         const float* s = part_ + size_t(2) * c.r0 * kAttnSlab + size_t(1 - c.rank) * c.n * kAttnSlab;
         float* r = recv_ + size_t(2) * c.r0 * kAttnSlab;
-        if (async) return ag_flat_async(*comm_, s, r, size_t(c.n) * kAttnSlab * 4, c.s);
+        if (async) return flat_gather_async(*comm_, s, r, size_t(c.n) * kAttnSlab * 4, c.s);
         comm_->all_gather_f32(s, r, size_t(c.n) * kAttnSlab, c.s);
         return -1;
       };

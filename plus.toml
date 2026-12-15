@@ -10,13 +10,22 @@ image = "hy4-plus"                  # image name: hy4-plus:dev (development), :<
 container = "hy4-tp2-plus"          # the server's container (the development server: hy4-tp2-plus-dev)
 
 # the plus tree only (tools/export.sh; not read by the engine): the common layer's revision this model is exported
-# with — a plus commit or tag; "" = the tree's current common/ (a living engine)
-common = "common-1.5.1"
-# model files that replace a common file of the same path (each with its reason)
+# with: "" = the tree's current common/ (every engine — common is a library); a plus tag only for a stopped engine.
+# HY4 left common-1.5.1 on 12-14 (the boss's order): out of ops, but on the current common like the others
+common = ""
+# the plus tree only (tools/release.sh): the public GitHub repo and the ops folder's name
+repo = "PlusTen-AI/HY4-Flash-TP2"
+folder = "HY4-Flash-Plus"
+# model files that replace a common file of the same path — each one a reason
 overrides = [
+  # HY4's own large-M EXL3 kernel (included by its kernels/exl3/exl3.cu: namespace hy4, Exl3Mat). The common EXL3
+  # dense library was taken from HY4's kernels/exl3 with a copy of this file; that library is omitted below (HY4 runs
+  # its own kernels), so nothing of common includes the common copy here
+  "engine/src/kernels/exl3/exl3_tiled.cuh",
 ]
 # common files this engine's repo does not have (tools/export.sh leaves them out): the tests of the kernel libraries
-# it does not build (gemm, mhc, delta; their headers stay — common/engine/src/kernels)
+# it does not build (gemm, mhc, delta; their headers stay — common/engine/src/kernels), and the common EXL3 dense
+# library with its test binding (HY4 runs its own kernels/exl3, the library's source)
 omit = [
   "engine/tests/bind/gemmlib.cpp",
   "engine/tests/bind/gemmlib_inst.cu",
@@ -25,4 +34,19 @@ omit = [
   "engine/tests/test_delta.py",
   "engine/tests/test_gemmlib.py",
   "engine/tests/test_mhc.py",
+  "engine/src/kernels/exl3/exl3_dense.h",
+  "engine/src/kernels/exl3/exl3_impl.cuh",
+  "engine/src/kernels/exl3/p1304_pf.cuh",
+  "engine/src/kernels/exl3/p1305_pair.cuh",
+  "engine/src/kernels/exl3/p1307_w2.cuh",
+  "engine/src/kernels/exl3/p1308_pf2.cuh",
+  "engine/src/kernels/exl3/p1309_mid.cuh",
+  "engine/src/kernels/exl3/p1310_fr.cuh",
+  "engine/src/kernels/exl3/p1312_tk.cuh",
+  "engine/src/kernels/exl3/p1313_dk.cuh",
+  "engine/src/kernels/exl3/p1314_pf3.cuh",
+  "engine/src/kernels/exl3/q8_pf.cuh",
+  "engine/tests/bind/exl3d.cpp",
+  "engine/tests/bind/exl3d_k.cu",
+  "engine/tests/test_exl3d.py",
 ]

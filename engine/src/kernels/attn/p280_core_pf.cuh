@@ -14,11 +14,6 @@
 //  - tile loads by group 1 (cp.async, rows past the tile zero-filled as the base), completion on an mbarrier
 //  - a tile of ≤ 16 keys skips the QK MMAs of keys 16…31 (padding: their scores are never read)
 #pragma once
-#ifdef P280_PROF
-#define PT(v) { long long _t = clock64(); v += _t - T0; T0 = _t; }
-#else
-#define PT(v)
-#endif
 
 namespace p280 {
 
@@ -127,14 +122,7 @@ __global__ void __launch_bounds__(kT, 1) k_core_pf(CoreP P) {
   const int bt = 1 + grp, bo = 2 - grp, bg = 3 + grp;  // my turn, the other group's turn, my group
   if (cc < nch && grp == 1) bar_arrive(1, 256);        // G0 starts
 
-#ifdef P280_PROF
-  long long T0 = clock64(), t1 = 0, t2 = 0, t3 = 0, t4 = 0, t5 = 0, t6 = 0, t7 = 0, t8 = 0, t9 = 0;
-  int ntile = 0;
-#endif
   for (int ti = 0; cc < nch; ti++) {
-#ifdef P280_PROF
-    ntile++;
-#endif
     const int buf = ti & 1, n = min(kKT, S.cs[cc + 1] - off);
     const bool lastt = off + kKT >= S.cs[cc + 1];
     int ncc = cc, noff = off + kKT;
@@ -149,11 +137,8 @@ __global__ void __launch_bounds__(kT, 1) k_core_pf(CoreP P) {
       if (ti > 0) bar_sync(bg, 128);
       issue(noff, min(kKT, S.cs[ncc + 1] - noff), buf ^ 1);
     }
-    PT(t1)
     bar_sync(bt, 256);  // my turn
-    PT(t2)
     mb_wait(&S.full[buf], (ti >> 1) & 1);
-    PT(t3)
     {  // Sᵀ partials (k-half kh) of keys 0…31 (two m16 tiles) × heads 8nt …
       float acc[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
       if (n > 16) {
@@ -181,10 +166,8 @@ __global__ void __launch_bounds__(kT, 1) k_core_pf(CoreP P) {
         S.s[grp][kh][hh][key + 8] = acc[mt][2], S.s[grp][kh][hh + 1][key + 8] = acc[mt][3];
       }
     }
-    PT(t4)
     bar_arrive(bo, 256);  // the other group's turn
     bar_sync(bg, 128);    // the group's scores complete
-    PT(t5)
     {  // softmax of head sh over the tile (the base's operations; sums in the base's butterfly order)
       float sc[4], p[4];
 #pragma unroll
@@ -216,9 +199,7 @@ __global__ void __launch_bounds__(kT, 1) k_core_pf(CoreP P) {
         m = -INFINITY, l = 0.f;
       }
     }
-    PT(t6)
     bar_sync(bt, 256);  // my turn again (and the group's P complete)
-    PT(t7)
     {  // o = o·f + P·V: warp → dims 128·wg …, the group's 16 heads
       const float f0 = S.f[grp][g], f1 = S.f[grp][g + 8];
 #pragma unroll
@@ -241,7 +222,6 @@ __global__ void __launch_bounds__(kT, 1) k_core_pf(CoreP P) {
             if (XP) mma_bf16(o[j], pq[ks][0], pq[ks][1], pq[ks][2], pq[ks][3], b0, b1);
           }
     }
-    PT(t8)
     if (!(grp == 1 && ncc >= nch)) bar_arrive(bo, 256);  // the other group's turn (G1's last one has no taker)
     if (lastt) {  // fold_o per head (mode 1 for the first chunk, else 0)
       const Fold f0 = {S.fa[grp][g], S.fb[grp][g], S.fm[grp][g]}, f1 = {S.fa[grp][g + 8], S.fb[grp][g + 8], S.fm[grp][g + 8]};
@@ -252,14 +232,8 @@ __global__ void __launch_bounds__(kT, 1) k_core_pf(CoreP P) {
         o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
       }
     }
-    PT(t9)
     cc = ncc, off = noff;
   }
-#ifdef P280_PROF
-  if (blockIdx.x == 2001 && lane == 0)
-    printf("p280v3 warp %d tiles %d clk/tile: issue %lld turn1 %lld full %lld qk %lld gsync %lld smax %lld turn2 %lld pv %lld fold %lld\n",
-           warp, ntile, t1 / ntile, t2 / ntile, t3 / ntile, t4 / ntile, t5 / ntile, t6 / ntile, t7 / ntile, t8 / ntile, t9 / ntile);
-#endif
 
   bar_sync(bg, 128);  // the group's last fold factors read
   if (sl == 0) {

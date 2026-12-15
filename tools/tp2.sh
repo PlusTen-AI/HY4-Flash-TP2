@@ -5,6 +5,7 @@
 # server/settings.py probe, nothing stored). "--rank R --head-ip <A's CX7 address>" is appended (XX_TP2_HEAD_ENV=1:
 # "--rank R" and the address as XX_HEAD_IP). Rank 0's output
 # streams here; both ranks' logs → <work>/results/runs/tp2-<name>-<time>/ on A. Containers are removed at the end.
+# Exit 0 only when both ranks' commands exited 0 (else 1).
 set -uo pipefail
 # one TP2 run at a time from this Mac (parallel agents, private copies included): two engines on A would not fit in
 # its memory, and A is the site's hub — every run waits here for the previous one (lockf removes the file afterwards)
@@ -22,9 +23,7 @@ if [ -n "$TREE" ]; then
   D=$WORK/dev/$TREE; SRC=/work/dev/$TREE/src
 fi
 copy_tree() {
-  X=(--exclude .git --exclude .claude --exclude .venv --exclude '__pycache__' --exclude .DS_Store --exclude /ref
-     --exclude /results --exclude /.work --exclude build --exclude CLAUDE.md --exclude tools/site.local.sh)
-  on A "mkdir -p $D/src $D/ext" && hsync -a --delete "${X[@]}" ./ "$HEAD:$D/src/" || bad tp2 "copy to $HN failed"
+  on A "mkdir -p $D/src $D/ext" && hsync -a --delete "${SYNC_X[@]}" ./ "$HEAD:$D/src/" || bad tp2 "copy to $HN failed"
   on A "ssh -n -o BatchMode=yes $WORKER 'mkdir -p $D/src $D/ext' && rsync -a --delete -e 'ssh -o BatchMode=yes' $D/src/ $WORKER:$D/src/" \
     || bad tp2 "copy ${HN}→$WN failed"
 }
@@ -103,11 +102,32 @@ trap 'for x in A B; do on $x "docker rm -f $C" >/dev/null 2>&1; done; exit 130' 
 [ "$(penv TP2_HEAD_ENV)" = 1 ] && { harg=""; pass="$pass -e ${N_ENV}_HEAD_IP=$head_ip"; }
 on B "docker rm -f $C >/dev/null 2>&1; docker run -d --name $C $common $(envs "$W") $pass $N_IMAGE:dev $cmd --rank 1 $harg >/dev/null" \
   || bad tp2 "rank 1 did not start"
-on A "mkdir -p $RUN; docker rm -f $C >/dev/null 2>&1; docker run --name $C $common $(envs "$H") $pass $N_IMAGE:dev $cmd --rank 0 $harg 2>&1 | tee $RUN/rank0.log"
+# rank 1 exiting non-zero (or its container gone) stops rank 0, which would otherwise wait in a collective for a peer
+# that is no longer there — holding the pair (checked every 5 s while rank 0 runs)
+watch_r1() {
+  local st
+  while sleep 5; do
+    st=$(on B "docker inspect -f '{{.State.Running}} {{.State.ExitCode}}' $C 2>/dev/null") || st=gone
+    case $st in
+      "true "*) ;;
+      "false 0") return ;;
+      *) warn tp2 "rank 1 ${st:-gone} — stopping rank 0"; on A "docker stop -t 5 $C >/dev/null 2>&1"; return ;;
+    esac
+  done
+}
+watch_r1 & wp=$!
+trap 'kill $wp 2>/dev/null; for x in A B; do on $x "docker rm -f $C" >/dev/null 2>&1; done; exit 130' INT TERM
+on A "set -o pipefail; mkdir -p $RUN; docker rm -f $C >/dev/null 2>&1; docker run --name $C $common $(envs "$H") $pass $N_IMAGE:dev $cmd --rank 0 $harg 2>&1 | tee $RUN/rank0.log"
 rc=$?
+kill $wp 2>/dev/null; wait $wp 2>/dev/null
+# the ranks' exit codes from their containers (rank 0's pipe status is tee's on a shell without pipefail)
+r0=$(on A "docker inspect -f {{.State.ExitCode}} $C 2>/dev/null")
 R1=/tmp/.${N_STEM}_r1.$$
 on B "docker wait $C >/dev/null 2>&1; docker logs $C" > $R1 2>&1; on A "cat > $RUN/rank1.log" < $R1; rm -f $R1
 r1=$(on B "docker inspect -f {{.State.ExitCode}} $C 2>/dev/null")
 on A "docker rm -f $C >/dev/null 2>&1"; on B "docker rm -f $C >/dev/null 2>&1"
 [ "${r1:-1}" = 0 ] || warn tp2 "rank 1 exit ${r1:-?} · log $RUN/rank1.log"
+[ "${r0:-$rc}" = 0 ] && [ "$rc" = 0 ] || warn tp2 "rank 0 exit ${r0:-?} (pipe $rc) · log $RUN/rank0.log"
 t tp2 "logs $RUN"
+# the run's exit code: 0 only when both ranks exited 0
+[ "${r0:-$rc}" = 0 ] && [ "$rc" = 0 ] && [ "${r1:-1}" = 0 ] || exit 1

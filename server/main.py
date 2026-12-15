@@ -16,6 +16,7 @@ engine (RDMA proxy and QPs, NCCL) and exits. A second signal leaves at once. A s
 If another rank goes away, a watcher thread fails the running requests (503 / an error event) and leaves at once."""
 import os
 import argparse
+import contextlib
 import glob
 import hashlib
 import json
@@ -51,6 +52,16 @@ sv, cl, dc = S["server"], S["cluster"], S["decode"]
 # model lets it be set (MODEL: its serve.model.toml's [decode] drafts, within server/model.py DRAFTS_RANGE). Every slot
 # verifies up to drafts + 1 rows a round, so the engine keeps logits for slots × (drafts + 1) rows; plain decoding: one
 # row a slot
+# server.prefill_8bit: the 8-bit prompt-chunk forms this model's engine has (MODEL: server/model.py PREFILL_8BIT; none
+# by default) — handed to init in cfg.extra["prefill_8bit"]
+P8 = str(sv.get("prefill_8bit", "off"))
+if P8 != "off" and P8 not in getattr(model, "PREFILL_8BIT", ()):
+    qlog.fail("serve", f'server.prefill_8bit "{P8}": this model has '
+                       f'{", ".join(getattr(model, "PREFILL_8BIT", ())) or "no 8-bit prompt chunks"} ("off" = none)')
+# server.prefill_attn_fp8: FP8 prompt attention, where the model's engine has it (MODEL: PREFILL_ATTN_FP8; False by default)
+PA8 = bool(sv.get("prefill_attn_fp8", False))
+if PA8 and not getattr(model, "PREFILL_ATTN_FP8", False):
+    qlog.fail("serve", "server.prefill_attn_fp8: this model's engine has no FP8 prompt attention (set it false)")
 ND = dc.get("drafts", model.DRAFTS)
 lo, hi = getattr(model, "DRAFTS_RANGE", (model.DRAFTS, model.DRAFTS))
 if dc["draft"] and not lo <= ND <= hi:
@@ -64,6 +75,15 @@ if COPY and not 2 <= dc["copy_rows"] <= VROWS:
     qlog.fail("serve", f"decode.copy_rows must be 2 … {VROWS} (the engine's verify rows of one sequence), got "
                        f"{dc['copy_rows']}")
 LOGIT_ROWS = max(sv["slots"] * (BLOCK + 1), dc["copy_rows"] if COPY else 0)
+# MODEL (server/model.py, optional): STEP_ROWS — the most rows the engine's verify step takes over all its sequences
+# (e.g. a decode-kind kernel's cap); the logit rows (slots × (drafts + 1), copy_rows) must fit (none: not checked here)
+STEP_ROWS = getattr(model, "STEP_ROWS", None)
+if STEP_ROWS and LOGIT_ROWS > STEP_ROWS:
+    qlog.fail("serve", f"server.slots {sv['slots']} × (drafts {BLOCK} + 1)" + (f" / decode.copy_rows {dc['copy_rows']}"
+              if COPY else "") + f" = {LOGIT_ROWS} rows a verify step; this engine's verify step takes at most "
+              f"{STEP_ROWS} (server/model.py STEP_ROWS) — at most {STEP_ROWS // (BLOCK + 1)} slots")
+# decode.copy_shared: copy drafts in shared rounds too — the engine's optional spec_round_copy (checked after init)
+COPY_SHARED = COPY and bool(dc.get("copy_shared", False))
 # init's cfg.draft (every rank): the drafter an engine declares at init (decode.draft with a drafter: MODEL:
 # model.DRAFTER and its drafts a round) — None, so a server without draft rounds holds no drafter
 DRAFT = {"kind": model.DRAFTER, "n": BLOCK} if BLOCK else None
@@ -85,6 +105,10 @@ if not 1 <= sv["context"] <= MAX_CONTEXT:
 if sv["max_media_tokens"] < 0:
     qlog.fail("serve", f"server.max_media_tokens {sv['max_media_tokens']}: 0 (the model's own) or a token count")
 MEDIA_TOKENS = sv["max_media_tokens"] or int(getattr(model, "MAX_MEDIA_TOKENS", 0) or 0)
+# server.fetch_urls: http(s) media URLs fetched (public addresses only) or data: URLs only — mediaurl.py, which a
+# model's server/media.py fetches through
+import mediaurl  # noqa: E402
+mediaurl.URLS = bool(sv["fetch_urls"])
 # P125 kv_pool (patches.kv_pool; the engine reads the same switch from XX_PATCHES, set from [patches] by the launcher)
 KV_POOL = S["patches"].get("kv_pool", settings.patch_names(ROOT).get("kv_pool", False))
 for x in os.environ.get(names.env("PATCHES"), "").split(","):
@@ -135,14 +159,44 @@ if a.rank == 0:
                  (f" · {rails} rail{'s' if rails > 1 else ''}" if rails else "")])
 
 
+@contextlib.contextmanager
+def fds_to(path):
+    """fd 1 and 2 into path for a while: ninja and nvcc write to fd 1 themselves (redirect_stdout does not reach them)."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    keep = os.dup(1), os.dup(2)
+    with open(path, "a") as f:
+        os.dup2(f.fileno(), 1)
+        os.dup2(f.fileno(), 2)
+    try:
+        yield
+    finally:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.dup2(keep[0], 1)
+        os.dup2(keep[1], 2)
+        os.close(keep[0])
+        os.close(keep[1])
+
+
 def load_engine(rank):
-    """The engine module: built here on the first start (or after its sources change), cached in /work/cache/ext."""
+    """The engine module: built here on the first start (or after its sources change), cached in /work/cache/ext.
+    The compiler's lines go to the build log only; a failed build shows its first error lines."""
     import ext
     why = ext.stale("engine", ext.engine_sources())
     if why and rank == 0:
         qlog.info("build", f"engine · compiling ({why}, a few minutes) · log {LOG_HOST}/build0.log")
     t0 = time.time()
-    m = ext.load("engine", ext.engine_sources(), log=f"{LOG}/build{rank}.log", ldflags=ext.ENGINE_LDFLAGS)
+    log = f"{LOG}/build{rank}.log"
+    try:
+        with fds_to(log):
+            m = ext.load("engine", ext.engine_sources(), log=log, ldflags=ext.ENGINE_LDFLAGS)
+    except Exception as e:
+        with open(log, errors="replace") as f:
+            errs = [x.rstrip() for x in f if "error" in x.lower() and "warning" not in x.lower()]
+        for x in errs[:8]:
+            qlog.error("build", x[:200])
+        qlog.fail("build", f"engine · rank {rank} · build failed ({type(e).__name__}) · {LOG_HOST}/build{rank}.log")
     if why and rank == 0:
         qlog.ok("build", f"engine · built · {time.time() - t0:.0f} s")
     return m
@@ -169,7 +223,7 @@ def init_engine(eng, rank):
     """iface 1 init (D: every rank with its own rank) → the engine's facts, checked against this server's interface."""
     cfg = iface.cfg(a.model, a.table, rank, WORLD, head, cl["nccl_port"], sv["slots"], sv["context"],
                     max(sv["chunk"], LOGIT_ROWS), LOGIT_ROWS, KV_POOL, DRAFT, os.environ.get(names.env("LINKS"), ""),
-                    model.init_extra(S))
+                    {**model.init_extra(S), "prefill_8bit": P8, "prefill_attn_fp8": PA8})
     facts = eng.init(cfg)
     try:
         iface.check_facts(facts, WORLD)
@@ -254,7 +308,7 @@ link.hello(socks, 0, digest())
 link.watch(socks, closing, peer_gone)
 
 from chat import Chat  # noqa: E402
-from scheduler import Scheduler, VerifyCost  # noqa: E402
+from scheduler import Scheduler  # noqa: E402
 
 eng = load_engine(0)
 facts = init_engine(eng, 0)
@@ -269,32 +323,49 @@ if BLOCK:
     t0 = time.time()
     m.draft_init(model.DRAFTER, model.draft_args(S))  # the drafter on every rank
     vl = (model.verify_note(S) if hasattr(model, "verify_note")  # MODEL: the drafter's own verify rule, in words
-          else "verify lengths by cost (P230)" if settings.patch_on(eng, "verify_cost") else "every one verified")
+          else "every one verified")
     qlog.ok("engine", f"drafter · {BLOCK} drafts a round, {vl} · {time.time() - t0:.0f} s")
 from kvguard import KvGuard  # noqa: E402
+if COPY_SHARED and not hasattr(eng, "spec_round_copy"):
+    qlog.warn("serve", "decode.copy_shared: this engine has no spec_round_copy — copies stay in rounds of one request")
+if sv["checkpoint_inside"] and not hasattr(eng, "fill_ckpt"):
+    qlog.warn("serve", "server.checkpoint_inside: this engine has no fill_ckpt — a planned checkpoint ends the fill")
 # P125: last thing before serving (after draft_init when the server drafts): every rank runs the serving paths once
 # (with draft rounds: logit_rows = slots × (block + 1) ≥ 2 · slots), so their lazy allocations are taken, then the pool
 # takes the room left (the same chunk count on all)
 if KV_POOL:  # (the binding's kv_pool_init(reserve_gib, max_gib, warm); positional: the link forwards no keywords)
     m.kv_pool_init(float(sv["memory_free_gib"]), float(sv["kv_pool_gib"]), True)
-kv = KvGuard(eng, sv["context"], sv["output_reserve"], float(sv["memory_floor_gib"]), WORLD, MEM_FIELD)
+kv = KvGuard(eng, sv["context"], sv["output_reserve"], float(sv["memory_floor_gib"]), WORLD, MEM_FIELD,
+             float(sv["memory_wait_seconds"]), str(sv["pool_full"]))
 sched = Scheduler(m, chat.eos, sv["slots"], sv["context"], sv["chunk"], think_end=chat.think_end,
                   loop_guard=S["thinking"]["loop_guard"], block=BLOCK, kv=kv,
                   checkpoints=sv["checkpoints"], checkpoint_every=sv["checkpoint_every"],
                   prefill_marks=bool(sv["prefill_marks"]), copy=COPY and settings.patch_on(eng, "copy_draft"),
                   copy_rows=dc["copy_rows"], copy_match=dc["copy_match"], decode_chunk=sv["decode_chunk"],
-                  prob_drafts=bool(model.PROB_DRAFTS), msg_start=chat.msg_start,
+                  prefill_shortest=int(sv["prefill_shortest"]),
+                  copy_shared=LOGIT_ROWS if COPY_SHARED and hasattr(eng, "spec_round_copy") else 0,
+                  msg_start=chat.msg_start,
                   think_open=getattr(chat, "think_open", None), think_other=getattr(chat, "think_other", ()),
-                  think_answer=getattr(chat, "think_answer", None),
-                  vcost=VerifyCost(BLOCK, dc["verify_ms"], dc["draft_ms"]) if BLOCK and settings.patch_on(eng, "verify_cost")
-                  else None)
+                  think_answer=getattr(chat, "think_answer", None), ckpt_align=getattr(model, "CKPT_ALIGN", 1),
+                  chunk_big=getattr(model, "CHUNK_BIG", 0), pack=bool(sv["prefill_pack"]),
+                  ck_inside=bool(sv["checkpoint_inside"]), gather_ms=float(sv["prefill_gather_ms"]),
+                  pack_rows=int(sv["prefill_pack_rows"]), gather_idle_ms=float(sv["prefill_gather_idle_ms"]),
+                  decode_rounds=int(sv["decode_rounds"]))
 SERVED = sv["served_name"] or names.SERVED  # the model name in the API (empty setting: plus.toml served)
-front.app = build(chat, sched, SERVED, kv.max_tokens(), S["thinking"], int(sv["max_tokens"]))
+GUIDE = None
+if settings.patch_on(eng, "tool_grammar"):  # P808: tool_choice required / named under the call's grammar (grammar.py)
+    import grammar  # noqa: E402
+    GUIDE, why = grammar.make(chat, facts["vocab"], eng)
+    (qlog.ok if GUIDE is not None else qlog.warn)("grammar", f"P808 tool_grammar · {why}")
+front.app = build(chat, sched, SERVED, kv.max_tokens(), S["thinking"], int(sv["max_tokens"]), guide=GUIDE,
+                  vocab=int(facts["vocab"]))
 d = chat.defaults
 pool = (f"KV pool {kv.total * 2 / 1024:.1f} GiB · ≤ {kv.max_tokens():,} tokens a request" if kv.pool else
         f"{sv['context'] // 1024}K each")
 qlog.ok("serve", f"http://{sv['host']}:{sv['port']}/v1 · {SERVED} · {sv['slots']} slots · {pool} · "
-                 f"chunk {sv['chunk']} · {str(BLOCK) + ' drafts a round' if BLOCK else 'plain decoding'}"
+                 f"chunk {sv['chunk']}"
+                 f"{' (' + ', '.join(x for x in (P8 + ' linears' if P8 != 'off' else '', 'fp8 attention' if PA8 else '') if x) + ')' if P8 != 'off' or PA8 else ''} · "
+                 f"{str(BLOCK) + ' drafts a round' if BLOCK else 'plain decoding'}"
                  f"{' · copy ≤ ' + str(dc['copy_rows']) + ' rows' if sched.copy else ''} · default "
                  f"sampling T {d['temperature']} · top_k {d['top_k']} · top_p {d['top_p']}")
 front.state = "ready"

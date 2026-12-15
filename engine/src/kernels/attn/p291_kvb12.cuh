@@ -52,13 +52,14 @@ __device__ __forceinline__ void fence_async() { asm volatile("fence.proxy.async.
 constexpr int kMaxExc = 64;  // most exceptions of one 64-row tile (else no copy: the base runs)
 constexpr int kBlk = 6144;   // bytes per (tile, k64 step)
 
-// KS = K / 64 k64 steps (absorb 3), D blocks in flight (EPI 1 = attn_out's epilogue: not used, measured slower)
-template <int MT, int EPI, int KS, int D>
+// KS = K / 64 k64 steps (absorb 3), D blocks in flight. The absorb only (k_bmm<MT, 0>'s epilogue: bf16 out, the q_pe
+// RoPE block); attn_out's (W_UV) form was measured slower and is not built
+template <int MT, int KS, int D>
 __global__ void __launch_bounds__(128) k_bmm12(const bf16* __restrict__ x, long xm, long xh, AttnW12 w, int N, int K,
-                                               int M, bf16* y, long ym, long yh, const bf16* __restrict__ gate, long gm,
-                                               const AttnRow* __restrict__ rows, float theta) {
+                                               int M, bf16* y, long ym, long yh, const AttnRow* __restrict__ rows,
+                                               float theta) {
   const int h = blockIdx.x, m0 = blockIdx.z * MT, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  if (EPI == 0 && blockIdx.y == N / 64) {  // q_pe RoPE: the base's
+  if (blockIdx.y == N / 64) {  // q_pe RoPE: the base's
     for (int i = tid; i < MT * 32; i += 128) {
       const int m = m0 + i / 32, j = i % 32;
       if (m >= M) break;
@@ -167,13 +168,7 @@ __global__ void __launch_bounds__(128) k_bmm12(const bf16* __restrict__ x, long 
       for (int half = 0; half < 2; half++) {
         const int m = m0 + 16 * a + g + 8 * half;
         if (m >= M) continue;
-        float v0 = acc[a][nb][2 * half], v1 = acc[a][nb][2 * half + 1];
-        if (EPI == 1) {
-          const uint32_t gu = *reinterpret_cast<const uint32_t*>(gate + m * gm + h * yh + n);
-          const float s0 = __fdiv_rn(1.f, __fadd_rn(1.f, expf(-bf_lo(gu))));
-          const float s1 = __fdiv_rn(1.f, __fadd_rn(1.f, expf(-bf_hi(gu))));
-          v0 = __fmul_rn(rbf(v0), s0), v1 = __fmul_rn(rbf(v1), s1);
-        }
+        const float v0 = acc[a][nb][2 * half], v1 = acc[a][nb][2 * half + 1];
         *reinterpret_cast<uint32_t*>(y + m * ym + h * yh + n) = pack2(v0, v1);
       }
     }

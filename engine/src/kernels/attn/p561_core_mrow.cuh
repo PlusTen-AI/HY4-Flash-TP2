@@ -25,15 +25,9 @@ static_assert(kSlot == 2 * kAttnSlab + 4, "the workspace slot of the library's s
 // pieces a row: one wave of 48 CTAs (one CTA an SM), G = ⌊48 / rows⌋ ≤ the chunks — only for kMinRows ≤ M ≤
 // kMaxRows, where P2022's chunk CTAs ran (below: P2022 is as fast; from M = 24 P2021 runs, and cutting its rows costs
 // more in stored partials than it gains — measured M = 24 G = 2 / 4 / 8: DSA 90 → 94 / 123 / 154 µs; an L2 prefetch
-// of the keys 2 / 6 / 12 tiles ahead was slower too); HY4_MROW_G forces G (tests)
+// of the keys 2 / 6 / 12 tiles ahead was slower too)
 constexpr int kMinRows = 7;
 inline int pieces(int M, int npr, int nch) {
-  static int force = -1;
-  if (force < 0) {
-    const char* e = std::getenv("HY4_MROW_G");
-    force = e && *e ? std::atoi(e) : 0;
-  }
-  if (force > 0) return std::min(force, nch);
   if (M < kMinRows || M > kMaxRows) return 0;  // not taken
   return std::max(1, std::min(nch, 48 / (M * npr)));
 }

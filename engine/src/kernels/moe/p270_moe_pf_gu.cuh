@@ -22,7 +22,6 @@ constexpr int kES = kN + 4;            // epilogue row stride (floats)
 constexpr int kSmem = 2 * kBuf * 2;    // 69632 B (the epilogue's 2 × 16 × 260 floats = 33280 B reuse it)
 constexpr int kD = 8;                  // k tiles of weights in flight a lane
 constexpr int kThreads = 512;          // 16 warps: warp w = column tile w of gate and of up
-constexpr int kWK = kNtGU * 64;        // words of one k tile of tgu (all column tiles, gate + up), K 4
 constexpr int kKB = kLatent / 128;     // 12 k blocks
 
 // fwht128 with each butterfly as one FFMA: lower lane fmaf(1, v, o) = v + o, upper fmaf(−1, v, o) = o − v — the

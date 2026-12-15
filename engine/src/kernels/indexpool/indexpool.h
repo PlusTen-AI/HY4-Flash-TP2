@@ -106,11 +106,10 @@ int idx_score_ld(int max_pos, int rank, int nrank);  // the ldl idx_select uses
 // P2114's score kernel (keys as the MMA A operand), the same output as idx_score
 void idx_score_p330(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, int r0, int rows, int max_pos,
                     IdxCache c, float* L, int ldl, cudaStream_t s);
-void idx_p330_cap(int cap);
 // P2114 (tests): sample page stride, rows a pass, the path's least local groups (0 = by context / workspace / 12288)
 void idx_p330_st(int st, int rows, int min_n);
 // P2114 stage by stage (tests): ms[5] = sample score, T0, main score, select, main score keeping nothing
 void idx_p330_prof(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, int M, int max_pos, IdxCache c,
-                   IdxCand* cand, void* ws, size_t ws_bytes, cudaStream_t s, float* ms);  // P2114's candidates per select round (tests; default 8192)
+                   IdxCand* cand, void* ws, size_t ws_bytes, cudaStream_t s, float* ms);
 
 }  // namespace hy4

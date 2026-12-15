@@ -1,6 +1,6 @@
 # dev.sh — (Mac, development, this site only — not part of the public recipe) reach the nodes. Sourced: defines
 # `on A|B <cmd>` (A = the head, B = the worker, reached through the head; the pair's own letters work too, e.g. on C|D
-# for a C–D site), to_head <cmd> (ssh to the head, stdin passed on), hsync <rsync args> (rsync with the head as
+# for a pair named CD), to_head <cmd> (ssh to the head, stdin passed on), hsync <rsync args> (rsync with the head as
 # $HEAD:path), HN / WN (the head's / worker's letter for messages) and HEAD_REPO, and the engine's names
 # (tools/names.sh: N_SHORT, N_ENV, …, penv). site.local.sh PAIR (AB | CD) names the pair; JUMP (optional) is a host
 # this machine reaches that reaches the head (a pair not reachable from here directly) — empty: the head directly.
@@ -17,6 +17,10 @@ to_head() {
   else ssh -o BatchMode=yes "$HEAD" "$1"; fi; }
 hsync() {
   if [ -n "$JUMP" ]; then rsync -e "ssh -o BatchMode=yes $JUMP ssh -o BatchMode=yes" "$@"; else rsync "$@"; fi; }
+# what a copy of the repo to the nodes leaves out (sync.sh, agent.sh, tp2.sh, tpn.sh: hsync "${SYNC_X[@]}" …; the
+# server's start copy has its own list, server/control.py SYNC_EXCLUDE)
+SYNC_X=(--exclude .git --exclude .claude --exclude .venv --exclude '__pycache__' --exclude .DS_Store --exclude /ref
+        --exclude /results --exclude /.work --exclude build --exclude CLAUDE.md --exclude tools/site.local.sh)
 on() { case $1 in
     A|"$HN") to_head "$2" ;;
     B|"$WN") to_head "ssh -n -o BatchMode=yes $WORKER $(printf %q "$2")" ;;

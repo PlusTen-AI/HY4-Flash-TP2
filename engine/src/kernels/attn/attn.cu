@@ -827,11 +827,11 @@ void attn_q_absorb(const bf16* q, const AttnWkvb& w, const AttnRow* rows, int M,
   const long xm = (long)H * kQkDim, ym = (long)H * kKvRow;
   if (patch::on(patch::attn_kvb12) && w.uk12.lo && !w.uk_lo && M <= 64) {  // P2023
     if (M <= 16)
-      p291::k_bmm12<16, 0, 3, 3><<<dim3(H, kKvLora / 64 + 1, 1), 128, 0, s>>>(q, xm, kQkDim, w.uk12, kKvLora, kNope, M, q576,
-                                                                        ym, kKvRow, nullptr, 0, rows, theta);
+      p291::k_bmm12<16, 3, 3><<<dim3(H, kKvLora / 64 + 1, 1), 128, 0, s>>>(q, xm, kQkDim, w.uk12, kKvLora, kNope, M, q576,
+                                                                     ym, kKvRow, rows, theta);
     else
-      p291::k_bmm12<64, 0, 3, 3><<<dim3(H, kKvLora / 64 + 1, 1), 128, 0, s>>>(q, xm, kQkDim, w.uk12, kKvLora, kNope, M, q576,
-                                                                        ym, kKvRow, nullptr, 0, rows, theta);
+      p291::k_bmm12<64, 3, 3><<<dim3(H, kKvLora / 64 + 1, 1), 128, 0, s>>>(q, xm, kQkDim, w.uk12, kKvLora, kNope, M, q576,
+                                                                     ym, kKvRow, rows, theta);
   } else if (p380::on(M)) {  // P380
     auto k = M <= 16 ? k_bmm<16, 0, true> : k_bmm<64, 0, true>;
     p380::launch(k, dim3(H, kKvLora / 64 + 1, 1), dim3(128), 0, s, q, xm, kQkDim, w.uk_hi, w.uk_lo, kKvLora, kNope, M,

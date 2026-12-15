@@ -266,6 +266,7 @@ inline void profile(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int 
   const Plan p = plan(max_pos, c.rank, c.nrank);
   int P = int(std::min<size_t>(M, ws_bytes / p.per_row));
   if (g_rows) P = std::min(P, g_rows);
+  if (P < 1) qlog::fail("indexpool", "p330 profile: workspace %zu B < one row (%zu B)", ws_bytes, p.per_row);
   char* w = static_cast<char*>(ws);
   uint64_t* T0 = reinterpret_cast<uint64_t*>(w);
   int* cnt = reinterpret_cast<int*>(w + size_t(P) * 8);
@@ -273,7 +274,7 @@ inline void profile(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int 
   int* cg = reinterpret_cast<int*>(ck + size_t(P) * p.ldc);
   uint32_t* Lk = reinterpret_cast<uint32_t*>(cg + size_t(P) * p.ldc);
   const int ns = sample_count(p.nmax, p.st);
-  cudaEvent_t e[6];
+  cudaEvent_t e[7];  // the stages' bounds: e[4] → e[5] is k_tmax (not counted), e[5] → e[6] the bare main score
   for (auto& x : e) CUDA_CHECK(cudaEventCreate(&x));
   for (int i = 0; i < 5; i++) ms[i] = 0.f;
   for (int r0 = 0; r0 < M; r0 += P) {
@@ -291,17 +292,17 @@ inline void profile(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int 
     csel(rows, s, ck, cg, p.ldc, cnt, seqs, B, r0, c, cand + (size_t)r0 * kIdxList);
     CUDA_CHECK(cudaEventRecord(e[4], s));
     k_tmax<<<cdiv(rows, 256), 256, 0, s>>>(T0, rows);
-    CUDA_CHECK(cudaEventRecord(e[4], s));
+    CUDA_CHECK(cudaEventRecord(e[5], s));
     score<2>(dim3(cdiv(p.nmax, kCG), ty), s, q8, wq, seqs, B, r0, rows, c, p.st, nullptr, nullptr, 0, T0, cnt, ck, cg,
              p.ldc);
-    CUDA_CHECK(cudaEventRecord(e[5], s));
-    CUDA_CHECK(cudaEventSynchronize(e[5]));
+    CUDA_CHECK(cudaEventRecord(e[6], s));
+    CUDA_CHECK(cudaEventSynchronize(e[6]));
     float t;
     for (int i = 0; i < 4; i++) {
       CUDA_CHECK(cudaEventElapsedTime(&t, e[i], e[i + 1]));
       ms[i] += t;
     }
-    CUDA_CHECK(cudaEventElapsedTime(&t, e[4], e[5]));
+    CUDA_CHECK(cudaEventElapsedTime(&t, e[5], e[6]));
     ms[4] += t;
   }
   for (auto& x : e) CUDA_CHECK(cudaEventDestroy(x));

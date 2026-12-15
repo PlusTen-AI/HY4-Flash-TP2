@@ -110,7 +110,7 @@ ql_h = bf16(q_nope_h @ W_UK_h)  [512];   Q_h = [ql_h | q_pe_h]    # W_UK, W_UV f
 cache row j = [c_kv_j | k_pe_j]  (576 bf16)
 s_hj = (Q_h · row_j) / 16                                         # scale 256^-½, j ∈ I_t
 o_h  = softmax_j(s_h) · c_kv  [512];   o_h *= e^lse / (e^lse + e^sink_h)          # learnable_sink_param, fp32
-out  = bf16( bf16(o_h) @ W_UV_hᵀ ⊙ sigmoid(gate_h) )              # fp32 gate math, one rounding
+out  = bf16( bf16(bf16(o_h) @ W_UV_hᵀ) ⊙ sigmoid(gate_h) )        # W_UV product rounded, then fp32 gate math, rounded
 y    = post_proj_norm(out @ o_projᵀ)
 ```
 

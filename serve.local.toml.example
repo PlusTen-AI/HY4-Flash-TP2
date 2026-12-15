@@ -26,7 +26,7 @@ weights = "/home/user/models/Hy4-flash/Hy4-flash-EXL3-4bpw"
 # slots = 4                         # requests served at the same time
 # context = 1048576                 # tokens a request at most (prompt + output)
 # max_tokens = 131072               # reply tokens of a request that sends no max_tokens (0 = all the room left)
-# memory_free_gib = 15              # memory left free on each machine after the KV pool
+# memory_free_gib = 12              # memory left free on each machine after the KV pool
 # kv_pool_gib = 0                   # cap on the KV pool (0 = all the room)
 
 # [decode]
@@ -34,7 +34,7 @@ weights = "/home/user/models/Hy4-flash/Hy4-flash-EXL3-4bpw"
 # copy = true                       # copy drafts when a reply repeats text of its history (file rewrites, echoed code)
 
 # [thinking]
-# budget_low = 2048                 # thinking-token budget per effort level (0 = none); a request's thinking_budget wins
-# budget_medium = 8192
+# budget_low = 0                    # thinking-token budget per effort level (0 = none); a request's thinking_budget wins
+# budget_medium = 0
 # budget_high = 0
 # loop_guard = true                 # close a looping thinking once per reply

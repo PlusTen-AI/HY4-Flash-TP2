@@ -137,3 +137,9 @@ by final logits (KL, top-1, NLL) and requires the noise floor two lossless imple
    layer by layer, prefill, the cached decode path and a DFly round ([engine/tests/gate.py](../engine/tests/gate.py)).
 2. **Speed** — measured first ([engine/tests/step_prof.py](../engine/tests/step_prof.py)), then patches that keep
    the bits ([engine/tests/patch_check.py](../engine/tests/patch_check.py)).
+3. **Maintenance (from 2026-12-15)** — kept without weights: a common-layer update is checked without them (the
+   common kernels this engine runs — linear, index selection, EXL3, iHC — bit for bit against the previous common
+   layer's on synthetic inputs, the latent cores and MoE routing likewise with their own old-vs-new tests, and the
+   build). The model folder takes only changes that cannot move an output (documents, the server's non-numeric
+   parts); no kernel or numeric change, since there are no weights to check one with. The last golden record stays
+   the reference.

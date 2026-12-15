@@ -30,7 +30,7 @@
 
 namespace hy4 {
 
-#define CHK(what) chk_stage(s_, what, 2048 + __LINE__)  // (model.cc: its lines; core/program's ops: 4096 … 8191)
+#define CHK(what) chk_stage(s_, what, 2048 + __LINE__)  // (model.cc: its lines; core/program: kStageProg + — stage.h)
 
 namespace {
 // zeroed device array. The memset runs on the legacy stream, which does not order with the engine's non-blocking

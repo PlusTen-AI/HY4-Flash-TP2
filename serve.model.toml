@@ -17,7 +17,7 @@
 #   decode.draft    DFly2 with the checkpoint's bundled drafter (model.dfly_layers.*): 5 drafts a round (block 6 = the
 #                   last token + 5, drafted in one pass that reads the target's hidden and its sparse-attention
 #                   selections). Sampled requests' drafts are drawn from the drafter's distribution and verified whole
-#                   (server/model.py PROB_DRAFTS); the checkpoint's confidence head gives P230 / P803 their estimates.
+#                   (P3201 prob_draft); the checkpoint's confidence head gives P803 its estimates.
 
 [paths]
 weights_repo = "turboderp/Hy4-flash-exl3"
@@ -34,10 +34,6 @@ draft_head = ""
 served_name = "tencent/Hy4-flash"
 
 [decode]
-# Verify lengths (patches.verify_cost): one sequence's DFly rounds by verify rows on TP2 (patch_check.py --vcost,
-# contexts 0.1–1.7K: round ms 43.5 / 47.3 / 50.9 / 53.5 / 56.0 / 59.0 less the drafting)
-verify_ms = [35.5, 39.3, 42.9, 45.5, 48.0, 51.0]
-draft_ms = 8.0
 # Draft gate (patches.draft_gate, P803): a round verifies draft s only while the product of the drafter's confidences
 # up to s is ≥ gate (the choice never looks at the draft it decides on, so the output is the same). 0.25 ≈ a verify
 # row's ms over a token's (measured best of 0.1 / 0.15 / 0.25 on thinking + code at T 0.9: 18.0 → 14.8 ms a token).
@@ -51,8 +47,9 @@ gate = 0.25
 #   budget_high · any other effort → 400
 # Thinking-token budget per level (0 = no budget). When a reply's thinking reaches it, the server closes the thinking
 # (</think:opensource>) and the model answers. A request's thinking_token_budget / thinking_budget overrides it.
-budget_low = 2048
-budget_medium = 8192
+# None by default at any level, as the official serving (the template has no budget of its own) and the other engines.
+budget_low = 0
+budget_medium = 0
 budget_high = 0
 
 # keys of Hy4-Flash-TP2 ≤ 0.2.2, still read from serve.local.toml, the environment (HY4_DECODE_DFLY) and --set

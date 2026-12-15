@@ -41,7 +41,7 @@
 // P1307 exl3_w2 (the P1301 H8 path, M ≤ 8: K 5 / 7, K 8 not deep with ≥ 12 tiles a group; also inside P1305 / P1306's
 // calls): 4-warp CTAs, each warp two adjacent tiles as one load (p470_w2.cuh) — the same chains, same bits.
 // Requirements: in, out multiples of 128; x 16-byte aligned, ldx % 4 == 0; y contiguous [M, out]; trellis 16-byte
-// aligned; M ≤ 65535 · 16.
+// aligned; M ≤ 65535 (the input rotation's grid y is the call's rows, or a slab's in the workspace paths).
 #pragma once
 #include "core/common.h"
 

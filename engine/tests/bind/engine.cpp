@@ -6,11 +6,13 @@
 // 0's results are used.
 //
 // Kind table (iface 1 §1.3) — Hy4 keeps its 0.2.2 rule: the engine picks the kernels by the step's shape, not by the
-// kind. A step of one row a sequence (M == B) runs the decode kernels; any other the prefill kernels, whose small steps
-// (M ≤ 64) are the decode chain's anyway (kernels/attn: M ≤ 64 decode bits, kernels/exl3: the tiled prefill paths from
-// 65 rows). So PROMPT / LAST / INJECT / DECODE all take that rule — a prompt's last row as a step of its own (the
-// server's P146 point before it) is a decode-bits row, as 0.2.2's scheduler ran it with checkpoints on — and VERIFY
-// is a verify step (all rows stashed as draft sources, decode bits at any M).
+// kind (model.cc step: dec_kind = a verify, or M == B). A verify step, or one row a sequence, is a decode step:
+// the decode chain at any M (attn_dec_step / exl3_dec_step on). Any other step runs the decode chain up to 64 rows and
+// the prefill kernels from 65 (kernels/attn: M ≤ 64 decode bits; kernels/exl3: the prefill paths from 65 rows). So
+// PROMPT / LAST / INJECT / DECODE all take that rule — a prompt's last row as a step of its own (the server's P146
+// point before it) is a decode-bits row, as 0.2.2's scheduler ran it with checkpoints on. Because a row's bits follow
+// the step's rows, server.prefill_pack (rows of several prompts in one step, §1.3) stays off for Hy4, as the optional
+// fill_ckpt / spec_round_copy (server.checkpoint_inside, decode.copy_shared) are not bound here.
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
 
@@ -28,58 +30,15 @@
 #include "kernels/sample/sample.h"
 #include "model/model.h"
 #include "model/patches.h"
+#include "spec_bind.h"
 
 namespace {
 std::unique_ptr<hy4::Engine> g_e;
 
-// ---- sampling state --------------------------------------------------------------------------------------------
-struct Samp {
-  int cap = 0;  // sequences per call
-  float *temp = nullptr, *top_p = nullptr, *min_p = nullptr, *prob = nullptr;
-  int *top_k = nullptr, *tok = nullptr, *start = nullptr, *ids = nullptr;
-  uint64_t *seed = nullptr, *ctr = nullptr;
-  hy4::PenSeq* seqs = nullptr;
-  int ids_cap = 0;
-};
-Samp g_s;
-std::vector<hy4::PenSeen> g_pen;  // per slot; cnt == nullptr until the slot's first pen_begin
+// ---- sampling state (spec_bind.h) --------------------------------------------------------------------------------
+hy4::spb::Samp g_s;                // run()'s, sequences per call: logit_rows
+hy4::spb::Pens g_pen;              // per slot; cnt == nullptr until the slot's first pen_begin
 std::map<int, hy4::SpecSeq> g_sq;  // per slot: its speculative sequence
-
-template <typename T>
-T* dalloc(size_t n) {
-  T* p = nullptr;
-  CUDA_CHECK(cudaMalloc(&p, n * sizeof(T)));
-  return p;
-}
-
-void samp_init(int cap) {
-  g_s.cap = cap;
-  g_s.temp = dalloc<float>(cap), g_s.top_p = dalloc<float>(cap), g_s.min_p = dalloc<float>(cap);
-  g_s.prob = dalloc<float>(cap);
-  g_s.top_k = dalloc<int>(cap), g_s.tok = dalloc<int>(cap), g_s.start = dalloc<int>(cap + 1);
-  g_s.seed = dalloc<uint64_t>(cap), g_s.ctr = dalloc<uint64_t>(cap);
-  g_s.seqs = dalloc<hy4::PenSeq>(cap);
-  std::vector<int> st(cap + 1);
-  for (int i = 0; i <= cap; i++) st[i] = i;
-  CUDA_CHECK(cudaMemcpy(g_s.start, st.data(), st.size() * 4, cudaMemcpyHostToDevice));
-}
-void samp_free() {
-  for (void* p : {(void*)g_s.temp, (void*)g_s.top_p, (void*)g_s.min_p, (void*)g_s.prob, (void*)g_s.top_k,
-                  (void*)g_s.tok, (void*)g_s.start, (void*)g_s.ids, (void*)g_s.seed, (void*)g_s.ctr, (void*)g_s.seqs})
-    cudaFree(p);
-  for (auto& p : g_pen) cudaFree(p.cnt), cudaFree(p.ids), cudaFree(p.n);
-  g_pen.clear();
-  g_s = Samp{};
-}
-const int* dev_ids(const std::vector<int>& v, cudaStream_t s) {  // device copy of host ids (grows)
-  if (int(v.size()) > g_s.ids_cap) {
-    cudaFree(g_s.ids);
-    g_s.ids_cap = std::max<int>(v.size(), 4096);
-    g_s.ids = dalloc<int>(g_s.ids_cap);
-  }
-  CUDA_CHECK(cudaMemcpyAsync(g_s.ids, v.data(), v.size() * 4, cudaMemcpyHostToDevice, s));
-  return g_s.ids;
-}
 
 // ---- calls -----------------------------------------------------------------------------------------------------
 void init(const std::string& model, const std::string& table, int rank, const std::string& head_ip, int slots, int ctx,
@@ -89,8 +48,8 @@ void init(const std::string& model, const std::string& table, int rank, const st
   c.max_rows = std::max(max_rows, logit_rows), c.logit_rows = std::max(logit_rows, slots), c.port = port;
   (void)pool_warm;  // (the managed pool needs no warm-up room)
   g_e = std::make_unique<hy4::Engine>(c);
-  samp_init(c.logit_rows);
-  g_pen.assign(slots, hy4::PenSeen{nullptr, nullptr, nullptr});
+  g_s.init(c.logit_rows);
+  g_pen.init(slots, hy4::kVocab);
 }
 // iface 1 init(cfg) → facts (iface_bind.h). The pool and the drafter are the patches' (P125 kv_pool, draft_init):
 // cfg.pool / cfg.draft only checked; world 2 only (the model's TP2 layout); links (world > 2) and extra unused.
@@ -112,17 +71,11 @@ py::dict init_cfg(const py::dict& d) {
 void engine_close() {
   if (g_e) cudaStreamSynchronize(g_e->stream());
   g_sq.clear();
-  samp_free();
+  g_s.free_all(), g_pen.free_all();
   g_e.reset();
 }
 
-torch::Tensor rows_out(const float* lg, int R) {
-  auto out = torch::empty({R, hy4::kVocab}, torch::dtype(torch::kFloat32).device(torch::kCUDA));
-  if (R) cudaMemcpyAsync(out.data_ptr<float>(), lg, size_t(R) * hy4::kVocab * 4, cudaMemcpyDeviceToDevice,
-                         g_e->stream());
-  cudaStreamSynchronize(g_e->stream());
-  return out;
-}
+torch::Tensor rows_out(const float* lg, int R) { return hy4::spb::rows_out(lg, R, hy4::kVocab, g_e->stream()); }
 
 torch::Tensor step(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                    const std::vector<int>& seq_start, bool all_logits, const std::vector<int>& rows) {
@@ -174,36 +127,8 @@ std::vector<int> run(const std::vector<int>& ids, const std::vector<int>& pos, c
   cudaStream_t s = g_e->stream();
   for (int x : slot) g_sq.erase(x);
   float* lg = const_cast<float*>(g_e->step(ids, pos, slot, seq_start, false));
-  std::vector<float> t(B), tp(B), mp(B);
-  std::vector<uint64_t> sd(B), ct(B);
-  std::vector<hy4::PenSeq> pq(B);
-  bool pen = false;
-  for (int b = 0; b < B; b++) {
-    t[b] = float(temp[b]), tp[b] = float(top_p[b]), mp[b] = float(min_p[b]);
-    sd[b] = uint64_t(seed[b]), ct[b] = uint64_t(ctr[b]);
-    const bool on = rep[b] != 1.0 || freq[b] != 0.0 || pres[b] != 0.0;
-    if (on && !g_pen.at(slot[b]).cnt) qlog::fail("run", "slot %d: penalties without pen_begin", slot[b]);
-    pq[b] = hy4::PenSeq{on ? g_pen[slot[b]] : hy4::PenSeen{nullptr, nullptr, nullptr}, float(rep[b]), float(freq[b]),
-                        float(pres[b])};
-    pen |= on;
-  }
-  CUDA_CHECK(cudaMemcpyAsync(g_s.temp, t.data(), B * 4, cudaMemcpyHostToDevice, s));
-  CUDA_CHECK(cudaMemcpyAsync(g_s.top_p, tp.data(), B * 4, cudaMemcpyHostToDevice, s));
-  CUDA_CHECK(cudaMemcpyAsync(g_s.min_p, mp.data(), B * 4, cudaMemcpyHostToDevice, s));
-  CUDA_CHECK(cudaMemcpyAsync(g_s.top_k, top_k.data(), B * 4, cudaMemcpyHostToDevice, s));
-  CUDA_CHECK(cudaMemcpyAsync(g_s.seed, sd.data(), B * 8, cudaMemcpyHostToDevice, s));
-  CUDA_CHECK(cudaMemcpyAsync(g_s.ctr, ct.data(), B * 8, cudaMemcpyHostToDevice, s));
-  if (pen) {
-    CUDA_CHECK(cudaMemcpyAsync(g_s.seqs, pq.data(), B * sizeof(hy4::PenSeq), cudaMemcpyHostToDevice, s));
-    hy4::penalize_rows(lg, hy4::kVocab, 0, hy4::kVocab, hy4::kVocab, B, g_s.start, nullptr, nullptr, B, g_s.seqs, s);
-  }
-  std::vector<int> out(B);
-  hy4::sample_rows(lg, B, hy4::kVocab, g_s.temp, g_s.top_k, g_s.top_p, g_s.min_p, g_s.seed, g_s.ctr, g_s.tok,
-                   g_s.prob, s);
-  if (pen) hy4::penalty_add(g_s.seqs, B, g_s.tok, g_s.start, nullptr, nullptr, hy4::kVocab, s);
-  CUDA_CHECK(cudaMemcpyAsync(out.data(), g_s.tok, B * 4, cudaMemcpyDeviceToHost, s));
-  CUDA_CHECK(cudaStreamSynchronize(s));
-  return out;
+  const bool pen = g_s.put(g_pen, slot, temp, top_k, top_p, min_p, seed, ctr, rep, freq, pres, s);
+  return g_s.draw(lg, B, hy4::kVocab, pen, s);
 }
 
 // iface 1 run (LAST / DECODE): the shape rule, then the sampling as run()
@@ -218,51 +143,16 @@ std::vector<int> run_k(int kind, const std::vector<int>& ids, const std::vector<
 }
 
 // Penalty state of a slot: the prompt's tokens marked, no generated tokens yet.
-void pen_begin(int slot, const std::vector<int>& prompt) {
-  auto& p = g_pen.at(slot);
-  if (!p.cnt) p = hy4::PenSeen{dalloc<uint32_t>(hy4::kVocab), dalloc<int>(hy4::kVocab), dalloc<int>(1)};
-  cudaStream_t s = g_e->stream();
-  hy4::penalty_reset(p, hy4::kVocab, s);
-  if (!prompt.empty()) hy4::penalty_prompt(p, dev_ids(prompt, s), int(prompt.size()), hy4::kVocab, s);
-  CUDA_CHECK(cudaStreamSynchronize(s));
-}
+void pen_begin(int slot, const std::vector<int>& prompt) { g_pen.begin(slot, prompt, g_e->stream()); }
 // Generated tokens the server put in itself (a forced </think>, tool_choice's forced call start) count as generated.
-void pen_add(int slot, const std::vector<int>& toks) {
-  auto& p = g_pen.at(slot);
-  if (!p.cnt || toks.empty()) return;
-  cudaStream_t s = g_e->stream();
-  hy4::PenSeq q{p, 1.f, 0.f, 0.f};
-  hy4::PenSeq* dq = dalloc<hy4::PenSeq>(1);
-  int* st = dalloc<int>(2);
-  const int h[2] = {0, int(toks.size())};
-  CUDA_CHECK(cudaMemcpyAsync(dq, &q, sizeof q, cudaMemcpyHostToDevice, s));
-  CUDA_CHECK(cudaMemcpyAsync(st, h, 8, cudaMemcpyHostToDevice, s));
-  hy4::penalty_add(dq, 1, dev_ids(toks, s), st, nullptr, nullptr, hy4::kVocab, s);
-  CUDA_CHECK(cudaStreamSynchronize(s));
-  cudaFree(dq), cudaFree(st);
-}
+void pen_add(int slot, const std::vector<int>& toks) { g_pen.add(slot, toks, g_e->stream()); }
 
 // ---- DFly2 (model/dfly.cc; model.h SpecSeq) ----------------------------------------------------------------------
-std::vector<hy4::SpecSeq*> seqs_of(const std::vector<int>& slots) {
-  std::vector<hy4::SpecSeq*> v;
-  for (int s : slots) {
-    auto it = g_sq.find(s);
-    if (it == g_sq.end()) qlog::fail("spec", "slot %d has no speculative sequence (spec_begin)", s);
-    v.push_back(&it->second);
-  }
-  return v;
-}
+std::vector<hy4::SpecSeq*> seqs_of(const std::vector<int>& slots) { return hy4::spb::seqs_of(g_sq, slots); }
 // the first token from the last step's logits row lrow (counter = its position); draft: the drafts from that row at once
 int spec_begin(int slot, double temp, int64_t seed, int lrow, int top_k, double top_p, double min_p, double rep,
                double freq, double pres, bool draft) {
-  hy4::SpecSeq q;
-  q.slot = slot, q.temp = float(temp), q.seed = uint64_t(seed), q.top_k = top_k;
-  q.top_p = float(top_p), q.min_p = float(min_p), q.rep = float(rep), q.freq = float(freq), q.pres = float(pres);
-  if (rep != 1.0 || freq != 0.0 || pres != 0.0) {
-    if (!g_pen.at(slot).cnt) qlog::fail("spec", "slot %d: penalties without pen_begin", slot);
-    q.pen = g_pen[slot];
-  }
-  g_sq[slot] = q;
+  g_sq[slot] = hy4::spb::seq_of(g_pen, slot, temp, seed, top_k, top_p, min_p, rep, freq, pres, "spec");
   hy4::SpecSeq& r = g_sq[slot];
   const int tok = g_e->spec_first(r, lrow);
   if (draft) g_e->spec_draft({&r});
@@ -270,11 +160,7 @@ int spec_begin(int slot, double temp, int64_t seed, int lrow, int top_k, double 
 }
 void spec_draft(const std::vector<int>& slots) { g_e->spec_draft(seqs_of(slots)); }
 std::vector<std::vector<int>> spec_round(const std::vector<int>& slots, bool draft_next, const std::vector<int>& caps) {
-  auto v = seqs_of(slots);
-  if (!caps.empty()) {
-    if (caps.size() != slots.size()) qlog::fail("spec", "spec_round: %zu caps for %zu slots", caps.size(), slots.size());
-    for (size_t i = 0; i < v.size(); i++) v[i]->cap = caps[i];
-  }
+  auto v = hy4::spb::round_seqs(g_sq, slots, caps, hy4::spb::kCapsKeep);
   return g_e->spec_round(v, draft_next);
 }
 std::vector<int> spec_copy(int slot, const std::vector<int>& copy, int cap, int follow, bool draft_next) {
@@ -331,7 +217,7 @@ void warm_up() {
     return v;
   };
   for (int s = 0; s < S; s++) reset(s), pen_begin(s, {});
-  dev_ids(std::vector<int>(std::max(c.ctx, 4096)), g_e->stream());
+  g_pen.put(std::vector<int>(std::max(c.ctx, 4096)), g_e->stream());  // pen_begin's prompt copies (≤ ctx ids)
   const int m = std::min(100, R);
   fill(ids(m, 0), seq(0, m), {0}, {0, m});
   reset(0);
@@ -472,7 +358,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("kv_sole", [](int slot) { return g_e->kv_held(slot); });
   m.def("kv_shared", [](long) { return size_t(0); });
   m.def("kv_copies", [](long) { return size_t(0); });
-  m.def("mem_free", []() { return g_e->mem_free_gib(); }, nogil());  // [rank0, rank1] MemFree GiB (collective)
+  m.def("mem_free", []() { return g_e->mem_free_gib(); }, nogil());  // [rank0, rank1] MemAvailable GiB (collective)
   m.def("history", [](int s) { return g_e->history(s); });
   m.def("set_history", [](int s, int n) { g_sq.erase(s), g_e->set_history(s, n); });
   m.def("patch", [](const std::string& n, bool on) { hy4::patch::set(n, on); });  // tests: A / B in one process

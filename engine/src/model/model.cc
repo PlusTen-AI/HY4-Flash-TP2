@@ -62,7 +62,8 @@ constexpr int kDecRowsMax = 128;  // P530 conc_rows: decode / verify steps take 
 
 // HY4_SYNC (debugging, also the binding's sync_mode): core/stage.h's mode from the environment at load — 1 = synchronize
 // after every stage of a step and name the first stage whose kernel failed; 2 = that, and add each stage's wall time
-// (since the previous stage) to a per-line table (prof_take; model.cc lines, dfly.cc lines + 4096)
+// (since the previous stage) to a per-line table (prof_take; model.cc lines, dfly.cc lines + 2048: core/stage.h's
+// model region below kStageProg; core/program's ops and collectives above it)
 [[maybe_unused]] const bool g_sync_env = [] {
   if (const char* e = std::getenv("HY4_SYNC")) set_sync_mode(std::atoi(e));
   return true;
@@ -132,7 +133,10 @@ void Engine::want_exl3(Exl3Mat& m, const std::string& key) {
   want(key + ".svh", &m.svh);
 }
 
-// kv_b_proj (fp16, [H·448, 512] for H heads, per head [W_UK 192 | W_UV 256]) → the absorbed operands of all H heads
+// kv_b_proj (fp16, [H·448, 512] for H heads, per head [W_UK 192 | W_UV 256]) → the absorbed operands of all H heads.
+// The lo halves are written to a temporary first and copied into the arena only when one is not zero: this
+// checkpoint's are all zero (every fp16 value a bf16 — P2023's premise), and the arena never gives a block back, so
+// allocating them there first held 14.7 MB a layer (47 layers with DFly's: ~690 MB a rank) for nothing.
 static void prep_wkvb(Engine* e, const std::vector<uint8_t>& kvb, int H, AttnWkvb& uk, void* (*alloc)(Engine*, size_t),
                       cudaStream_t s) {
   half* d = nullptr;
@@ -140,13 +144,21 @@ static void prep_wkvb(Engine* e, const std::vector<uint8_t>& kvb, int H, AttnWkv
   CUDA_CHECK(cudaMemcpy(d, kvb.data(), kvb.size(), cudaMemcpyHostToDevice));
   const size_t nk = size_t(H) * kKvLora * kNope, nv = size_t(H) * kVDim * kKvLora;
   bf16* ukh = static_cast<bf16*>(alloc(e, nk * 2));
-  bf16* ukl = static_cast<bf16*>(alloc(e, nk * 2));
   bf16* uvh = static_cast<bf16*>(alloc(e, nv * 2));
-  bf16* uvl = static_cast<bf16*>(alloc(e, nv * 2));
-  const bool lo = attn_wkvb_prep(d, H, ukh, ukl, uvh, uvl, s);
+  bf16* tl = nullptr;  // the lo halves: [nk] W_UK, then [nv] W_UV
+  CUDA_CHECK(cudaMalloc(&tl, (nk + nv) * 2));
+  const bool lo = attn_wkvb_prep(d, H, ukh, tl, uvh, tl + nk, s);  // (synchronizes s: its flag read back)
   CUDA_CHECK(cudaStreamSynchronize(s));
   cudaFree(d);
-  uk.uk_hi = ukh, uk.uk_lo = lo ? ukl : nullptr, uk.uv_hi = uvh, uk.uv_lo = lo ? uvl : nullptr, uk.heads = H;
+  bf16 *ukl = nullptr, *uvl = nullptr;
+  if (lo) {
+    ukl = static_cast<bf16*>(alloc(e, nk * 2));
+    uvl = static_cast<bf16*>(alloc(e, nv * 2));
+    CUDA_CHECK(cudaMemcpy(ukl, tl, nk * 2, cudaMemcpyDeviceToDevice));
+    CUDA_CHECK(cudaMemcpy(uvl, tl + nk, nv * 2, cudaMemcpyDeviceToDevice));
+  }
+  cudaFree(tl);
+  uk.uk_hi = ukh, uk.uk_lo = ukl, uk.uv_hi = uvh, uk.uv_lo = uvl, uk.heads = H;
 }
 
 void Engine::load_attn(AttnW& a, const std::string& p, bool dsa, bool indexer) {

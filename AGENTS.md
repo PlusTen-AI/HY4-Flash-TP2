@@ -146,8 +146,8 @@ Tell the person:
 - Base URL `http://<head>:8888/v1`, model `tencent/Hy4-flash`, the key if set, and which weights (4.0 / 3.5 / 3.0).
 - Context: 1,048,576 tokens a request (set this as the context length in agent clients); a request without
   `max_tokens` may write up to 131,072.
-- Thinking is on by default. `reasoning_effort`: `none` = off; `minimal` / `low` = thinking with a 2,048-token
-  budget; `medium` = 8,192; `high` / `xhigh` / `max` or not sent = no budget. The reasoning comes back as
+- Thinking is on by default. `reasoning_effort`: `none` = off; `minimal` … `max` or not sent = thinking (Hy4 has one
+  level). No thinking budget by default (a request's `thinking_budget` sets one). The reasoning comes back as
   `reasoning_content`.
 - Up to 4 requests are served at once; more wait in line.
 - `./start.sh status`, `./start.sh logs 100`, `./stop.sh`, `./start.sh restart`.

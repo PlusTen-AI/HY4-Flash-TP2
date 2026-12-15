@@ -83,7 +83,6 @@ __device__ __forceinline__ void wait_until(F ok, int ns) {
   __threadfence();
 }
 
-template <int K2>
 __global__ void __launch_bounds__(kChunk) k_prep(const Args A) {
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, P = A.a.P;
   if (threadIdx.x == 0) A.c->q = 0u, A.c->ready = 0u;
@@ -329,10 +328,11 @@ __device__ __forceinline__ void dn_unit(const Args& A, int j, int t0, int lane, 
   if (ticket(&A.c->it[j], lane) == 6 + 12 - 1 && lane == 0) A.c->it[j] = 0u;
 }
 
-// NM = 1: units of one 16-column tile of one matrix; NM = 2: gate + up of a tile, two down tiles (half the units)
-template <int K2, bool IL, int NM>
+// units of kNM = 2 tiles: gate + up of a column tile, two down tiles
+template <int K2, bool IL>
 __global__ void __launch_bounds__(kThreads, kMinB) k_dq(const Args A) {
-  constexpr unsigned kGU = 2 * kNtGU / NM, kD = kNtD / NM;  // units an item
+  static_assert(kNM == 2, "k_dq's units: gate + up of a tile, two down tiles");
+  constexpr unsigned kGU = 2 * kNtGU / kNM, kD = kNtD / kNM;  // units an item
   const int lane = threadIdx.x & 31;
   const unsigned nr = kUnitsR * A.a.P;  // rotation units [0, nr), then gate/up [nr, ngu), down [ngu, n)
   unsigned ngu = 0, n = 0;
@@ -354,9 +354,9 @@ __global__ void __launch_bounds__(kThreads, kMinB) k_dq(const Args A) {
       if (u >= n) break;
       if (u < ngu) {
         const unsigned r = (u - nr) % kGU;
-        gu_unit<K2, IL, NM>(A, (u - nr) / kGU, NM == 1 ? r % 2 : 0, NM == 1 ? r / 2 : r, lane, nx);
+        gu_unit<K2, IL, kNM>(A, (u - nr) / kGU, 0, r, lane, nx);
       } else {
-        dn_unit<K2, IL, NM>(A, (u - ngu) / kD, NM * ((u - ngu) % kD), lane, nx);
+        dn_unit<K2, IL, kNM>(A, (u - ngu) / kD, kNM * ((u - ngu) % kD), lane, nx);
       }
     }
     u = __shfl_sync(0xffffffffu, nx, 0);
@@ -376,12 +376,12 @@ inline int sms() {
 
 template <int K2, bool IL = false>
 void run(const Args& A, cudaStream_t s) {
-  k_prep<K2><<<1, kChunk, 0, s>>>(A);
+  k_prep<<<1, kChunk, 0, s>>>(A);
   cudaLaunchAttribute at[1];
   at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
   at[0].val.programmaticStreamSerializationAllowed = 1;
   cudaLaunchConfig_t cfg{dim3(sms() * kMinB), dim3(kThreads), 0, s, at, 1};
-  CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_dq<K2, IL, kNM>, A));
+  CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_dq<K2, IL>, A));
 }
 
 }  // namespace p410

@@ -8,7 +8,8 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
   chat_model.py, proto/, serve.model.toml, docker/Dockerfile, patches.def, tensor table, gate, public docs); the common
   layer is `common/`, shared byte for byte. No site data in the tree.
 - The binding (`engine/tests/bind/engine.cpp`) speaks the fixed engine interface `docs/iface.md` (iface 1: init(cfg)
-  → facts, a kind on every step, draft_init(kind, args), the kind → kernel table at its top; `bind/iface_bind.h`).
+  → facts, a kind on every step, draft_init(kind, args), the kind → kernel table at its top; `bind/iface_bind.h`,
+  `bind/spec_bind.h`, `core/mem.h`).
   The server, the tests and `engine/tests/fake_engine.py` + `server/test_sched.py` (no GPU) are common.
 - `models/<folder>/plus.toml`: the names (short, env prefix `<env>_<SECTION>_<KEY>`, project, served, ckpt, image,
   container) — read at run time (server/names.py, tools/names.sh, the build's `-DPLUS_NS` / `-DPLUS_ENVP`); nothing is
@@ -17,6 +18,12 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
   next free number of their range (formats 1000s, blocks 2000s, drafters 3000s, model-only 4000s) — never a retired one.
 - `models/<folder>/CLAUDE.md` from `ENGINE-TEMPLATE.md`: date and name fields now; the model fields after step 1.
 - `tools/export.sh <folder> <out>` (the plus tree's) writes the model's repo: the common layer + the model folder.
+- Common is a library: every engine uses the tree's current `common/` (`plus.toml` `common = ""`; only a stopped engine
+  names a tag there). A common change keeps every engine's output at the defaults (kernels and frame bit-identical, new
+  behaviour behind a patch that is off by default — an engine switching it on is that engine's change and its gate).
+  Its check is `tools/common_check.sh` (no weights; the tests follow the changed paths), then `tools/release.sh --all`
+  bumps, pushes and pulls into ops every unpinned engine. A model folder change: that model's gate, then
+  `tools/release.sh <folder>`.
 
 ## 1. Model research (read only)
 - Checkpoint (config, model card, generation config, template / parser files, draft weights, license), the official
@@ -39,10 +46,16 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
 - Mark what does not run on sm_121 (we write it) and what is approximate (left out, one line why).
 
 ## 2. Classify `base` parts
-- Per the §2 table: as is / rename / adapt / new. Show the boss once, then go; a part that does not fit gets the
+- Per the §2 table: as is / rename / adapt / new. Show the maintainer once, then go; a part that does not fit gets the
   recommended replacement in the plan, not a question each.
 - New per model: tensor table (TP2 placement), loader, model forward + drafter, format kernels (GEMM, experts),
   model-block kernels (attention kinds, indexer, mixers), reference forward + gate.
+- The common libraries first (a skeleton × the model's policy / shape constants; a missing format or block is added
+  to them): `kernels/linear`, `kernels/gemm` (W8A8 FP8 block / MXFP8, e8b), `kernels/exl3` (dense EXL3),
+  `kernels/expert` (expert GEMM × format policy), `kernels/moe_common` (top-k, plan, combine chains; `glm.cuh` the
+  GLM MoE's format-free parts), `kernels/latent` (latent attention cores), `kernels/gqa` (GQA attention core: bf16 / FP8 / INT4 KV),
+  `kernels/idxsel` (indexer selection; `score.cuh` the GLM indexers' score kernels), `kernels/mhc` (mHC / iHC / gated
+  HC), `kernels/delta` (gated delta-rule mixers), `core/drafter.h` + `kernels/dsk` (block drafters).
 - The model forward is an op table per layer kind (`core/program.h`, `docs/frame.md`): graphs, lanes / SP, side streams,
   prefetch windows, the draft round loop and checkpoints come from the common frame. No override, `omit` or `build_skip`
   takes the frame out; what the frame lacks is added to it as a hook (a placement hint, a cache kind, a drafter hook).
@@ -54,7 +67,7 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
 | base kernels per family (all regime entries, base bodies) + model forward | correctness gate vs reference, layer by layer |
 | server up (template, parser, effort, scheduler, KV pool, drafting) | server_check smoke / tools / thinking once |
 | speed rounds per family and regime | `patch_check` bitwise per patch; `step_prof` ms |
-| done | one server session: server_check, 1M needle, bench baseline (the boss runs the bench) |
+| done | one server session: server_check, 1M needle, bench baseline (the maintainer runs the bench) |
 
 ### Where `docs/ladder.md` comes in
 - At stage 2 (base kernels): each kernel family's brief pastes the ladder's day-1 checklist. The first version
@@ -91,10 +104,27 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
   exclusive on A and B (flock), released right after `tools/dev.sh stop`; short (fix offline, then one more window).
 - `engine/tests/step_prof.py`: verify widths, prefill points (`--pf 0,131072`: lanes vs eager, parts by op), patch
   groups off / on with a bitwise check (`--ab 'a,b;c;+d'`, `--pf-ab`), the serving shape (`--slots --ctx-max --pool`);
-  `--seqs 1,4` → `conc_prof.py` (B sequences' draft rounds, verify by width, the `decode.verify_ms` table).
+  `--seqs 1,4` → `conc_prof.py` (B sequences' draft rounds, verify by width).
   The group profile (`--steps / --verify / --prefill-at / --nsys` → `group_prof.py`): at each `--ctx 64,9400` plain decode
   steps through `run()` and B-sequence verify steps (`--verify 8 --vseqs 1,4`, `--ab-verify` patch sets), prefill chunks
   (`--prefill-at`, `--pf-rows`, `--lanes`, `--ab-pf`), wall and staged by stage group (`server/model.py` PROF_GROUPS).
+- `engine/tests/tpn_prof.py`: step_prof.py in the run's world (`tools/tpn.sh`: the ring; init with the world and
+  cables the launcher passes, each rank's tensor table `--world W`, `--pool G` the server's KV pool, `--prompts
+  FILE:KEY` one tree file's tokens on every rank, `--base-rows N`, `--dfl-check` with a second drafter, `--then <args>`
+  a second load in the same start): `tools/pair.sh ABCD tools/tpn.sh prof python3 engine/tests/tpn_prof.py --seqs 1,4`.
+- Timelines (where a step's wall goes; the engine's dev trace XX_COMM_TRACE / XX_OP_TRACE, nothing else changes; through
+  `tools/tpn.sh`, or `tools/tp2.sh`): `engine/tests/pf_timeline.py` — prefill chunks at `--pos` as served (KV pool,
+  drafter), host stamps, every RDMA port's tx sampled beside, patch / environment arms (`--ab-pf`, `--ab-env`) with a
+  hidden-row hash when the binding has `hidden_hash`, a longer-step arm (`--big-rows N --big-patch <the model's>`) →
+  `<out>/rank<R>.chunks.json`, `.link.tsv`, `comm.rank<R>`; `engine/tests/dec_timeline.py` — B×n verify steps graph /
+  eager / traced and the graph's node count → `rank<R>.steps.json`, `comm.rank<R>`. Read on any machine (no GPU):
+  `timeline_an.py <out>` (per rank and chunk: busy, idle by collective waited for, link overlap, per layer by kind —
+  `--kinds`, else the trace's op sets → `analysis.json`), `timeline_sum.py <out>` (medians per position and arm, each
+  arm's op ms against the defaults), `timeline_layer.py <out>/comm.rank<R> <window> <layer | kind>` (one layer's ops,
+  collectives and joins in time order).
+- `tools/sass_check.sh <objects | build folder>` (inside the build container, no GPU): `cuobjdump -sass` of every
+  kernel, lists the kernels with an `LDL.LU` reload (kernel and count; `--strict` fails on any) — look at a new or
+  changed kernel that shows up there before its first GPU start (`docs/ladder.md` day 1).
 - `tools/tune.py`: after the patch screen, the same-bit tile table of the model's shapes (synthetic data, no weights,
   one GPU): `models/<m>/engine/src/model/tune_table.h`, read by the build (P900); a shape without a row keeps the rule.
 - `engine/tests/lib_check.py`: the common kernel libraries vs a pinned common revision, bit for bit, no weights (one
@@ -103,9 +133,11 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
   over it) and runs through `tools/agent.sh --gpu`: both builds, the same synthetic cases in each (fixed seeds) with the
   common patches at their defaults and all off, a sha256 per case — linear (bf16, MXFP8 W8A16, P013 / P098 12-bit,
   NVFP4, K splits, P114 pairs, P671 / P670 parts), the format GEMM (FP8 block, MXFP8 W8A8, e8b), idxsel, the EXL3 mul1
-  policy (K 3 / 3.5 / 4). Run it after a common kernel change, before a pinned engine moves its `common` pin; what it
-  does not run (the engines' MoE / latent / mHC / delta paths, sampling, TP2 comm, the frame) it prints with the test
-  that covers it, and paths new since the base as "new, no base".
+  policy (K 3 / 3.5 / 4), the dense EXL3 linear (`kernels/exl3`, K 5 / 6 / 8, both kinds), the iHC boundary
+  (`kernels/mhc` ihc_lib; a base without either library: "new, no base"). `tools/common_check.sh` runs it after a
+  common kernel change (base: the newest `common-*` tag, only the changed libraries); what it does not run (the
+  engines' MoE / latent / mHC / delta paths, sampling, TP2 comm, the frame) it prints with the test that covers it,
+  and paths new since the base as "new, no base".
 - `patch_check.py --base` keeps the `+name` entries of `XX_PATCHES` (a base with a by-design change switched on).
 - `engine/tests/patch_screen.py`: a new model's (or a changed library's) runtime patches in one TP2 process, one load,
   ~20 min: `XX_TREE=<t> XX_GPU_LOCK=1 tools/tp2.sh screen python3 engine/tests/patch_screen.py`. Each patch not in
@@ -137,8 +169,13 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
   before: else a restored prefix drafts differently and the same seed gives different sampled text.
 - Server exactness test: sampled alone = alone again; greedy alone = all at once = alone again. Sampled at once may
   differ by design when the draft count adapts per round (lone rounds vs rounds of several).
+- Drafting rule from the start: no fixed draft count — each sequence's length from the number of sequences in the round
+  and the drafts' own confidence (thresholds from the engine's measured round costs); one rule at every temperature;
+  a shared round's length priced by that round's own row cost; with two drafters, one drafter for the whole round (a
+  round that mixes them pays both passes). Judge on served sampled code and prose as well as the greedy lane, up to the
+  slots the engine serves.
 - The needle at ~1M needs a larger answer cap (~1K tokens): at that length the model may reason in its reply first.
-- README numbers: `server/bench_lite.py` on the final tree (the boss's choice; it mirrors the bench's settings). Rows
+- README numbers: `server/bench_lite.py` on the final tree (the maintainer's choice; it mirrors the bench's settings). Rows
   that were not measured are left out, not written as TBD.
 - Versions: an engine for new weights is 1.0.0 at its first GitHub push (`_template` CHANGELOG starts there).
 - Floors and knockouts before building, and no profiler counters in the dev containers: see `docs/ladder.md`
@@ -162,3 +199,44 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
   1 MP 60.1 → 53.0 ms) — the link floor stays above the FLOP floor.
 - Media: the common frame drops an item's payload after its last feed; a model whose feed reads earlier items again
   (Qwen: every picture's embeddings at the first chunk with image rows) keeps them with `media.release` (Qwen 1.5.0).
+- **Check what bounds speed before promising it (GLM-5.3 full, four nodes, 12-11).** For a large MoE model the
+  weight bytes bound both paths on GB10, not the MMA: prefill reads every expert once a chunk (a rank's 256 experts,
+  1.17 GiB a layer, ≈ 5.0 ms of the 8.4 ms call whatever the rows — loads-only 4.03 vs full 4.11 ms for gate‖up), and
+  decode reads a row's 8 experts in every layer (2.7 GiB a rank a row ≈ 9–11 ms a verify row). So a native 4-bit
+  format is not faster than a lower-bit coded one here, and a lower-bit one is not slower: the format buys precision
+  and memory, not speed. Before the plan: (bytes a rank a step) ÷ read bandwidth against (FLOPs a step) ÷ MMA peak,
+  for the prefill chunk and for one verify row; the share of the chunk that depends on the format at all (experts were
+  27 % of the chunk; attention, projections, indexer and the ring are the same work in any format); and the numbers an
+  existing engine already measured for the same model on the same nodes — say the expected ratio with its arithmetic.
+- **Estimates from counts were wrong five times in one day; knock out first.** A timing-only instance of the kernel
+  with the suspected cost removed (as separate compile-time instances) gives the most a change can win; build only
+  above a bar. Measured this way: the MoE combine's addressing could win 1.1–1.2 ms a layer (built: −0.78); the
+  FP8-block GEMMs are bound by cp.async staging into shared memory (staging alone = 88–93 % of the kernel; MMA-only
+  reaches the 203–206 TFLOPS peak; 96 B staged a QMMA caps them at 65–68 %), not by the promotion, barrier or store;
+  the prefill attention is 40 % MMA / 60 % the per-tile path, and on GB10 scalar work does not hide under MMAs
+  (taking turns on the tensor cores was slower).
+- **A wall-mode timeline before blind fixes.** The synchronized stage sums hide where the wall goes. Op marks
+  (`XX_OP_TRACE`) plus the collective trace (`XX_COMM_TRACE*`) give GPU busy / idle by cause without syncing; a
+  graph replay records nothing, so trace a decode step eagerly beside the graph-mode wall. nsys under the engine
+  container gave no report / lost its agent. Found with it: prefill idle = the whole-row MoE behind one FIFO comm
+  queue (fixed by a second ring channel + the wavefront order, not by splitting the MoE: a split reads the experts
+  again); a collective hidden under an op costs that op its grid's share of the SMs (0.33 of the overlap for a GEMM,
+  0.64 for the attention core) — a unit's gain does not arrive whole in the engine; decode's 256 byte-carrying
+  collectives a step are ≈ 26 µs each (≈ 14 µs local floor) and cannot be merged (a dependency chain).
+- **Ring at world 4:** a direction carries ≈ 11–12 GB/s whichever RDMA functions are used (the PCIe links bound it);
+  a second channel helps by ordering, not by bandwidth.
+- **Decode rounds need ≥ 96 rounds a variant.** The first ~30 rounds of a reply are easier text: 24 rounds right
+  after the prompt read 36–44 tok/s where 96 rounds read 26–34 on the same engine. Compare settings with `--turns`
+  in one run (`--variants th=…`, `dfl=…`).
+- **Toolchain:** on sm_121a ptxas can reload a spilled operand with `LDL.LU`; one kernel whose spilled MMA operand was
+  reloaded that way inside its K loop died on every SM with Xid 13. Not every `LDL.LU` is fatal (shipped builds have
+  them in 10 of 773 kernels and run), so it is a suspect to look at in a new or changed kernel, not a verdict: list
+  them with `tools/sass_check.sh` before a GPU start (variants as compile-time instances, not run-time arguments).
+  The build globs `kernels/*/*.cu`, `core/*.cc`, `model/*.cc`: an export from a tree where another agent's files are
+  half-written compiles them in — export from a commit (a worktree) for a run. A file added to a rank folder must
+  be skipped by the model's `tensor_table.py`. Launch long runs in the background: a foreground launcher was cut
+  when a message arrived.
+- **A merged run measures the one number its round was for.** The reference gate only when numerics changed (and
+  never with "stop on fail" while it has known-open checks), decode only when decode changed, one position, no
+  trace-off / trace-on pair; arms only where they decide a default, with an output hash a chunk (`hidden_hash`) as
+  the in-run bit check.

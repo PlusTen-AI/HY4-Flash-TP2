@@ -36,7 +36,7 @@ struct Cfg {
   static constexpr int ES = BN + 4;  // epilogue tile row (fp32)
   static constexpr int EB = BM / EPP * ES * 4;  // epilogue pass bytes
   static constexpr int SMEM = ST * STAGE > EB ? ST * STAGE : EB;
-  static_assert(STAGE % 16 == 0 && SMEM <= 99 * 1024 && WR * 64 == BN && WC * 8 * NJ == BM, "tile");
+  static_assert(STAGE % 16 == 0 && SMEM <= kSmemBlock && WR * 64 == BN && WC * 8 * NJ == BM, "tile");
 };
 
 struct Part {
@@ -272,7 +272,7 @@ __global__ void __launch_bounds__(Cfg<P, BN, BM, ST, KS, NJ, EPP>::NTH, 1) k_pf(
 #pragma unroll
       for (int mi = 0; mi < 4; mi++) {
         float sw = 0.f;
-        if constexpr (P::kActQ) sw = reinterpret_cast<const float*>(W + C::WB)[wrow * 4 + mi];
+        if constexpr (P::kActQ && P::WSB == 0) sw = reinterpret_cast<const float*>(W + C::WB)[wrow * 4 + mi];
 #pragma unroll
         for (int nj = 0; nj < NJ; nj++) {
           float s0 = 1.f, s1 = 1.f;
@@ -315,7 +315,7 @@ constexpr int BN = 128, BM = 128, KS = 64, ST = 3, NJ = 8, NTH = 128;
 using C = Cfg<fmt_mxfp8_a8, BN, BM, ST, KS, NJ, 2>;  // warps, epilogue (C's own stage layout is the base kernel's)
 constexpr int AST = BN * KS, STAGE = AST + BM * KS;  // 8 KB weights + 8 KB activation
 constexpr int SMEM = ST * STAGE > C::EB ? ST * STAGE : C::EB;
-static_assert(C::NTH == NTH && C::WC == 2 && SMEM <= 50176, "P1101 tile");
+static_assert(C::NTH == NTH && C::WC == 2 && SMEM <= kSmemHalf, "P1101 tile");
 }  // namespace pmx
 
 template <bool LATE>

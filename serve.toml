@@ -38,7 +38,10 @@ link_port = 29650
 # the engine loads, then serves the same (the start takes about as long as reading the whole checkpoint from one disk).
 # The other node still keeps the small files at paths.weights (config, tokenizer, chat template: ./start.sh download
 # puts them there). Files an engine reads outside the checkpoint's tensor table (a drafter folder beside it,
-# server/model.py EXTRA_FILES) stay on every node. World > 2: "both" (every node) only.
+# server/model.py EXTRA_FILES) stay on every node. "rank" (any world) = each node has only its own rank's part of the
+# checkpoint at paths.weights, cut beforehand by the model's split tool (rank.json and SHA256SUMS beside the files):
+# ./start.sh check compares each node's folder with its rank.json (its rank, the same source and rules on all), each
+# node makes its tensor table from its own files, and nothing crosses the link while loading. World > 2: "both" or "rank".
 weights_on = "both"
 # The TCP port of those reads, on the node with the files (its CX7 address); only while weights_on is "head" / "worker".
 weights_port = 29651
@@ -78,25 +81,88 @@ context = 1048576
 # left in the context. A request's own value wins (cut to the room as vLLM does).
 max_tokens = 131072
 chunk = 8192            # prompt rows per prefill step (measure the best chunk with step_prof)
+# Prompt chunks with 8-bit weights and activations on the 8-bit tensor cores (twice the 16-bit rate): "int8" or "fp8"
+# where the model's engine has that form (server/model.py PREFILL_8BIT; others refuse to start), "off" = as the weights
+# are stored. Lossy: the prompt's numbers (its KV, the first token) are not the stored format's; the reply's tokens
+# (decode, verify, drafts) are computed as before.
+prefill_8bit = "off"
+# Prompt chunks' attention over an FP8 KV cache with the query and the softmax weights as FP8 too (e4m3 tensor cores:
+# QK and PV at twice the 16-bit rate; the gain grows with the context), where the model's engine has it
+# (server/model.py PREFILL_ATTN_FP8; others refuse to start). Lossy as prefill_8bit; the reply's tokens as before.
+# A model that offers either states its measured loss (KL) and gain beside its defaults in serve.model.toml.
+prefill_attn_fp8 = false
 # Prompt rows a prefill step reads while other requests are decoding (0 = chunk): a new prompt's chunk is then read in
 # pieces of this many rows (≥ 512; the chunk's rest ≥ 512) with a decode round between two, so the running replies
 # wait one piece instead of a whole chunk. The same output (each piece runs the prefill kernels, which give a row the
 # same bits for any chunk size); the prompt takes longer (smaller steps) and the replies' total wait stays about the
 # same, so 0 is the most throughput; set it for smoother streams.
 decode_chunk = 0
+# While other requests decode: decode rounds between two prompt calls (≥ 1; 1 = one round after each prompt call, as
+# before). More rounds keep the running replies' speed up while a long prompt is read, and the prompt takes longer
+# (its calls wait K rounds each). The same output (only the order of the calls changes). The model sets it with
+# decode_chunk.
+decode_rounds = 1
+# Order of prompts that need several prefill chunks (0 = they take turns, one chunk each, the one read longest ago
+# first): N ≥ 1 = the prompt with the fewest rows left is read next, but one that has waited while N chunks' worth of
+# other prompts' rows were read goes first. Long prompts arriving close together then get their first tokens one after
+# another (the first about as if alone) instead of all near the end; none waits more than about N chunks of others at a
+# time. The same output (only the order of the reads changes). The model turns it on.
+prefill_shortest = 0
+# Prompts being read together share prefill calls: the prompt whose piece runs next takes along the others whose rest
+# fits in a chunk (fewest left first) — their fills in one call of several sequences, their last rows in one step that
+# gives each its first token — up to `chunk` rows (decode_chunk while others decode). Each prompt gets the pieces,
+# checkpoints and tokens it gets alone; several prompts arriving at once wait for one call instead of one each. Needs an
+# engine whose prompt rows have the same bits whatever rows share the step (docs/iface.md §1.3): the model turns it on.
+prefill_pack = false
+# With prefill_pack: a prompt joins another prompt's call only while the rows it has left are at most this many (0 = any
+# that fits, as above). Packing saves a step's fixed part (weights read, launches, the last-row step and the first
+# drafts: worth about the rows of a thousand-row step); past that a step runs at the prefill's row rate, so a longer
+# prompt taken along only makes the prompts in the call wait for its rows — 4 prompts of 8K at once would all get their
+# first tokens at about the time the last one gets it when they are read one after another (the first at ~¼ of it).
+# The same output (only the calls change). The model sets it from its step times.
+prefill_pack_rows = 0
+# With prefill_pack: prompts arriving together are read together. While the HTTP front is still making the prompt of a
+# request that came in (rendering, tokenizing), no prompt's first read starts — the replies' decode round runs, or with
+# nothing decoding the loop waits for it — at most this many ms after the first waiting prompt came (and only while a
+# slot is free), so a burst's prompts share one fill and one last-row step instead of the first being read alone and
+# the others waiting behind it; their first drafts come from one draft pass. A lone request does not wait. The same
+# output (only the calls change). 0 = off; the model turns it on.
+prefill_gather_ms = 0
+# With prefill_pack, on an idle server (nothing decoding): a new prompt's first read also waits until this many ms after
+# the first waiting prompt came (while a slot is free), whether or not another request is on its way — a burst whose
+# requests reach the server further apart than one request's rendering and tokenizing takes (a client's link: tens of
+# ms) still shares one fill and one last-row step. On its own or beside prefill_gather_ms (each its own limit). A lone
+# request on an idle server waits this long for its first token; while anything decodes, nothing. The same output
+# (only the calls change). 0 = off; the model turns it on.
+prefill_gather_idle_ms = 0
 # KV pool: after a warm-up of the serving paths at start, the pool takes all the memory left on the node with less of
 # it, less memory_free_gib (kept for the system; MemAvailable counts — GB10's driver takes page cache back for CUDA
-# memory), at most kv_pool_gib (0 = no cap); every node takes the same. A request is placed when the pool holds its
-# prompt + min(max_tokens, output_reserve) beside the running requests' reservations (idle slots give theirs back
-# first), else it waits; a longer reply takes more as it goes and ends with finish "length" only when the pool is full.
-# A prompt no pool could hold is refused (400). Without the pool: start refuses slots × context when their caches do not
-# fit in what is left after the weights and workspaces, less memory_free_gib.
+# memory), at most kv_pool_gib (GiB, fractions too; 0 = no cap); every node takes the same. A request is placed when
+# the pool holds its prompt + min(max_tokens, output_reserve) beside the running requests' reservations (idle slots
+# give theirs back first), else it waits; a longer reply takes more as it goes and ends with finish "length" only when
+# the pool is full (pool_full below). A prompt no pool could hold is refused (400). Without the pool: start refuses
+# slots × context when their caches do not fit in what is left after the weights and workspaces, less memory_free_gib.
 memory_free_gib = 12
-kv_pool_gib = 0
+kv_pool_gib = 0.0
 output_reserve = 32768
-# Every node's MemAvailable is read every 5 s; while any is below this, new requests wait (one [mem] line; /health says
-# "low memory"); running ones go on.
+# A reply that grows past its reservation while the pool is full: "end" = it ends with finish "length"; "preempt" =
+# it pauses (no new request is placed meanwhile) until room frees, and when no running reply can go on the request
+# placed last is preempted — its caches given back (the prompt's kept while the pool can, cut back to its prefix
+# checkpoint), back to the front of the queue, read again from its prompt + reply so far when room frees, its stream
+# going on with the same tokens (vLLM's and SGLang's recompute); only a reply running alone (or the one placed last
+# when it cannot be read again: prompt log-probabilities, forced tokens pending, longer than the pool) ends with
+# "length".
+# /metrics <short>_kv_pool_{preemptions,pauses}_total. The model turns it on.
+pool_full = "end"
+# Every node's MemAvailable is read every 5 s. Below this on any node the engine first gives back what it rebuilds on
+# its next use (an engine with the optional mem_reclaim call: e.g. its cached step graphs; the same output) and the
+# memory is read again at once; while a node stays below it new requests wait (one [mem] line; /health says "low
+# memory"); running ones go on.
 memory_floor_gib = 4
+# A request that cannot be placed because memory stays below memory_floor_gib waits at most this many seconds, then
+# ends with HTTP 503 and a Retry-After header (a stream: an error event); the message names the node's MemAvailable
+# and the floor. Requests already running are never cut.
+memory_wait_seconds = 30
 # Prefix checkpoints (patches.prefix_ckpt, needs the KV pool): a prompt that leaves a slot's history part-way (the
 # client did not send the last reply's reasoning back, an agent rewrote an earlier message or the last one, the same
 # document with another question) restores the longest checkpoint below the common prefix and reads only the
@@ -104,12 +170,22 @@ memory_floor_gib = 4
 # row then runs as a step of its own: the same prompt sent again reads one row), at the start of its last message,
 # 1,024 tokens before its end and after a prefill chunk checkpoint_every tokens past the slot's last one. All slots
 # share `checkpoints` of them, kept by recency (a new one is saved over the least recently used — never a slot's
-# newest); each takes the model's per-sequence state of the KV pool (serve.model.toml), only when the pool has it
-# beyond the running requests' reservations, and given back (least recently used first, with the idle slots) when a
-# request needs the room. A checkpoint a busy slot holds also starts another request with the same text on a free
-# slot: the caches below it are shared, not read or stored again. 0 = none (every such prompt reads from 0).
+# newest); each takes the model's per-sequence state of the KV pool (serve.model.toml) beyond the running requests'
+# reservations, the pool giving room back for it as for a request: chunk-end checkpoints first (oldest first), then for
+# a prompt-end one (before the last row, the last message, 1,024 before the end: always kept) the other idle slots'
+# caches and the other slots' prompt-end checkpoints (least recently used first); a chunk-end one finding no room is
+# not taken. A slot's chunk-end checkpoints below a newer one keep one a doubling of position (checkpoint_every × 1, 2,
+# 4, …). All are given back (least recently used first, with the idle slots) when a request needs the room;
+# /metrics <short>_prefix_ckpt_{saved,skipped,evicted,thinned}_total count them. A checkpoint a busy slot holds also
+# starts another request with the same text on a free slot: the caches below it are shared, not read or stored again.
+# 0 = none (every such prompt reads from 0).
 checkpoints = 128
 checkpoint_every = 8192
+# A planned checkpoint (the last message's start, 1,024 tokens before the end) that falls inside a prefill step is saved
+# by the engine inside that step (its optional fill_ckpt, at the largest point ≤ it its state allows) instead of ending
+# the step there — the same checkpoint bytes, one step fewer a prompt. false (or an engine without the call): the step
+# ends at the point. The model turns it on.
+checkpoint_inside = false
 # Measurement: wait for every prefill chunk and log one [prefill] line a request — the time to first token a cold
 # prompt of 8K / 32K / 128K / 256K / 512K / its own length would take (one long read gives the whole curve).
 # Costs a sync a chunk; off for serving.
@@ -126,6 +202,10 @@ plain_specials = true
 # media of a request are held until its prefill has fed them. 0 = the model's own (server/model.py MAX_MEDIA_TOKENS;
 # none there = no cap). Not read by a text-only model.
 max_media_tokens = 0
+# Image / video parts given as http(s):// URLs (a model that reads media): true = the head fetches them — public
+# addresses only (no loopback, private, link-local or reserved address, a redirect checked the same way), the model's
+# size cap and a deadline from connect to last byte (server/mediaurl.py); false = data: URLs only (a URL is a 400).
+fetch_urls = true
 start_timeout = 900     # ./start.sh: seconds to wait until every rank is ready
 # Optional API key: clients then send "Authorization: Bearer <key>" for /v1/*. Put it in serve.local.toml or the
 # environment (XX_SERVER_API_KEY), not on a command line.
@@ -136,29 +216,25 @@ api_key = ""
 # the drafter proposes tokens for each decoding sequence, one target step verifies them for all of them, and each
 # sequence emits the tokens the target accepts plus the target's own next one. Lossless: greedy requests get plain
 # decoding's tokens, sampled ones the same distribution (speculative acceptance with the request's sampling settings,
-# penalties and seed). Every draft is verified (patches.verify_cost: the lengths below). false = plain decoding (one
-# token a sequence and step; the drafter is not loaded).
+# penalties and seed). Every draft the drafter makes is verified (how many it makes: the model's drafter rule). false =
+# plain decoding (one token a sequence and step; the drafter is not loaded).
 draft = true
 # Copy drafts (patches.copy_draft, with draft): while one request decodes alone and its reply repeats text its history
 # already holds (a file rewritten with an edit, code echoed back, a tool call quoting earlier text), the tokens that
 # followed that text there are verified in place of the drafter's — each verify row drawn as plain decoding draws it, so
 # the reply is the one it gets without copying; a wrong copy only costs rows. Rounds shared by several requests are
-# never copy rounds. false = drafter rounds only.
+# never copy rounds (but see copy_shared). false = drafter rounds only.
 copy = true
+# Copy drafts also in rounds shared by several requests (with copy; the engine's optional spec_round_copy — a model
+# turns it on in its serve.model.toml): each request whose reply repeats its history verifies its copied tokens in
+# that round in place of its drafts, the others their drafts — under the round's speculative acceptance (a copied
+# token as a one-token draft distribution), so greedy requests keep plain decoding's tokens and sampled ones its
+# distribution. A request's copy ≤ the engine's logit rows / the round's requests − 1 tokens. false = as before.
+copy_shared = false
 # Verify rows of a copy round at most: 2 … 64, within server/model.py VERIFY_ROWS (one sequence's rows in a verify
 # step); the engine keeps max(slots × (drafts + 1), this) logit rows.
 copy_rows = 64
 copy_match = 8          # tokens the reply's tail must repeat before a copy is offered (each copy not taken whole doubles it, up to 8×)
-# Verify lengths (patches.verify_cost): each round verifies, for all its sequences together, the drafts with the most
-# expected tokens per ms instead of all — the expected tokens from each draft's acceptance estimate (the drafter's
-# confidence head when it has one, calibrated online by the rounds' outcomes), the ms from these two: verify_ms = ms of
-# the verify step by its rows (1, 2, 3, … over all the round's sequences; past the list along its last step), draft_ms =
-# the rest of a round (the drafting of the next one, accept, bookkeeping). Measure on TP2 (patch_check.py --vcost);
-# the values below are placeholders. Lossless: only the work a round does changes. A drafter whose drafts
-# are drawn from its own distribution (server/model.py PROB_DRAFTS) has a sampling request's drafts verified whole:
-# then only greedy (temperature 0) sequences' verification is shortened.
-verify_ms = [10.0, 11.0]
-draft_ms = 1.0
 
 [thinking]
 # The chat template's efforts, how requests map onto them and a thinking-token budget per level (budget_<level>,

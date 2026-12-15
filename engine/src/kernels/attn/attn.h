@@ -60,13 +60,6 @@ struct AttnW12 {
   const uint8_t* base = nullptr;  // [H][N]
   const uint32_t* xo = nullptr;   // [H·N/64 + 1] (absolute offsets into xe)
   const uint32_t* xe = nullptr;
-  // the copy of heads h0 … (as uv_hi + h0·N·K)
-  AttnW12 from(int h0, int N, int K) const {
-    if (!lo) return *this;
-    AttnW12 w = *this;
-    w.lo += (size_t)h0 * N * K * 3 / 2, w.base += (size_t)h0 * N, w.xo += (size_t)h0 * N / 64;
-    return w;
-  }
 };
 
 struct AttnWkvb {
@@ -75,7 +68,7 @@ struct AttnWkvb {
   const bf16* uv_hi = nullptr;  // [H][256][512]
   const bf16* uv_lo = nullptr;
   int heads = 0;
-  AttnW12 uk12, uv12;  // P2023 (optional; uv12 not built: attn_out keeps the bf16 copy)
+  AttnW12 uk12;  // P2023 (optional; W_UV has no 12-bit copy: attn_out reads the bf16 one)
 };
 
 constexpr int kAttnChunk = 128;    // list entries per chunk (fixed: part of the arithmetic)

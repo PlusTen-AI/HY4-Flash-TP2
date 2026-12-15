@@ -21,8 +21,14 @@ Books kept like the real engines (and checked: a call that breaks the contract r
     a step: RuntimeError("KV pool full: … slot N …") before anything changed.
   - checkpoints (P146): n buffers all slots share (ckpt_init); save / restore / share / drop as §1.2
   - the speculative sequences (spec_begin … spec_last), caps, verified counts, stats
+P808 spec_mask (*opt*): a slot's pending masks limit its next draw (run, spec_begin: one row; a round: row j by mask j,
+the rows past the masks unmasked) to the allowed ids: the model's token when allowed, else the smallest allowed id (a
+stand-in for a masked draw); used once by that draw, cleared by reset or an empty mask; gm_drawn counts the tokens
+drawn under a mask. A copy round of a masked slot breaks the contract
+(the server runs none for a constrained sequence).
 Test knobs: `restore_fail` (the next n ckpt_restore / ckpt_share return −1 as if no chunk were free), `mem` (GiB that
-mem_free reports for every rank), `log` (every call: (name, args)), `contract` (the violations seen; raised too)."""
+mem_free reports for every rank), `reclaim` (GiB the next mem_reclaim gives back into mem), `log` (every call: (name,
+args)), `contract` (the violations seen; raised too)."""
 import copy as _copy
 import os
 import sys
@@ -38,7 +44,8 @@ CHUNK = 16            # tokens a pool chunk
 GIB_CHUNKS = 512      # chunks a GiB (2 MiB chunks)
 DRAFT_MISS = 4        # one draft in DRAFT_MISS is wrong (hash of the anchor and the draft's index)
 VERIFY_ROWS = 64
-PATCHES = {"kv_pool": True, "prefix_ckpt": True, "copy_draft": True, "verify_cost": False, "prob_draft": False}
+RW = 4 * (-(-VOCAB // 32))  # P808: bytes a mask row
+PATCHES = {"kv_pool": True, "prefix_ckpt": True, "copy_draft": True}
 PEEK = {"spec_drafts", "spec_conf", "spec_verified", "spec_stats", "ckpt_on", "ckpt_need", "ckpt_chunks", "ckpt_pos",
         "ckpt_slot", "kv_on", "kv_total", "kv_free", "kv_need", "kv_held", "kv_sole", "kv_shared", "kv_copies",
         "history", "patch_on", "info", "table", "spec_pos", "prof"}
@@ -55,6 +62,12 @@ def _mix(x):
     x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & M64
     x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & M64
     return x ^ (x >> 31)
+
+
+def lp_fake(p, g, top):
+    """prompt_lp's stand-in values of the row at position p with target g → (lp, rank, top ids, their lps)"""
+    return (-(1 + _mix(p * 131 + g) % 1000) / 100.0 if g >= 0 else float("nan"), 0,
+            [SPECIAL + _mix(p + 7 * k) % (VOCAB - SPECIAL) for k in range(top)], [-(k + 1) / 4.0 for k in range(top)])
 
 
 class _Slot:
@@ -104,6 +117,7 @@ class FakeEngine:
         self.log, self.contract = [], []
         self.restore_fail = 0
         self.mem = 100.0
+        self.reclaim = 0.0
         self.delay = 0.0  # seconds every step / round takes (tests that need a request still running)
         self.cfg = None
 
@@ -140,6 +154,8 @@ class FakeEngine:
         self.next_chunk = 0
         self.ck = None          # ckpt_init: [None | {slot, q, chunks (their own), shared (the slot's chunks below q)}]
         self.last_rows = []     # the last step's logit rows: (slot, position of the row)
+        self.gmask = {}         # P808: slot → its pending masks (bytes: rows of RW)
+        self.gm_drawn = {}      # P808: slot → tokens drawn under a mask (a test's check)
         self.verified, self.stats = [], self._zero()
         return {"iface": iface.IFACE, "world": self.world, "vocab": VOCAB, "verify_rows": VERIFY_ROWS,
                 "drafts": self.ndraft}
@@ -195,6 +211,36 @@ class FakeEngine:
             out.append(t)
         return out
 
+    # ---- P808 masks ----------------------------------------------------------------------------------------------
+    def spec_mask(self, slot, mask):
+        """*opt*: the slot's next draw only among the ids whose bit is set (⌈VOCAB / 32⌉ little-endian uint32 words;
+        b"" clears)"""
+        self._rec("spec_mask", (slot, len(mask)))
+        if not isinstance(mask, (bytes, bytearray)) or (mask and (len(mask) % RW or len(mask) // RW > self.ndraft + 1)):
+            self._bad(f"spec_mask: slot {slot} masks of {len(mask) if hasattr(mask, '__len__') else mask!r} bytes")
+        if not 0 <= slot < len(self.slots):
+            self._bad(f"spec_mask: slot {slot}")
+        if mask:
+            self.gmask[slot] = bytes(mask)
+        else:
+            self.gmask.pop(slot, None)
+
+    def _first_mask(self, slot):
+        """a draw of one row (run, spec_begin): its pending mask, one row (the server sends rows for rounds only)"""
+        m = self.gmask.pop(slot, None)
+        if m is not None:
+            if len(m) != RW:
+                self._bad(f"slot {slot}: {len(m) // RW} mask rows for a draw of one row")
+            self.gm_drawn[slot] = self.gm_drawn.get(slot, 0) + 1
+        return m
+
+    @staticmethod
+    def _allow(m, t):
+        """a masked draw: t when its bit is set, else the smallest allowed id (none: t)"""
+        if m is None or (m[t >> 3] >> (t & 7)) & 1:
+            return t
+        return next((8 * i + b for i, x in enumerate(m) if x for b in range(8) if (x >> b) & 1), t)
+
     # ---- pool -----------------------------------------------------------------------------------------------------
     def _free(self):
         return self.total - len(self.ref)
@@ -246,15 +292,61 @@ class FakeEngine:
                 self._bad(f"{what}: slot {i} row {p[-1]} ≥ ctx {self.ctx}")
         self._map([(i, pos[ss[b + 1] - 1] + 1) for b, i in enumerate(slot)], f"{what} ({len(ids)} rows)")
         for b, i in enumerate(slot):
-            self.slots[i].extend(ids[ss[b]:ss[b + 1]], nxt if b == len(slot) - 1 else ())
+            self.slots[i].extend(ids[ss[b]:ss[b + 1]], nxt[b:b + 1])
             self.seqs.pop(i, None)  # (a step leaves the round loop: spec_begin starts it again)
+        self.step_rows = [(i, p) for b, i in enumerate(slot) for p in pos[ss[b]:ss[b + 1]]]  # (prompt_lp's rows)
+
+    def prompt_lp(self, row0, targets, top):
+        """*opt*: the last step's rows row0 … → (lp, rank, ids, lps), a stand-in's values (lp_fake): the target's
+        log-probability a hash of (position, target); the top tokens hashes of the position — the first one of a
+        slot's newest row is the model's own next token (what a greedy draw after the step gives)"""
+        self._rec("prompt_lp", (row0, targets, top))
+        rows = getattr(self, "step_rows", [])
+        n = len(targets) if isinstance(targets, list) else 0
+        if n < 1 or row0 < 0 or row0 + n > len(rows) or not 0 <= top <= 20:
+            self._bad(f"prompt_lp: rows {row0} … {row0 + n} of the last step's {len(rows)}, top {top}")
+        lp, rank, ids, lps = [], [], [], []
+        for (i, p), g in zip(rows[row0:row0 + n], targets):
+            s = self.slots[i]
+            x = lp_fake(p, g, top)
+            if top and p == len(s.toks) - 1:
+                x[2][0] = self._next(s, [], 0.0, 0)
+            lp.append(x[0])
+            rank.append(x[1])
+            ids += x[2]
+            lps += x[3]
+        return lp, rank, ids, lps
 
     def fill(self, kind, ids, pos, slot, ss, nxt):
         self._rec("fill", (kind, ids, pos, slot, ss, nxt))
-        if not isinstance(nxt, list) or len(nxt) > 1:
-            self._bad(f"fill: next {nxt!r}")
+        if not isinstance(nxt, list) or (nxt and len(nxt) != len(slot)):
+            self._bad(f"fill: next {nxt!r} for {len(slot)} sequence(s)")
         self._rows(kind, ids, pos, slot, ss, (iface.PROMPT, iface.INJECT), "fill", nxt)
         self.last_rows = []
+
+    def fill_ckpt(self, kind, ids, pos, slot, ss, nxt, at, k):
+        """*opt* server.checkpoint_inside: fill of one sequence that saves its state at `at` (inside its rows: the
+        scheduler's planned point — this stand-in saves it as given) into buffer k → at; −1: no pool chunks for it
+        (buffer k empty). Throws as fill does (KV pool full: buffer k emptied first)."""
+        self._rec("fill_ckpt", (kind, ids, pos, slot, ss, nxt, at, k))
+        self._id(k, "fill_ckpt")
+        if kind != iface.PROMPT or len(slot) != 1 or not pos or not pos[0] < at < pos[-1] + 1:
+            self._bad(f"fill_ckpt: kind {kind}, slots {slot}, point {at} not inside rows {pos[:1]}…{pos[-1:]}")
+        try:
+            self.fill(kind, ids, pos, slot, ss, nxt)
+        except RuntimeError:
+            self._ck_free(k)
+            raise
+        s = self.slots[slot[0]]
+        need = self.ckpt_need(at)
+        old = self.ck[k]
+        if self.pool_on and need > self._free() + (len(old["chunks"]) if old else 0):
+            self._ck_free(k)
+            return -1
+        self._ck_free(k)
+        # (the drafter's rows below at, row at − 1 holding the token at `at`: what a fill ending there with it leaves)
+        self.ck[k] = {"slot": slot[0], "q": at, "chunks": [self._alloc() for _ in range(need)], "dr": list(s.dr[:at])}
+        return at
 
     def step(self, kind, ids, pos, slot, ss, all_logits, rows):
         self._rec("step", (kind, ids, pos, slot, ss, all_logits, rows))
@@ -284,7 +376,7 @@ class FakeEngine:
                 self._bad(f"run: slot {i} counter {ctr[b]} ≠ the new token's position {len(s.toks)}")
             if (rep[b], freq[b], pres[b]) != (1.0, 0.0, 0.0) and i not in self.pen:
                 self._bad(f"run: slot {i} penalties without pen_begin")
-            out.append(self._next(s, [], temp[b], seed[b]))
+            out.append(self._allow(self._first_mask(i), self._next(s, [], temp[b], seed[b])))
             self.seqs.pop(i, None)
         self.last_rows = []
         return out
@@ -301,6 +393,7 @@ class FakeEngine:
         s.truncate(0)
         self.seqs.pop(slot, None)
         self.pen.pop(slot, None)
+        self.gmask.pop(slot, None)
         if self.ck:
             for k, e in enumerate(self.ck):
                 if e and e["slot"] == slot:
@@ -357,7 +450,7 @@ class FakeEngine:
         if draft and len(s.toks) + 1 + self.ndraft <= self.ctx:
             self._map([(slot, len(s.toks) + 1 + self.ndraft)], "spec_begin drafts")
         q = self.seqs[slot] = _Seq(temp, seed, top_k, top_p, min_p, (rep, freq, pres))
-        q.last = self._next(s, [], temp, seed)
+        q.last = self._allow(self._first_mask(slot), self._next(s, [], temp, seed))
         if draft:
             self._drafts_for(slot, q)
         q.src_ok = True
@@ -370,16 +463,20 @@ class FakeEngine:
         if self.delay:
             time.sleep(self.delay)
         res = []
+        gm = {i: self.gmask.pop(i) for i, _, _ in items if i in self.gmask}  # (taken at the call's start)
         for i, d, cap in items:
             s, q = self.slots[i], self.seqs[i]
             out = []
+            rows = [gm[i][k:k + RW] for k in range(0, len(gm[i]), RW)] if i in gm else []  # P808: row j's mask
             for j in range(len(d) + 1):
-                t = self._next(s, [q.last] + d[:j], q.temp, q.seed)
+                t = self._allow(rows[j] if j < len(rows) else None, self._next(s, [q.last] + d[:j], q.temp, q.seed))
                 out.append(t)
                 if j == len(d) or t != d[j]:
                     break
             if cap and len(out) > cap:
                 out = out[:cap]
+            if rows:
+                self.gm_drawn[i] = self.gm_drawn.get(i, 0) + min(len(out), len(rows))
             new = len(s.toks) + len(out)  # history after: + [last] + out[:-1]
             dr = draft(i, out) and new + 1 + self.ndraft <= self.ctx
             res.append((i, d, out, dr, max(len(s.toks) + 1 + len(d), new + 1 + self.ndraft if dr else 0)))
@@ -422,6 +519,8 @@ class FakeEngine:
         self._rec("spec_copy", (slot, copy, cap, follow, draft_next))
         self._spec("spec_copy")
         self._seq(slot, "spec_copy")
+        if slot in self.gmask:
+            self._bad(f"spec_copy: slot {slot} has a grammar mask (P808: no copy round while constrained)")
         if cap and len(copy) > cap - 1:
             self._bad(f"spec_copy: {len(copy)} copied rows, cap {cap}")
         if len(copy) + 1 > VERIFY_ROWS:
@@ -429,6 +528,32 @@ class FakeEngine:
         # the copy goes on (every copied token, then follow, came out): no drafter drafts (spec_draft later)
         return self._verify([(slot, list(copy), cap)], lambda i, out: draft_next and not (
             follow >= 0 and len(out) == len(copy) + 1 and out[-1] == follow), "spec_copy")[0]
+
+    def spec_round_copy(self, slots, draft_next, caps, copies):
+        """*opt* (decode.copy_shared): spec_round with copies[b] (not empty) verified in place of sequence b's drafts"""
+        self._rec("spec_round_copy", (slots, draft_next, caps, copies))
+        self._spec("spec_round_copy")
+        if len(copies) != len(slots) or (caps and len(caps) != len(slots)):
+            self._bad(f"spec_round_copy: caps {caps}, copies of {len(copies)} for slots {slots}")
+        items = []
+        for b, i in enumerate(slots):
+            q = self._seq(i, "spec_round_copy")
+            cap = caps[b] if caps else 0
+            if copies[b]:
+                if i in self.gmask:
+                    self._bad(f"spec_round_copy: slot {i} has a grammar mask (P808: no copy while constrained)")
+                if cap and len(copies[b]) > cap - 1:
+                    self._bad(f"spec_round_copy: {len(copies[b])} copied rows, cap {cap}")
+                d = list(copies[b])
+            else:
+                d = q.drafts[:cap - 1] if cap else list(q.drafts)
+            if len(self.slots[i].toks) + 1 + len(d) > self.ctx:
+                self._bad(f"spec_round_copy: slot {i} verify rows past ctx")
+            items.append((i, d, cap))
+        if sum(1 + len(d) for _, d, _ in items) > self.cfg["logit_rows"]:
+            self._bad(f"spec_round_copy: {sum(1 + len(d) for _, d, _ in items)} rows > logit_rows "
+                      f"{self.cfg['logit_rows']}")
+        return self._verify(items, lambda i, out: draft_next, "spec_round_copy")
 
     def spec_draft(self, slots):
         self._rec("spec_draft", (slots,))
@@ -609,6 +734,13 @@ class FakeEngine:
     def mem_free(self):
         self._rec("mem_free", ())
         return [float(self.mem)] * self.world
+
+    def mem_reclaim(self):
+        """*opt*: the memory the engine rebuilds on its next use given back (the `reclaim` knob) → GiB"""
+        self._rec("mem_reclaim", ())
+        g, self.reclaim = float(self.reclaim), 0.0
+        self.mem += g
+        return g
 
     # ---- diagnostics ----------------------------------------------------------------------------------------------
     def history(self, s):

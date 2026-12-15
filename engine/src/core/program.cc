@@ -38,6 +38,11 @@ int CommP::gather_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool asy
   c_.all_gather_rows(p, np, M, s);
   return -1;
 }
+int CommP::exchange_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool async) {
+  if (async) return c_.exchange_rows_async(p, np, M, s);
+  c_.exchange_rows(p, np, M, s);
+  return -1;
+}
 
 namespace {
 using Range = std::pair<int, int>;  // rows [first, second)
@@ -71,7 +76,7 @@ const char* coll_name(PColl::Kind k) {
 
 struct Program::Inst {
   const POp* op;
-  int layer, line;
+  int layer, line;  // line: the op's table index (its stage lines: stage.h chk_op)
   std::vector<int> rk, wk;  // buffer keys read / written (the collective's included)
   std::vector<int> dk;      // the bytes it reads as they were before it (rk without an all-reduce buffer its run writes)
   std::string cname;        // "<op> coll" (the collective's stage name)
@@ -83,7 +88,8 @@ struct Program::Plan {
     int inst = -1, r0 = 0, n = 0, lane = -1, sid = 0, a = -1, b = 0;
   };
   // kLayer a = layer · kRun inst, rows, lane, sid · kColl inst, rows, lane, a = ticket slot (−1 plain), b = 1: a
-  // reduce-scatter of the lane (rows = the lane) · kGather rows = the lane, a = ticket slot, b = SP set · kJoin a = slot ·
+  // reduce-scatter of the lane (rows = the lane), b = 2: an exchange of the lane's rows (PColl::xchg) ·
+  // kGather rows = the lane, a = ticket slot, b = SP set · kJoin a = slot ·
   // kFork / kCut sid · kMark sid, a = event · kWait a = event · kPf a = list, b = window · kEnd the part's end
   std::vector<long> key;
   std::vector<std::vector<Item>> parts;
@@ -103,6 +109,11 @@ int Program::buf(const std::string& name, void* p, long row_bytes, bool persist,
   return int(bufs_.size()) - 1;
 }
 void Program::set_buf(int b, void* p) { bufs_.at(b).p = p; }
+void Program::set_row(int b, long row_bytes) {
+  if (row_bytes <= 0 || bufs_.at(b).row <= 0)
+    qlog::fail("program", "set_row %s: %ld", bufs_.at(b).name.c_str(), row_bytes);
+  bufs_[b].row = row_bytes;
+}
 int Program::kind(const std::string& name, std::vector<POp> ops) {
   if (!insts_.empty()) qlog::fail("program", "kind %s after the first plan", name.c_str());
   kind_name_.push_back(name);
@@ -124,16 +135,16 @@ int Program::bkey(int b, int layer) const {
 
 void Program::flatten() {
   const int nl = nlayers();
-  int line = 4096;  // stage lines: 4096 + the op's table index (collectives + 2048)
   std::vector<int> base(kinds_.size());
   const int npre = int(pre_.size());
   {
     int o = npre;
     for (size_t k = 0; k < kinds_.size(); k++) base[k] = o, o += int(kinds_[k].size());
-    if (o + int(post_.size()) > 2048) qlog::fail("program", "%d ops in the table (≤ 2048)", o + int(post_.size()));
+    if (o + int(post_.size()) > kStageOps)
+      qlog::fail("program", "%d ops in the table (≤ %d: stage.h)", o + int(post_.size()), kStageOps);
   }
   auto add = [&](const POp& o, int layer, int idx) {
-    Inst in{&o, layer, line + idx, {}, {}, {}, o.name + " coll"};
+    Inst in{&o, layer, idx, {}, {}, {}, o.name + " coll"};
     for (int b : o.reads) in.rk.push_back(bkey(b, layer));
     for (int b : o.writes) in.wk.push_back(bkey(b, layer));
     if (o.coll.kind == PColl::kAllReduce) {
@@ -212,6 +223,7 @@ const Program::Plan& Program::plan(int M, const PMode& m0) {
   key.push_back(lanes ? long(m.lanes->b.size()) : -1L);
   if (lanes)
     for (int x : m.lanes->b) key.push_back(x);
+  if (lanes && m.wave > 0) key.push_back(-1000L - m.wave);  // (the wavefront order: its own plan; off — the key as before)
   key.push_back(long(std::hash<std::string>{}(patch::active())));  // (op gates; tests switch patches in-process)
   for (auto& p : plans_)
     if (p->key == key) return *p;
@@ -394,10 +406,12 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
   // P673 whole_lanes: a kWhole op's all-reduce (e.g. the experts' output) issued lane by lane — a reduce-scatter like the lanes' when
   // only SP ops read it — so each lane's next calls wait for that lane's rows only
   const bool whole_lanes = patch::on(patch::whole_lanes);
-  // kWhole ops that run as one call at this M (POp::whole_rows: lane by lane above it)
+  // kWhole ops that run as one call at this M (POp::whole_rows: lane by lane above it; POp::by_lane: lane by lane
+  // while its patch is on)
   auto whole = [&](int i) {
     const POp& o = *insts_[i].op;
-    return o.rows == Rows::kWhole && (o.whole_rows <= 0 || M <= o.whole_rows);
+    const int wr = o.whole_rows_at ? o.whole_rows_at() : o.whole_rows;
+    return o.rows == Rows::kWhole && (wr <= 0 || M <= wr) && !(o.by_lane && patch::on(patch::Id(o.by_lane)));
   };
   // which ops run sequence parallel
   std::vector<char> spon(N, 0);
@@ -413,7 +427,7 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
   // buffer states (own half only / full), the gathers after runs of SP ops, the all-reduces that become reduce-scatters
   std::map<int, int> half, lastw;
   std::vector<std::vector<int>> gat(N);
-  std::vector<char> rs(N, 0);
+  std::vector<char> rs(N, 0), xch(N, 0);
   for (int i = 0; i < N && sp; i++) {
     const Inst& in = insts_[i];
     if (!spon[i])
@@ -435,6 +449,28 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
         if (wr && !rd) break;
       }
       if (ok && any) rs[i] = 1, half[k] = 1, lastw[k] = i;
+    }
+    // PColl::xchg: a gather issued lane by lane whose written buffers (row buffers) only SP ops read before they are
+    // written again — the same scan: an exchange, each rank holding the other ranks' pieces of its own SP rows only
+    const PColl& gc = in.op->coll;
+    if (gc.kind == PColl::kGather && gc.xchg && patch::on(patch::Id(gc.xchg)) && !gc.writes.empty() &&
+        (!whole(i) || (whole_lanes && in.op->coll_lanes))) {
+      bool ok = true;
+      for (int b : gc.writes) {
+        const int k = bkey(b, in.layer);
+        bool any = false;
+        if (bufs_[b].persist || bufs_[b].row <= 0 || bufs_[b].per_layer) ok = false;
+        for (int j = i + 1; j < N && ok; j++) {
+          const bool rd = has(insts_[j].dk, k), wr = has(insts_[j].wk, k);
+          if (rd) any = true, ok = spon[j];
+          if (wr && !rd) break;
+        }
+        ok = ok && any;
+      }
+      if (ok) {
+        xch[i] = 1;
+        for (int b : gc.writes) half[bkey(b, in.layer)] = 1, lastw[bkey(b, in.layer)] = i;
+      }
     }
   }
   // segments: end at every collective, SP gather and kWhole op
@@ -507,7 +543,9 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
     joins(i, x, whole);
     setlayer(i);
     const int slot = P->tickets++;
-    it.push_back(It{It::kColl, i, x.first, x.second - x.first, k, 0, slot, rs[i]});
+    // (an exchange writes only this rank's SP rows of the lane; its entry below keeps the gather's — the lane: the
+    // same joins, its readers are SP calls on those rows)
+    it.push_back(It{It::kColl, i, x.first, x.second - x.first, k, 0, slot, rs[i] ? 1 : xch[i] && k >= 0 ? 2 : 0});
     auto add = [&](int b, std::vector<Range> rd, std::vector<Range> wr) {
       out.push_back(TEnt{slot, bkey(b, insts_[i].layer), std::move(rd), std::move(wr)});
     };
@@ -565,6 +603,29 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
     if (o.coll.kind != PColl::kNone) coll(i, lane(k), k, false);
     if (!gat[i].empty()) gather(i, k);
   };
+  // P673: a kWhole op's collective lane by lane (each its own ticket); a gather / custom collective only with the op's
+  // coll_lanes
+  auto lane_coll = [&](int a) {
+    const PColl& c = insts_[a].op->coll;
+    return whole_lanes && (c.kind == PColl::kAllReduce || (insts_[a].op->coll_lanes && c.kind != PColl::kNone));
+  };
+  auto whole_run = [&](int a) {  // a kWhole op's call over every row (+ its collective when that is one call too)
+    const Range all{0, M};
+    if (insts_[a].op->run) run(a, all, -1, true);
+    if (!lane_coll(a) && insts_[a].op->coll.kind != PColl::kNone) coll(a, all, -1, true);
+  };
+  // PMode::wave (the wavefront order, below): the phase-major order is first recorded as acts — 0 emit(op, lane),
+  // 1 a kWhole op's whole call (a barrier), 2 its collective of one lane — then reordered; wave 0 emits as it goes
+  const int lag = std::max(0, m.wave);
+  struct Act {
+    uint8_t kind;
+    int i, k;
+  };
+  std::vector<Act> acts;
+  auto put = [&](int i, int k) {
+    if (lag) acts.push_back(Act{0, i, k});
+    else emit(i, k);
+  };
   std::vector<std::pair<int, int>> later;  // deferred (op, lane)
   std::vector<char> done(N, 0);            // hoisted (emitted already)
   for (int a = 0; a < N;) {
@@ -583,30 +644,138 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
         if (ok) h.push_back(j);
       }
       for (int k = 0; k < nln; k++)
-        for (int j : h) emit(j, k);
+        for (int j : h) put(j, k);
       for (int j : h) done[j] = 1;
     }
     if (whole(a)) {
-      const Range all{0, M};
-      if (insts_[a].op->run) run(a, all, -1, true);
-      if (whole_lanes && insts_[a].op->coll.kind == PColl::kAllReduce) {  // P673: lane by lane (each its own ticket)
-        for (int k = 0; k < nln; k++) coll(a, lane(k), k, false);
-      } else if (insts_[a].op->coll.kind != PColl::kNone) {
-        coll(a, all, -1, true);
+      if (lag) {
+        acts.push_back(Act{1, a, -1});
+        if (lane_coll(a))
+          for (int k = 0; k < nln; k++) acts.push_back(Act{2, a, k});
+      } else {
+        whole_run(a);
+        if (lane_coll(a))
+          for (int k = 0; k < nln; k++) coll(a, lane(k), k, false);
       }
-      for (auto [i, k] : later) emit(i, k);
+      for (auto [i, k] : later) put(i, k);
       later.clear();
     } else {
       for (int k = 0; k < nln; k++)
         for (int i = a; i <= e; i++) {
           if (done[i]) continue;
           if (defer[i] && k >= nln - defer[i]) later.push_back({i, k});
-          else emit(i, k);
+          else put(i, k);
         }
     }
     a = e + 1;
   }
-  for (auto [i, k] : later) emit(i, k);  // (no kWhole op came: cannot happen, defer needs one)
+  for (auto [i, k] : later) put(i, k);  // (no kWhole op came: cannot happen, defer needs one)
+  if (lag) {
+    // The wavefront order (PMode::wave = lag): the acts in units — a lane's ops of one segment (with their collectives
+    // and SP gathers), a kWhole call (a barrier: nothing moves across it), a kWhole op's collective of one lane — and
+    // between two barriers the units re-listed so lane k runs `lag` segments behind lane k − 1: unit (phase p, lane k)
+    // at priority p + lag · k (a kWhole op's lane collectives at their phase + ½: lane k's is posted after lane k − 1's
+    // consumer, so lane 0's next ops start after the first quarter of the transfer), ties to the lower lane, then the
+    // phase-major order. A unit goes only after every earlier unit (phase-major) of its lane and every earlier unit that
+    // touches a buffer it touches, one of them writing, on intersecting rows (a lane's rows; a causal read: every row
+    // up to its lane's end; a flat buffer: all) — so the reorder moves independent lanes' calls only: the same calls,
+    // the same operands, the same bits. Tickets and joins as above (a collective posted right after its producer,
+    // joined where a call first needs its rows). Every rank derives the same order (lane rows, not the SP parts).
+    std::vector<int> segid(N);
+    for (int i = 0, s = 0; i < N; i++) segid[i] = s, s += end[i] ? 1 : 0;
+    struct Acc {
+      int key;
+      Range r;
+      bool w;
+    };
+    struct Unit {
+      int kind, k, group;
+      size_t a0, a1;  // its acts [a0, a1)
+      std::vector<Acc> acc;
+    };
+    std::vector<Unit> units;
+    for (size_t q = 0; q < acts.size();) {
+      size_t r = q + 1;
+      if (acts[q].kind == 0)
+        while (r < acts.size() && acts[r].kind == 0 && acts[r].k == acts[q].k && segid[acts[r].i] == segid[acts[q].i])
+          r++;
+      Unit u{acts[q].kind, acts[q].k, acts[q].kind == 2 ? -1 - acts[q].i : segid[acts[q].i], q, r, {}};
+      if (u.kind != 1) {
+        const Range L = lane(u.k), C{0, L.second}, A{0, M};
+        auto rng = [&](int key, Range x) { return bufs_[key / K].row <= 0 ? A : x; };
+        for (size_t j = q; j < r; j++) {
+          const Inst& in = insts_[acts[j].i];
+          const POp& o = *in.op;
+          if (u.kind == 2) {  // the collective only (its op's call ran as the barrier)
+            std::vector<int> rd(o.coll.reads.begin(), o.coll.reads.end()), wr(o.coll.writes.begin(), o.coll.writes.end());
+            if (o.coll.kind == PColl::kAllReduce) rd.push_back(o.coll.buf), wr.push_back(o.coll.buf);
+            for (int b : rd) u.acc.push_back(Acc{bkey(b, in.layer), rng(bkey(b, in.layer), L), false});
+            for (int b : wr) u.acc.push_back(Acc{bkey(b, in.layer), rng(bkey(b, in.layer), L), true});
+            continue;
+          }
+          for (int key : in.rk) u.acc.push_back(Acc{key, rng(key, o.causal ? C : L), false});
+          for (int key : in.wk) u.acc.push_back(Acc{key, rng(key, L), true});
+          for (int b : gat[acts[j].i]) {  // (its SP gather: this rank's rows read, the others' written)
+            const int key = bkey(b, in.layer);
+            u.acc.push_back(Acc{key, rng(key, L), true});
+          }
+        }
+      }
+      units.push_back(std::move(u));
+      q = r;
+    }
+    auto meet = [](Range x, Range y) { return x.first < y.second && y.first < x.second && x.first < x.second && y.first < y.second; };
+    auto clash = [&](const Unit& x, const Unit& y) {
+      for (const Acc& p : x.acc)
+        for (const Acc& q : y.acc)
+          if (p.key == q.key && (p.w || q.w) && meet(p.r, q.r)) return true;
+      return false;
+    };
+    auto perform = [&](const Unit& u) {
+      for (size_t j = u.a0; j < u.a1; j++) {
+        const Act& x = acts[j];
+        if (x.kind == 0) emit(x.i, x.k);
+        else if (x.kind == 1) whole_run(x.i);
+        else coll(x.i, lane(x.k), x.k, false);
+      }
+    };
+    for (size_t w0 = 0; w0 < units.size();) {
+      if (units[w0].kind == 1) {
+        perform(units[w0++]);
+        continue;
+      }
+      size_t w1 = w0;
+      while (w1 < units.size() && units[w1].kind != 1) w1++;
+      const int n = int(w1 - w0);
+      std::vector<double> pri(n);
+      {
+        std::map<int, int> phase;  // a group's place among the window's groups (first appearance)
+        for (int x = 0; x < n; x++) {
+          const Unit& u = units[w0 + x];
+          const int ph = phase.emplace(u.group, int(phase.size())).first->second;
+          pri[x] = ph + double(lag) * u.k + (u.kind == 2 ? 0.5 : 0.0);
+        }
+      }
+      std::vector<int> need(n, 0);
+      std::vector<std::vector<int>> next(n);
+      for (int y = 0; y < n; y++)
+        for (int x = 0; x < y; x++)
+          if (units[w0 + x].k == units[w0 + y].k || clash(units[w0 + x], units[w0 + y])) next[x].push_back(y), need[y]++;
+      std::vector<char> gone(n, 0);
+      for (int left = n; left > 0; left--) {
+        int best = -1;
+        for (int x = 0; x < n; x++) {
+          if (gone[x] || need[x]) continue;
+          if (best < 0 || pri[x] < pri[best] || (pri[x] == pri[best] && units[w0 + x].k < units[w0 + best].k)) best = x;
+        }
+        if (best < 0) qlog::fail("program", "wave: no unit ready (a dependency cycle)");  // (cannot: edges go forward)
+        gone[best] = 1;
+        perform(units[w0 + best]);
+        for (int y : next[best]) need[y]--;
+      }
+      w0 = w1;
+    }
+  }
   std::set<int> left;
   for (const TEnt& e : out) left.insert(e.slot);
   for (int s : left) it.push_back(It{It::kJoin, -1, 0, 0, -1, 0, s});
@@ -620,14 +789,22 @@ void Program::exec(const Plan& P, int part) {
   std::vector<int> tk(size_t(P.tickets), -1);
   const int rank = comm_ ? comm_->rank() : 0, world = comm_ ? comm_->world() : 1;
   const int p0 = part < 0 ? 0 : part, p1 = part < 0 ? int(P.parts.size()) : part + 1;
+  // XX_OP_TRACE (measurement, dev; default off: nothing recorded): each call's start and end as points of its stream in
+  // the collectives' trace (Comm::mark: recorded only while XX_COMM_TRACE names a window), coded
+  // ((layer + 2) · 100 + lane + 1) · 10 + (0 start, 1 end), the op's name as the point's text
+  const char* ot = std::getenv(PLUS_ENV("OP_TRACE"));
+  const bool optr = comm_ && ot && *ot && *ot != '0';
   for (int p = p0; p < p1; p++)
     for (const It& x : P.parts.at(p)) switch (x.k) {
         case It::kLayer: chk_layer(x.a); break;
         case It::kRun: {
           const Inst& in = insts_[x.inst];
           const PCtx c{side(x.sid), x.sid, in.layer, x.r0, x.n, x.lane, rank};
+          const int code = ((in.layer + 2) * 100 + x.lane + 1) * 10;
+          if (optr) comm_->mark(in.op->name.c_str(), code, c.s);
           in.op->run(c);
-          chk_stage(c.s, in.op->name.c_str(), in.line);
+          if (optr) comm_->mark(in.op->name.c_str(), code + 1, c.s);
+          chk_op(c.s, in.op->name.c_str(), in.line, false);
           break;
         }
         case It::kColl: {
@@ -637,6 +814,10 @@ void Program::exec(const Plan& P, int part) {
           const bool async = x.a >= 0;
           int t = -1;
           if (!comm_) qlog::fail("program", "%s: a collective without a comm", o.name.c_str());
+          // (XX_OP_TRACE: the plan collective after the op as points of the main stream, codes + 2 / + 3 — a plain one
+          // runs there, so its wait and transfer lie between them; an asynchronous one's are in its own trace record)
+          const int code = ((in.layer + 2) * 100 + x.lane + 1) * 10;
+          if (optr) comm_->mark(o.name.c_str(), code + 2, main_);
           if (o.coll.kind == PColl::kAllReduce) {
             const Buf& b = bufs_[o.coll.buf];
             uint8_t* q = static_cast<uint8_t*>(b.p) + size_t(x.r0) * b.row;
@@ -646,13 +827,14 @@ void Program::exec(const Plan& P, int part) {
           } else if (o.coll.kind == PColl::kGather) {
             AgPiece pc[kAgMaxPieces];
             const int np = o.coll.pieces(c, pc);
-            t = comm_->gather_rows(pc, np, x.n, main_, async);
+            t = x.b == 2 ? comm_->exchange_rows(pc, np, x.n, main_, async) : comm_->gather_rows(pc, np, x.n, main_, async);
           } else {
             t = o.coll.custom(c, *comm_, async);
           }
           if (async) tk[x.a] = t;
           else if (t >= 0) comm_->join(t, main_);
-          chk_stage(main_, in.cname.c_str(), in.line + 2048);
+          if (optr) comm_->mark(o.name.c_str(), code + 3, main_);
+          chk_op(main_, in.cname.c_str(), in.line, true);
           break;
         }
         case It::kGather: {
@@ -717,7 +899,7 @@ std::string Program::describe(const Plan& P) const {
         case It::kLayer: o << "layer " << x.a; break;
         case It::kRun: o << "  run " << nm(x.inst) << " [" << x.r0 << ',' << x.r0 + x.n << ") s" << x.sid
                          << (x.lane >= 0 ? " lane " + std::to_string(x.lane) : std::string()); break;
-        case It::kColl: o << "  coll " << nm(x.inst) << (x.b ? " reduce-scatter" : "") << " [" << x.r0 << ','
+        case It::kColl: o << "  coll " << nm(x.inst) << (x.b == 1 ? " reduce-scatter" : x.b == 2 ? " exchange" : "") << " [" << x.r0 << ','
                           << x.r0 + x.n << ')' << (x.a >= 0 ? " ticket " + std::to_string(x.a) : " plain"); break;
         case It::kGather: o << "  sp gather lane " << x.lane << " ticket " << x.a; break;
         case It::kJoin: o << "  join ticket " << x.a; break;
@@ -741,7 +923,7 @@ Program::Count Program::count(const Plan& P) const {
   for (const auto& part : P.parts)
     for (const It& x : part) switch (x.k) {
         case It::kRun: c.runs++, c.side_runs += x.sid > 0; break;
-        case It::kColl: c.colls++, c.async += x.a >= 0, c.rs += x.b; break;
+        case It::kColl: c.colls++, c.async += x.a >= 0, c.rs += x.b == 1, c.xchg += x.b == 2; break;
         case It::kGather: c.gathers++; break;
         case It::kJoin: c.joins++; break;
         case It::kFork: c.forks++; break;

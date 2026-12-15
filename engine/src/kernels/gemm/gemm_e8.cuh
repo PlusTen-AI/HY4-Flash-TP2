@@ -220,7 +220,7 @@ inline void act_quant(const bf16* x, int ldx, int M, int k, int G, uint8_t* q, i
 }
 
 // P1012: does mid take weight L at M rows alone — switch on, the shape runs, and the measured rule (B, cold µs,
-// 2026-11-28, ERNIE results/runs/2026-11-28-session1/fp8mid.md): always where the choice would be the base kernel (pf
+// 2026-11-28, ERNIE): always where the choice would be the base kernel (pf
 // off or not taking the shape: the split-4 q / kv / fc1 / shared gate-up at ≤ 64 rows); against pf at ≤ 64 rows where
 // a CTA's chain is long (split 1, or k / split ≥ 2048: pf wins the split-2 chains of 512 / 1024 k), at 65 … 128 rows
 // only k / split ≥ 3072 (dense down, DSA o_proj, dense gate/up). Several weights in one call: one mid launch where
@@ -237,6 +237,18 @@ inline bool mid_takes(const GemmLin& L, int M, const GemmModel& md) {
 inline bool seq_takes(const GemmLin& L, int M, const XAct& x, long gx, long gs, const GemmModel& md) {
   return md.e8_seq && seq::ok(L, M, x, gx, gs) && seq::cfg_of(L, M) >= 0;
 }
+
+// P1022 / P1024 on the shapes with short K chains (K ≤ 2048, chains ≤ 1024 k, M ≥ 512 — ERNIE's q_up, q_b / iq, gates,
+// shared down, fc2): rast — tile (split 1) rastered as one group of all token tiles when the activation (M · K bytes)
+// ≤ 8 MB stays in L2 (each weight tile read from DRAM once; GM = 8 token tiles a group re-read it MT / 8 times); ilv —
+// seq C3, and tile (split 1) with an epilogue op, issue a stage's copies after each k32 step's operand reads instead
+// of in one burst before them (measured, ERNIE M = 1024 / 2048: gate σ on seq −3 / 0 %, fc2 + shared −4 / −2 %, DSA
+// gate σ on tile −11 / −8 %; a plain tile +3…5 %, so not there)
+inline bool short_k(const GemmLin& L, int M) { return M >= 512 && L.k <= 2048 && L.k / L.split <= 1024; }
+inline bool rast_all(const GemmLin& L, int M, const GemmModel& md) {
+  return md.e8_rast && short_k(L, M) && L.split == 1 && (size_t)M * L.k <= (size_t(8) << 20);
+}
+inline bool ilv_on(const GemmLin& L, int M, const GemmModel& md) { return md.e8_ilv && short_k(L, M); }
 
 // one weight, no epilogue op (bf16 or fp32 out): the schedule by M
 template <bool F32>
@@ -261,16 +273,18 @@ void forward(const GemmLin& L, const XAct& x0, int M, void* y, int ldy, float* w
   if (t == 10 && dk && dec::ok(L, M)) return dec::forward<F32>(L, x, M, y, ldy, s, gx, gs, md);
   if (t / 10 == 2 && md.e8_mid && mid::ok(L, M, md.e8_mid32))
     return mid::forward<F32>(L, x, M, y, ldy, s, gx, gs, md, 16 << (t % 10));
+  const bool ra = rast_all(L, M, md), il = ilv_on(L, M, md);  // P1022, P1024
   if (t / 10 == 3 && md.e8_seq && seq::ok(L, M, x, gx, gs) && L.n % seq::BN == 0)
-    return seq::forward<F32>(L, x, M, y, ldy, s, gx, gs, md.e8_pdl, nullptr, false, t % 10);
+    return seq::forward<F32>(L, x, M, y, ldy, s, gx, gs, md.e8_pdl, nullptr, false, t % 10, il);
   if (t == 40 && md.e8_tile && tile::ok(L, M, x, gx, gs, ws))
-    return tile::forward<F32>(L, x, M, y, ldy, ws, s, gx, gs, md.e8_pdl);
+    return tile::forward<F32>(L, x, M, y, ldy, ws, s, gx, gs, md.e8_pdl, nullptr, false, false, false, ra);
   if (t == 50 && md.e8_pf && pf::ok(L, M)) return pf::forward<F32>(L, x, M, y, ldy, s, gx, gs);
   if (dk && dec::ok(L, M)) return dec::forward<F32>(L, x, M, y, ldy, s, gx, gs, md);
   if (mid_takes(L, M, md)) return mid::forward<F32>(L, x, M, y, ldy, s, gx, gs, md);
-  if (seq_takes(L, M, x, gx, gs, md)) return seq::forward<F32>(L, x, M, y, ldy, s, gx, gs, md.e8_pdl);
+  if (seq_takes(L, M, x, gx, gs, md))
+    return seq::forward<F32>(L, x, M, y, ldy, s, gx, gs, md.e8_pdl, nullptr, false, -1, il);
   if (md.e8_tile && tile::ok(L, M, x, gx, gs, ws) && tile::prefer(L, M))
-    return tile::forward<F32>(L, x, M, y, ldy, ws, s, gx, gs, md.e8_pdl);
+    return tile::forward<F32>(L, x, M, y, ldy, ws, s, gx, gs, md.e8_pdl, nullptr, false, false, false, ra);
   if (md.e8_pf && pf::ok(L, M)) return pf::forward<F32>(L, x, M, y, ldy, s, gx, gs);
   base::Args a{reinterpret_cast<const uint4*>(L.w), L.s, L.n, L.k, L.split, L.n / L.groups, x.q, x.s, x.ld, gx, gs,
                M, y, ldy, ws};
@@ -298,16 +312,18 @@ inline bool tile_epi(const GemmLin& L, int M, const GemmOut& o, const XAct* x, l
   if (seq::epi_ok(L, o.epi, md.e8_act_epi) && seq_takes(L, M, x ? *x : d, gx, gs, md)) return true;
   if (o.epi == kEpiActQ) return false;  // (seq only)
   if (!md.e8_tile || !tile::epi_ok(L, o.epi, o.e, o.lde)) return false;
-  if (o.epi == kEpiMulQ && ((o.e == nullptr && x) || M < 2048)) return false;  // (see tile::epi_ok)
+  if (o.epi == kEpiMulQ && ((o.e == nullptr && x) || M < (md.e8_mulq ? 256 : 2048))) return false;  // (tile::epi_ok)
   return tile::ok(L, M, x ? *x : d, gx, gs, ws);
 }
 // a GEMM on the tiled kernels with its epilogue o (if any) in the store (tile_epi said yes) or a P1009 chain member:
 // seq where it takes the shape (and the epilogue), else tile
 inline void tiled(const GemmLin& L, const XAct& x, int M, void* y, int ldy, float* ws, cudaStream_t s, long gx, long gs,
                   const GemmOut* o, bool late, const GemmModel& md) {
+  const bool ra = rast_all(L, M, md), il = ilv_on(L, M, md);  // P1022, P1024
   if (seq_takes(L, M, x, gx, gs, md) && (!o || seq::epi_ok(L, o->epi, md.e8_act_epi)))
-    return seq::forward<false>(L, x, M, y, ldy, s, gx, gs, md.e8_pdl, o, late);
-  tile::forward<false>(L, x, M, y, ldy, ws, s, gx, gs, md.e8_pdl, o, late);
+    return seq::forward<false>(L, x, M, y, ldy, s, gx, gs, md.e8_pdl, o, late, -1, il);
+  tile::forward<false>(L, x, M, y, ldy, ws, s, gx, gs, md.e8_pdl, o, late, md.e8_mulq, md.e8_eadd, ra,
+                       il && o && o->epi != kEpiBf16);
 }
 
 // P1005: one or more weights on one activation, with the activation op (XAct::pro), the side op (aux) and each
