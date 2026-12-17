@@ -513,7 +513,15 @@ struct Grp {
 //   int8 (Q8I): weights and activations as int8, mma s8 × s8 → s32 — this section's text below;
 //   fp8  (Q8F): weights = e4m3(v) of the fp16 mul1 value (satfinite, round to nearest even), activations per row and
 //        128-block e4m3(x · 448 / amax), mma e4m3 × e4m3 → f32; per block the 4 k32 MMAs from +0 in f32, then
-//        F = fmaf(s, acc, F), s = amax / 448; y = F (no zero-point term: the operand is v itself).
+//        F = fmaf(s, acc, F), s = amax / 448; y = F (no zero-point term: the operand is v itself);
+//   fp8u (Q8FU): fp8 with DeepSeek's act_quant scale (HF deepseek-ai/DeepSeek-V4.1-Flash-1214 @1589ebaa inference/
+//        kernel.py act_quant, scale_fmt ue8m0, model.py:27 fp8_block_size = 32 — the official precision of its
+//        linears' activations, model.py linear 181-198): per row and 32-block (kB) s = 2^ceil(log2(fl(max(amax, 1e-4)
+//        · fl(1/448)))) (the exponent bits of the product, a mantissa carrying it up), q = e4m3(x · 2^-e) (x / s
+//        exact: s a power of two; satfinite, nearest even); weights as fp8's. A row's 4 scale bytes of a 128-block are
+//        one word (byte i = the UE8M0 e of k 32i … 32i + 31) in the s slot of {s, zs} (zs 0); each k32 MMA is the
+//        block-scale e4m3 MMA (mma_f8s: kind::mxf8f6f4, scale_vec::1X) with that byte for the activation side and
+//        2^0 for the weights, accumulating in place over every block of k from +0 (no per-block fmaf).
 //
 // Weights. mul1's value is affine in the state's byte sum s (0 … 1020): v = fp16((1024 + s) · k_inv + k_bias). The
 // 8-bit form keeps q = ((s + 2) >> 2) − 128 (−128 … 127) and v ≈ kQ8A · q + kQ8B: kQ8A = 4 · k_inv (exact), kQ8B the
@@ -549,7 +557,7 @@ __device__ __forceinline__ uint32_t mul1_q8x4(uint32_t s0, uint32_t s1, uint32_t
   return __byte_perm(lo, hi, 0x6420);
 }
 // lane_frag's windows as int8: c0 = positions 8L … 8L + 3 (column g, k rows 2t + {0, 1, 8, 9}), c1 = 8L + 4 … (column g + 8)
-enum Q8Form : int { kQ8Int = 0, kQ8Fp8 = 1 };  // the two 8-bit forms (template argument FM below)
+enum Q8Form : int { kQ8Int = 0, kQ8Fp8 = 1, kQ8Fp8U = 2 };  // the 8-bit forms (FM below: weights of kQ8Fp8U = kQ8Fp8's)
 
 // 4 fp16 mul1 values (positions j = 0 … 3 as two half2: {0, 1}, {2, 3}) → e4m3 bytes 0 … 3 (satfinite, nearest even)
 __device__ __forceinline__ uint32_t h4_e4m3(half2 a, half2 b) {
@@ -665,6 +673,7 @@ struct Q8<kQ8Int> {
   using Acc = int;
   static constexpr int kForm = kQ8Int;
   static constexpr bool kZ = true;
+  static constexpr int kB = 128;  // the activation scale's block along k (a Hadamard block)
   template <int K>
   __device__ static __forceinline__ void frag(const uint32_t (&w)[lane_words<K>()], int lane, uint32_t& c0,
                                               uint32_t& c1) {
@@ -694,6 +703,7 @@ struct Q8<kQ8Fp8> {
   using Acc = float;
   static constexpr int kForm = kQ8Fp8;
   static constexpr bool kZ = false;
+  static constexpr int kB = 128;
   template <int K>
   __device__ static __forceinline__ void frag(const uint32_t (&w)[lane_words<K>()], int lane, uint32_t& c0,
                                               uint32_t& c1) {
@@ -723,7 +733,39 @@ struct Q8<kQ8Fp8> {
   __device__ static __forceinline__ float blk(float F, float s, Acc a) { return __fmaf_rn(s, a, F); }
   __device__ static __forceinline__ float out(float F, float) { return F; }
 };
+// d (f32) = A · B · 2^(ea + eb) (+ d): the block-scale e4m3 MMA (kind::mxf8f6f4, scale_vec::1X, UE8M0 in byte 0 of
+// sfa / sfb, selectors 0 — gemm_prim.cuh mma_mx's form): sfa the scale of A row g + 8·(lane & 1), sfb of B column g
+__device__ __forceinline__ void mma_f8s(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2], uint32_t sfa,
+                                        uint32_t sfb) {
+  asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(sfa), "h"((uint16_t)0), "h"((uint16_t)0),
+        "r"(sfb), "h"((uint16_t)0), "h"((uint16_t)0));
+}
+constexpr uint32_t kUe8m0One = 0x7Fu;  // UE8M0 2^0 (the weights' side)
+
+// fp8 with act_quant's power-of-two scale a 32-block (above): Q8F's weights and fragments; scale() of a 32-block's
+// amax, its UE8M0 byte for the block-scale MMA (mma_s)
+template <>
+struct Q8<kQ8Fp8U> : Q8<kQ8Fp8> {
+  static constexpr int kForm = kQ8Fp8U;
+  static constexpr int kB = 32;  // the activation scale's block along k
+  __device__ static __forceinline__ uint32_t ue8m0(float amax) {  // UE8M0 byte of 2^ceil(log2(fl(max(amax,1e-4)/448)))
+    const uint32_t b = __float_as_uint(__fmul_rn(fmaxf(amax, 1e-4f), 1.0f / 448.0f));
+    return ((b >> 23) & 0xFFu) + ((b & 0x7FFFFFu) != 0u);
+  }
+  __device__ static __forceinline__ void scale(float amax, float& inv, float& s) {
+    const uint32_t e = ue8m0(amax);
+    s = __uint_as_float(e << 23), inv = __uint_as_float((254u - e) << 23);
+  }
+  __device__ static __forceinline__ void mma_s(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2],
+                                               uint32_t sfa, uint32_t sfb) {
+    mma_f8s(d, a, b, sfa, sfb);
+  }
+};
 using Q8I = Q8<kQ8Int>;
 using Q8F = Q8<kQ8Fp8>;
+using Q8FU = Q8<kQ8Fp8U>;
 
 }  // namespace PLUS_NS::exl3

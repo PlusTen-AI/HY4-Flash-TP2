@@ -11,7 +11,7 @@ container = "hy4-tp2-plus"          # the server's container (the development se
 
 # the plus tree only (tools/export.sh; not read by the engine): the common layer's revision this model is exported
 # with: "" = the tree's current common/ (every engine — common is a library); a plus tag only for a stopped engine.
-# HY4 left common-1.5.1 on 12-14 (the boss's order): out of ops, but on the current common like the others
+# HY4 left common-1.5.1 on 12-14: out of ops, but on the current common like the others
 common = ""
 # the plus tree only (tools/release.sh): the public GitHub repo and the ops folder's name
 repo = "PlusTen-AI/HY4-Flash-TP2"

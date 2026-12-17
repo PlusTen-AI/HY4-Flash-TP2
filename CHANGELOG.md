@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.6.1 — 2026-12-17
+- common: OpenAI predicted outputs as a copy-draft source, measuring tools follow the served KV pool, EXL3 prefill / decode and vision attention options, the prefill fill_more and checkpoint-at-prefix hooks; outputs unchanged by default
+- image `hy4-plus:d26bb85e` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.6.0 — 2026-12-15
 - the common layer from `common-1.5.1` to `common-1.6.20` (no longer pinned: the current common layer, as the other engines). What reaches this engine at its defaults: the memory guard's bounded wait (then 503 + Retry-After); `/v1/completions` prompt checks (an empty prompt or token ids outside the vocabulary → 400, `/detokenize` too), `stop` honoured, unimplemented fields refused, the usage chunk streamed, `ignore_eos` and `cache_salt`; the reasoning text under both `reasoning` and `reasoning_content`; prefix checkpoints — a prompt-end one makes room in a full pool, older chunk-end ones thinned to one a doubling of position, an idle conversation's history no longer cut when a new one shares only its start; a worker waits for the head as long as the head waits for it; `./stop.sh` checks only this run's leftovers; the build's compiler lines go to the build log. New there and off here (settings and patches at their defaults): `server.decode_rounds`, `prefill_shortest`, `prefill_pack_rows`, `prefill_gather_idle_ms`, `pool_full`, the 8-bit prompt chunks, P133 `ar_fused2`, P709 `ring_bulk` (more than two nodes only)
 - outputs at the defaults unchanged: `patch_check` on this tree against the previous golden record, all 15 stages identical (long prefill, chunks, decode, multi-row, drafts, copy rounds, sampled tokens, checkpoint restore); `golden/golden.json` now holds this run under the common stage names
